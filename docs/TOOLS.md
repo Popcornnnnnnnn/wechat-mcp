@@ -62,6 +62,10 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 
 ## REST API Endpoints (`:8300`)
 
+Every endpoint requires an `Authorization: Bearer <token>` header. Read the token
+from `api-token` in the [runtime directory](CONFIG.md#environment-variables).
+Missing or invalid credentials return HTTP 401.
+
 - `GET /api/stats` — Total chats, messages, and contact statistics.
 - `GET /api/chats?limit=100&offset=0` — Paged chat session list with preview.
 - `GET /api/chats/{username}/messages?limit=100&offset=0` — Conversation messages.

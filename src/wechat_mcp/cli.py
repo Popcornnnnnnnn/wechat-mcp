@@ -16,6 +16,7 @@
 """Command-line interface entrypoints for wechat-mcp."""
 from __future__ import annotations
 
+from ipaddress import ip_address
 import json
 import logging
 from pathlib import Path
@@ -29,6 +30,7 @@ from wechat_mcp import __version__
 from wechat_mcp.config import discover_accounts, load_config
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
+from wechat_mcp.private_files import invoking_user_owner, private_output
 from wechat_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -151,16 +153,14 @@ def keys(ctx: click.Context, method: str, output: str | None, db_dir: str | None
         if not discovered_keys and method in ("vm", "auto"):
             discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
             if discovered_keys:
-                target_output.parent.mkdir(parents=True, exist_ok=True)
                 formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
-                with open(target_output, "w", encoding="utf-8") as f:
+                with private_output(target_output, "w", owner=invoking_user_owner()) as f:
                     json.dump(formatted, f, indent=2)
 
         if discovered_keys:
             click.secho(f"Successfully extracted {len(discovered_keys)} keys -> {target_output}", fg="green")
-            for rel, k in discovered_keys.items():
-                masked = k[:8] + "..." + k[-8:] if len(k) >= 16 else "***"
-                click.echo(f"  {rel:<35} {masked}")
+            for rel in discovered_keys:
+                click.echo(f"  {rel}")
         else:
             click.secho("Key extraction completed but no matching database keys were found.", fg="yellow")
     except Exception as e:
@@ -247,8 +247,21 @@ def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, 
         server.run(transport="sse", host=h, port=p)
 
 
+def _loopback_api_host(host: str) -> str:
+    if host.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        if ip_address(host).is_loopback:
+            return host
+    except ValueError:
+        pass
+    raise click.ClickException(
+        "The REST API only binds to loopback. Use an HTTPS reverse proxy for remote access."
+    )
+
+
 @main.command()
-@click.option("--host", default=None, help="Host address to bind")
+@click.option("--host", default=None, help="Loopback address to bind")
 @click.option("--port", type=int, default=None, help="Port to bind")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
@@ -267,6 +280,7 @@ def api(ctx: click.Context, host: str | None, port: int | None, db_dir: str | No
 
     bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
     bind_port = port or (cfg.api_port if cfg else 8300)
+    bind_host = _loopback_api_host(bind_host)
     app = create_api_app(cfg)
     click.echo(f"Starting WeChat REST API at http://{bind_host}:{bind_port}...")
     uvicorn.run(app, host=bind_host, port=bind_port)
@@ -367,6 +381,7 @@ def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int 
         bind_host = host or (cfg.api_host if cfg else "127.0.0.1")
         api_p = port or (cfg.api_port if cfg else 8300)
         sse_p = mcp_port or 8301
+        bind_host = _loopback_api_host(bind_host)
 
         click.echo("=" * 60)
         click.echo("Starting unified wechat-mcp services:")

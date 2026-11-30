@@ -281,7 +281,7 @@ def test_cli_keys_wechat_not_running(cli_runner: CliRunner):
 
 
 def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
-    """wechat-mcp keys extracts keys via LLDB and prints masked keys."""
+    """wechat-mcp keys extracts keys via LLDB and prints database names without key material."""
     fake_keys = {
         "message/message_0.db": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "contact/contact.db": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
@@ -294,8 +294,8 @@ def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
             assert result.exit_code == 0
             assert "Successfully extracted 2 keys" in result.output
             assert "message/message_0.db" in result.output
-            # Key masking check: ensure full raw key is not dumped in plaintext stdout
-            assert "01234567...89abcdef" in result.output
+            assert "01234567" not in result.output
+            assert "89abcdef" not in result.output
 
 
 def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
@@ -311,7 +311,8 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
                 result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
                 assert result.exit_code == 0
                 assert "Successfully extracted 1 keys" in result.output
-                assert keys_out.is_file()
+                assert keys_out.stat().st_mode & 0o777 == 0o600
+                assert "abcdef01" not in result.output
                 content = json.loads(keys_out.read_text(encoding="utf-8"))
                 assert "message/message_1.db" in content
 
@@ -354,3 +355,12 @@ def test_cli_serve_modes(cli_runner: CliRunner):
                 assert "FastMCP SSE: http://127.0.0.1:8301/sse" in result.output
                 assert mock_thread.start.called
                 assert mock_srv.run.called
+
+
+@pytest.mark.parametrize("command", ["api", "serve"])
+def test_rest_rejects_non_loopback_bind(cli_runner: CliRunner, command: str) -> None:
+    with patch("uvicorn.run") as run:
+        result = cli_runner.invoke(main, [command, "--host", "0.0.0.0"])
+    assert result.exit_code == 1
+    assert "only binds to loopback" in result.output
+    run.assert_not_called()

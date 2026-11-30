@@ -45,10 +45,10 @@ from unittest.mock import AsyncMock, MagicMock
 import zlib
 
 from click.testing import CliRunner
-from fastapi.testclient import TestClient
 from pydantic import ValidationError
 import pytest
 
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 from wechat_mcp.api.server import create_api_app
 from wechat_mcp.cli import main
 from wechat_mcp.config import (
@@ -949,8 +949,8 @@ async def test_adv_mcp_push_subscription_cancellation_and_closed_manager() -> No
 def test_adv_api_boundary_query_parameters_validation(tmp_path: Path) -> None:
     """T5-ADV-08: REST endpoints reject out-of-bounds query parameters with HTTP 422."""
     reader = HistoryReader(tmp_path)
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
 
     # /api/chats boundary violations
     assert client.get("/api/chats?limit=0").status_code == 422
@@ -968,8 +968,8 @@ def test_adv_api_boundary_query_parameters_validation(tmp_path: Path) -> None:
 def test_adv_api_empty_query_and_whitespace_search(tmp_path: Path) -> None:
     """T5-ADV-09: /api/search rejects omitted or empty q with HTTP 422; whitespace queries handled safely."""
     reader = HistoryReader(tmp_path)
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
 
     # Missing q parameter
     r_missing = client.get("/api/search")
@@ -988,8 +988,8 @@ def test_adv_api_empty_query_and_whitespace_search(tmp_path: Path) -> None:
 def test_adv_api_path_traversal_session_ids_handling(tmp_path: Path) -> None:
     """T5-ADV-10: Path traversal sequences in session IDs either route to 404 or resolve to empty results without filesystem leakage."""
     reader = HistoryReader(tmp_path)
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
 
     # Direct traversal attempts normalized away by router
     r1 = client.get("/api/chats/..%2F..%2Fetc%2Fpasswd/messages")
@@ -1012,30 +1012,23 @@ def test_adv_api_path_traversal_session_ids_handling(tmp_path: Path) -> None:
         assert data["username"] == username
 
 
-def test_adv_api_cors_preflight_and_wildcard_origin(tmp_path: Path) -> None:
-    """T5-ADV-11: FastAPI REST service returns proper CORS preflight headers for untrusted origins."""
+def test_adv_api_rejects_cross_origin_preflight(tmp_path: Path) -> None:
+    """The local REST API does not grant browser cross-origin access."""
     reader = HistoryReader(tmp_path)
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
+    origin = {"Origin": "https://example.invalid"}
 
-    headers = {
-        "Origin": "https://hostile-site.malicious.com",
-        "Access-Control-Request-Method": "GET",
-        "Access-Control-Request-Headers": "Authorization, X-Custom-Header",
-    }
+    preflight = client.options(
+        "/api/chats",
+        headers={**origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert preflight.status_code == 405
+    assert "access-control-allow-origin" not in preflight.headers
 
-    # Preflight OPTIONS: when allow_credentials=True, Starlette reflects origin per W3C CORS spec
-    res_options = client.options("/api/chats", headers=headers)
-    assert res_options.status_code == 200
-    assert res_options.headers.get("access-control-allow-origin") in ("*", "https://hostile-site.malicious.com")
-    assert res_options.headers.get("access-control-allow-credentials") == "true"
-    assert "GET" in res_options.headers.get("access-control-allow-methods", "")
-
-    # Standard GET with Origin
-    res_get = client.get("/api/stats", headers={"Origin": "https://another-site.org"})
-    assert res_get.status_code == 200
-    assert res_get.headers.get("access-control-allow-origin") in ("*", "https://another-site.org")
-    assert res_get.headers.get("access-control-allow-credentials") == "true"
+    response = client.get("/api/stats", headers=origin)
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_adv_api_unhandled_database_error_fallback(tmp_path: Path) -> None:
@@ -1044,8 +1037,8 @@ def test_adv_api_unhandled_database_error_fallback(tmp_path: Path) -> None:
     reader.get_stats = MagicMock(
         side_effect=sqlite3.DatabaseError("file is not a database")
     )
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
 
     res = client.get("/api/stats")
     assert res.status_code == 200

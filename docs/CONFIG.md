@@ -42,7 +42,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_DB_DIR` | Auto-discovered | Path to WeChat `db_storage` folder |
 | `WECHAT_KEYS_FILE` | `~/.config/wechat-mcp/keys.json` | Path to extracted encryption keys |
 | `WECHAT_DECRYPTED_DIR` | `~/.local/share/wechat-mcp/decrypted` | Path for decrypted SQLite shards |
-| `WECHAT_API_HOST` | `127.0.0.1` | REST API bind host |
+| `WECHAT_RUNTIME_DIR` | `~/.local/share/wechat-mcp/runtime` | Runtime directory containing the REST token file |
+| `WECHAT_API_HOST` | `127.0.0.1` | REST API bind host (loopback only) |
 | `WECHAT_API_PORT` | `8300` | REST API bind port |
 | `WECHAT_SYNC_INTERVAL` | `20` | Interval in seconds between WAL checks |
 | `WECHAT_LOG_LEVEL` | `INFO` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
@@ -53,6 +54,19 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_SUMMARY_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | `WECHAT_SUMMARY_API_KEY` | None | API key for summary pipeline |
 | `WECHAT_SUMMARY_MODEL` | `gpt-4o-mini` | LLM model for link summaries |
+
+## REST authentication and private files
+
+The first launch of `wechat-mcp api` or `wechat-mcp serve --mode all` creates
+`api-token` in the runtime directory with owner-only permissions. Existing REST
+clients should read that file and send its contents as a bearer token. For remote
+clients, terminate HTTPS at a reverse proxy forwarding to the loopback listener.
+Stdio MCP clients use their existing configuration.
+
+Key extraction writes owner-only key files, including when invoked via `sudo`.
+On the next sync, the service tightens permissions on an existing key file and
+up-to-date decrypted databases it owns. If older files belong to another account,
+check their ownership and permissions before reusing them.
 
 ## MCP Client Configurations
 

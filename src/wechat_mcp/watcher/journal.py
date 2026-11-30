@@ -23,6 +23,8 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Union
 
+from wechat_mcp.private_files import prepare_private_database
+
 logger = logging.getLogger("wechat_mcp.watcher.journal")
 
 
@@ -61,7 +63,7 @@ class EventJournal:
 
     def _init_db(self) -> None:
         """Initialize database directory, tables, and indices."""
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_database(self.db_path)
         with self._get_connection() as conn:
             conn.execute(
                 """

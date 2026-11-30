@@ -146,9 +146,16 @@ ReferenceSummaryPipeline = SummaryPipeline
 ReferenceMCPHandler = MCPServerTestAdapter
 
 
+TEST_API_TOKEN = "test-rest-credential"
+
+
+def authenticated_api_client(app: FastAPI) -> TestClient:
+    return TestClient(app, headers={"Authorization": f"Bearer {TEST_API_TOKEN}"})
+
+
 def create_reference_fastapi_app(db_dir: Path) -> FastAPI:
     reader = HistoryReader(db_dir)
-    return create_api_app(reader=reader)
+    return create_api_app(reader=reader, api_token=TEST_API_TOKEN)
 
 
 # ---------------------------------------------------------------------------
@@ -215,8 +222,8 @@ def mock_mcp_server(synthetic_wechat_environment: Path) -> MCPServerTestAdapter:
 def mock_api_client(synthetic_wechat_environment: Path) -> Generator[TestClient, None, None]:
     """Yields FastAPI TestClient pointing to synthetic databases."""
     reader = HistoryReader(synthetic_wechat_environment)
-    app = create_api_app(reader=reader)
-    with TestClient(app) as client:
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    with authenticated_api_client(app) as client:
         yield client
 
 

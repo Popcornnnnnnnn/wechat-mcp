@@ -37,6 +37,7 @@ data/
 *.sqlite3
 
 # Encryption keys, credentials & local environment files
+api-token
 keys.json
 all_keys.json
 keys_*.json

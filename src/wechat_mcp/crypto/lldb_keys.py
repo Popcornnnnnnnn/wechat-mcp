@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from wechat_mcp.crypto.decrypt import PAGE_SZ, verify_page1_hmac
+from wechat_mcp.private_files import invoking_user_owner, private_output
 
 logger = logging.getLogger("wechat_mcp.crypto.lldb_keys")
 
@@ -104,7 +105,7 @@ def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
             if verify_page1_hmac(page1, key_bytes):
                 discovered[rel_path] = key_bytes.hex()
                 matched_any = True
-                logger.info("Matched key for %s: %s", rel_path, key_bytes.hex())
+                logger.info("Matched key for %s", rel_path)
 
         # If all target databases are matched, stop execution
         if target_dbs and len(discovered) >= len(target_dbs):
@@ -180,6 +181,29 @@ def run_lldb_extraction(
         logger.warning("No .db files found in %s", db_dir)
         return {}
 
+    with tempfile.TemporaryDirectory(prefix="wechat-keys-") as work_dir:
+        staged_keys = Path(work_dir) / "keys.json"
+        _capture_lldb_keys(target_pid, db_dir, target_dbs, staged_keys, timeout_seconds)
+        try:
+            with staged_keys.open(encoding="utf-8") as source:
+                raw = json.load(source)
+        except (OSError, ValueError):
+            return {}
+
+        if not raw:
+            return {}
+        with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
+            json.dump(raw, output, indent=2)
+        return {rel: info["enc_key"] for rel, info in raw.items()}
+
+
+def _capture_lldb_keys(
+    target_pid: int,
+    db_dir: Path,
+    target_dbs: Dict[str, bytes],
+    staged_keys: Path,
+    timeout_seconds: int,
+) -> None:
     # Create temporary python script for LLDB to execute
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as script_file:
         script_code = f"""
@@ -188,6 +212,7 @@ import json
 import struct
 import hashlib
 import hmac as hmac_mod
+import tempfile
 from pathlib import Path
 
 KEY_SZ = 32
@@ -222,7 +247,7 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
 
 discovered = {{}}
 seen_keys = set()
-output_path = Path({json.dumps(str(output_keys_file))})
+output_path = Path({json.dumps(str(staged_keys))})
 
 def bp_callback(frame, bp_loc, dict_):
     r_key = frame.FindRegister("x3")
@@ -251,9 +276,9 @@ def bp_callback(frame, bp_loc, dict_):
             continue
         if verify_page1(p1, key_bytes):
             discovered[rel] = {{"enc_key": key_bytes.hex()}}
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(output_path, "w") as out_f:
+            with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False) as out_f:
                 json.dump(discovered, out_f, indent=2)
+            Path(out_f.name).replace(output_path)
 
     return False
 """
@@ -284,16 +309,3 @@ def bp_callback(frame, bp_loc, dict_):
             os.unlink(script_file_path)
         except OSError:
             pass
-
-    # Read discovered keys
-    if output_keys_file.is_file():
-        try:
-            with open(output_keys_file, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            return {
-                rel: (v["enc_key"] if isinstance(v, dict) else v)
-                for rel, v in raw.items()
-            }
-        except Exception:
-            pass
-    return {}

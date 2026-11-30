@@ -17,11 +17,20 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
+import json
 from pathlib import Path
 import sqlite3
+import sys
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
 
 import pytest
 
+from wechat_mcp.config import load_config
+from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 from wechat_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error
@@ -276,3 +285,68 @@ def test_safe_error_details_recursive_sanitization():
     assert sanitized["nested"]["targets"][0] == "[REDACTED_WXID]"
     assert sanitized["nested"]["targets"][1] == "plain_text"
     assert sanitized["count"] == 42
+
+
+@pytest.mark.asyncio
+async def test_stdio_reads_synced_messages_without_rest_token(
+    synthetic_encrypted_wechat, tmp_path: Path,
+) -> None:
+    db_dir, key, _ = synthetic_encrypted_wechat
+    decrypted = tmp_path / "decrypted"
+    runtime = tmp_path / "runtime"
+    keys = tmp_path / "keys.json"
+    keys.write_text(
+        json.dumps({p.relative_to(db_dir).as_posix(): key.hex() for p in db_dir.rglob("*.db")})
+    )
+    keys.chmod(0o644)
+    settings = {
+        "db_dir": str(db_dir),
+        "decrypted_dir": str(decrypted),
+        "keys_file": str(keys),
+        "runtime_dir": str(runtime),
+    }
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(settings))
+
+    config = load_config(
+        config_file=config_file,
+        db_dir=db_dir,
+        decrypted_dir=decrypted,
+        keys_file=keys,
+    )
+    sync = SyncManager(config).sync_all()
+    assert sync.synced == sync.total > 0
+    assert keys.stat().st_mode & 0o777 == 0o600
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "wechat_mcp.cli", "mcp", "--transport", "stdio", "--config", str(config_file)],
+        env={
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "WECHAT_DB_DIR": str(db_dir),
+            "WECHAT_DECRYPTED_DIR": str(decrypted),
+            "WECHAT_KEYS_FILE": str(keys),
+            "WECHAT_RUNTIME_DIR": str(runtime),
+        },
+    )
+    async with stdio_client(params) as (receive, send):
+        async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=10)) as client:
+            await client.initialize()
+            tools = {tool.name for tool in (await client.list_tools()).tools}
+            assert {"wechat_chats", "wechat_messages", "wechat_search", "wechat_sync"} <= tools
+
+            async def call(name, arguments=None):
+                result = await client.call_tool(name, arguments)
+                assert not result.isError, result.content
+                if result.structuredContent is not None:
+                    return result.structuredContent
+                assert len(result.content) == 1 and isinstance(result.content[0], TextContent)
+                return json.loads(result.content[0].text)
+
+            assert (await call("wechat_sync"))["status"] == "synced"
+            assert (await call("wechat_chats"))["total"] > 0
+            assert (await call("wechat_messages", {"username": "wxid_alice111111"}))["count"] > 0
+            assert (await call("wechat_search", {"q": "Hello"}))["matches"] > 0
+
+    assert not (runtime / "api-token").exists()
+    assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600

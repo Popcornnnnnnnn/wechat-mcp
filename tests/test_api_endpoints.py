@@ -16,13 +16,16 @@
 """Unit tests for FastAPI REST query endpoints on port 8300 using TestClient."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import sqlite3
 
 from fastapi.testclient import TestClient
 import pytest
 
-from wechat_mcp.api.server import create_api_app
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
+from wechat_mcp.api.server import create_api_app, load_api_token
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 
@@ -70,8 +73,8 @@ def api_test_client(tmp_path: Path) -> TestClient:
         db.commit()
 
     reader = HistoryReader(db_storage)
-    app = create_api_app(reader=reader)
-    return TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    return authenticated_api_client(app)
 
 
 def test_get_stats_route(api_test_client: TestClient):
@@ -170,8 +173,8 @@ def test_cold_start_api_stats_on_empty_storage(tmp_path: Path):
     empty_dir.mkdir(parents=True)
 
     reader = HistoryReader(empty_dir)
-    app = create_api_app(reader=reader)
-    client = TestClient(app)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
 
     res = client.get("/api/stats")
     assert res.status_code == 200
@@ -184,3 +187,45 @@ def test_cold_start_api_stats_on_empty_storage(tmp_path: Path):
     assert data["to"] > 0
 
     reader.shards.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/api/stats"),
+        ("GET", "/api/chats"),
+        ("GET", "/api/chats/wxid_alice/messages"),
+        ("GET", "/api/contacts"),
+        ("GET", "/api/search?q=hello"),
+        ("POST", "/api/sync"),
+    ],
+)
+def test_rest_requires_token(api_test_client: TestClient, method: str, path: str) -> None:
+    client = TestClient(api_test_client.app)
+    assert client.request(method, path).status_code == 401
+    result = client.request(method, path, headers={"Authorization": "Bearer wrong"})
+    assert result.status_code == 401
+    assert result.headers["www-authenticate"] == "Bearer"
+
+
+def test_generated_token_is_private_and_shared_by_concurrent_starts(tmp_path: Path) -> None:
+    path = tmp_path / "runtime" / "api-token"
+    previous_mask = os.umask(0)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tokens = list(pool.map(load_api_token, [path] * 4))
+    finally:
+        os.umask(previous_mask)
+
+    assert len(set(tokens)) == 1
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert load_api_token(path) == tokens[0]
+
+
+def test_rest_app_loads_generated_token_from_runtime(tmp_path: Path, monkeypatch) -> None:
+    runtime = tmp_path / "runtime"
+    monkeypatch.setenv("WECHAT_RUNTIME_DIR", str(runtime))
+    client = TestClient(create_api_app(reader=HistoryReader(tmp_path)))
+    assert client.get("/api/stats").status_code == 401
+    token = (runtime / "api-token").read_text().strip()
+    assert client.get("/api/stats", headers={"Authorization": f"Bearer {token}"}).status_code == 200

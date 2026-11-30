@@ -69,6 +69,8 @@ wechat-mcp recall --interval 2.0                         # 持续防撤回监控
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # 同时启动 REST (:8300) 与 SSE (:8301)
 ```
 
+REST 客户端需要 Bearer Token，见 [REST 认证配置](docs/CONFIG.md#rest-authentication-and-private-files)。
+
 MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG.md](docs/CONFIG.md)）：
 
 ```json

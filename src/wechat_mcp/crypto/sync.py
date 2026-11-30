@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from wechat_mcp.config import Config, WeChatConfig, load_config
 from wechat_mcp.crypto.decrypt import decrypt_database
+from wechat_mcp.private_files import open_private_input, restrict_existing_database
 
 logger = logging.getLogger("wechat_mcp.crypto.sync")
 
@@ -152,13 +153,16 @@ class DatabaseCatalog:
 
 def checkpoint_wal_cli(sqlcipher_bin: Path, snap_db: Path, key_hex: str, timeout: int = 60) -> bool:
     """Tier 1: Checkpoint WAL using sqlcipher CLI executable."""
-    cmd = [
-        str(sqlcipher_bin),
-        str(snap_db),
-        f"PRAGMA key = \"x'{key_hex}'\";",
-        "PRAGMA wal_checkpoint(TRUNCATE);",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    commands = f"""PRAGMA key = "x'{key_hex}'";
+PRAGMA wal_checkpoint(TRUNCATE);
+"""
+    res = subprocess.run(
+        [str(sqlcipher_bin), "-batch", "-bail", str(snap_db)],
+        input=commands,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
     return res.returncode == 0
 
 
@@ -305,7 +309,14 @@ def sync_database_file(
         return SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_SRC)
 
     if not force and not is_stale(entry, dst_path):
-        return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
+        try:
+            restrict_existing_database(dst_path)
+        except FileNotFoundError:
+            pass  # A concurrent removal means there is nothing to reuse.
+        except OSError as error:
+            return SyncResult(entry.rel_path, SyncStatus.FAILED, error=str(error))
+        else:
+            return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
 
     key_bytes = bytes.fromhex(key) if isinstance(key, str) else key
     last_error: Optional[Exception] = None
@@ -329,21 +340,10 @@ def sync_database_file(
             # 2. Checkpoint WAL into snap_db
             checkpoint_wal(snap_db, snap_wal, key, sqlcipher_bin)
 
-            # 3. Decrypt to temporary file in destination directory (for atomic rename)
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
-            temp_dst = dst_path.with_name(f"{dst_path.name}.tmp.{os.getpid()}_{attempt}")
-
-            if decrypt_database(snap_db, temp_dst, key_bytes):
-                # 4. Atomic rename
-                os.replace(temp_dst, dst_path)
+            # Decryption publishes a private file atomically.
+            if decrypt_database(snap_db, dst_path, key_bytes):
                 return SyncResult(entry.rel_path, SyncStatus.SYNCED, (time.time() - t0) * 1000)
-            else:
-                if temp_dst.exists():
-                    try:
-                        temp_dst.unlink()
-                    except OSError:
-                        pass
-                raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
+            raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
 
         except Exception as e:
             last_error = e
@@ -435,7 +435,7 @@ class SyncManager:
         if not self.config.keys_file.is_file():
             return {}
         try:
-            with open(self.config.keys_file, "r", encoding="utf-8") as f:
+            with open_private_input(self.config.keys_file) as f:
                 raw = json.load(f)
             return {
                 rel: (info["enc_key"] if isinstance(info, dict) else info)
