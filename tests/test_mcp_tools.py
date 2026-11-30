@@ -29,6 +29,26 @@ from wechat_mcp.mcp.push import EventPush
 from wechat_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
 
 
+@pytest.mark.parametrize("legacy_directory_exists", [False, True])
+def test_mcp_startup_without_config_does_not_create_recall_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy_directory_exists: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    legacy = tmp_path / "decrypted"
+    if legacy_directory_exists:
+        legacy.mkdir()
+
+    def missing_config():
+        raise ValueError("No WeChat configuration")
+
+    monkeypatch.setattr("wechat_mcp.mcp.server.load_config", missing_config)
+    server = create_mcp_server()
+
+    assert not (legacy / "recall-archive.sqlite").exists()
+    assert legacy.exists() == legacy_directory_exists
+    assert server.recall_archive is None
+
+
 @pytest.fixture
 def test_reader(tmp_path: Path) -> HistoryReader:
     """Fixture providing a HistoryReader on synthetic data."""

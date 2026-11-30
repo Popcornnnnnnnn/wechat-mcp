@@ -87,21 +87,20 @@ def create_mcp_server(
     """Create and configure the FastMCP server with exactly 40 tools and resource push."""
     server = FastMCP("wechat")
 
-    if reader is None:
-        if config is None:
-            try:
-                config = load_config()
-                reader = HistoryReader(config.decrypted_dir)
-            except Exception as e:
-                logger.warning("Could not auto-load config for HistoryReader: %e", e)
-                reader = HistoryReader(Path("decrypted"))
-        else:
-            reader = HistoryReader(config.decrypted_dir)
-
-    if recall_archive is None:
+    if reader is None and config is None:
         try:
-            target_dir = getattr(reader, "db_dir", None) or (config.decrypted_dir if config else Path("decrypted"))
-            recall_archive = RecallArchive(target_dir, reader=reader)
+            config = load_config()
+        except Exception as e:
+            logger.warning("Could not auto-load config for HistoryReader: %s", e)
+
+    recall_dir = getattr(reader, "db_dir", None) or (config.decrypted_dir if config else None)
+    if reader is None:
+        reader = HistoryReader(recall_dir if recall_dir is not None else Path("decrypted"))
+
+    # The default reader can look for legacy data without opting into an archive write.
+    if recall_archive is None and recall_dir is not None:
+        try:
+            recall_archive = RecallArchive(recall_dir, reader=reader)
         except Exception as e:
             logger.debug("RecallArchive auto-initialization note: %s", e)
             recall_archive = None
