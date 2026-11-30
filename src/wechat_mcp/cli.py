@@ -27,7 +27,12 @@ from typing import Optional
 import click
 
 from wechat_mcp import __version__
-from wechat_mcp.config import discover_accounts, load_config
+from wechat_mcp.config import (
+    WeChatConfigError,
+    configured_decrypted_dir,
+    discover_accounts,
+    load_config,
+)
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.private_files import invoking_user_owner, private_output
@@ -228,16 +233,25 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.pass_context
 def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, db_dir: str | None, config: str | None) -> None:
     """Run the FastMCP server exposing 40 tools."""
+    from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
     config_file = _resolve_config_path(ctx, config)
     cfg = None
+    snapshot_dir = None
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir)
+    except WeChatConfigError as e:
+        snapshot_dir = configured_decrypted_dir(config_file)
+        logger.debug("Config load note: %s", e)
     except Exception as e:
         logger.debug("Config load note: %s", e)
 
-    server = create_mcp_server(cfg)
+    if snapshot_dir is not None and snapshot_dir.is_dir():
+        logger.info("Using configured decrypted history because the WeChat source is unavailable")
+        server = create_mcp_server(reader=HistoryReader(snapshot_dir))
+    else:
+        server = create_mcp_server(cfg)
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")

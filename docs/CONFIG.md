@@ -62,6 +62,8 @@ The first launch of `wechat-mcp api` or `wechat-mcp serve --mode all` creates
 clients should read that file and send its contents as a bearer token. For remote
 clients, terminate HTTPS at a reverse proxy forwarding to the loopback listener.
 Stdio MCP clients use their existing configuration.
+When WeChat source discovery fails, stdio can serve existing history from an
+explicitly configured `decrypted_dir` or `WECHAT_DECRYPTED_DIR`.
 
 Key extraction writes owner-only key files, including when invoked via `sudo`.
 On the next sync, the service tightens permissions on an existing key file and

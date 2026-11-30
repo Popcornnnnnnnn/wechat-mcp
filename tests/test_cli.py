@@ -28,7 +28,7 @@ import pytest
 from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
 from wechat_mcp import __version__
 from wechat_mcp.cli import main
-from wechat_mcp.config import AccountInfo, Config
+from wechat_mcp.config import AccountInfo, Config, WeChatConfigError
 
 
 @pytest.fixture
@@ -206,6 +206,27 @@ def test_cli_mcp_stdio_dispatch(cli_runner: CliRunner):
         result = cli_runner.invoke(main, ["mcp", "--transport", "stdio"])
         assert result.exit_code == 0
         mock_server.run.assert_called_once_with(transport="stdio")
+
+
+
+def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
+    cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WECHAT_DECRYPTED_DIR", raising=False)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"decrypted_dir": str(snapshot)}))
+
+    with (
+        patch("wechat_mcp.cli.load_config", side_effect=WeChatConfigError("no source")),
+        patch("wechat_mcp.mcp.create_mcp_server") as server,
+    ):
+        result = cli_runner.invoke(main, ["mcp", "--config", str(config)])
+
+    assert result.exit_code == 0
+    assert server.call_args.kwargs["reader"].db_dir == snapshot.resolve()
+    server.return_value.run.assert_called_once_with(transport="stdio")
 
 
 def test_cli_mcp_sse_dispatch(cli_runner: CliRunner):

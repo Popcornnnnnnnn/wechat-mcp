@@ -235,6 +235,28 @@ def discover_wechat_db_dir() -> Optional[Path]:
     return get_active_db_storage()
 
 
+def _read_config_file(
+    config_file: Path | str | None = None,
+) -> tuple[Path, Dict[str, Any]]:
+    default = get_user_home() / ".config/wechat-mcp/config.json"
+    path = Path(config_file or os.environ.get("WECHAT_CONFIG_FILE", default)).expanduser()
+    try:
+        with path.open(encoding="utf-8") as source:
+            data = json.load(source)
+    except (OSError, ValueError):
+        return path, {}
+    return path, data if isinstance(data, dict) else {}
+
+
+def configured_decrypted_dir(config_file: Path | str | None = None) -> Path | None:
+    """Resolve an explicitly configured snapshot without accessing WeChat's live source."""
+    _, config = _read_config_file(config_file)
+    configured = os.environ.get("WECHAT_DECRYPTED_DIR") or config.get("decrypted_dir")
+    if not isinstance(configured, str) or not configured:
+        return None
+    return Path(configured).expanduser().resolve()
+
+
 def load_config(
     config_file: Optional[Union[Path, str]] = None,
     db_dir: Optional[Union[Path, str]] = None,
@@ -244,16 +266,7 @@ def load_config(
 ) -> Config:
     """Load configuration with full precedence hierarchy: args > env > file > discovery."""
     home = get_user_home()
-    default_config_file = home / ".config/wechat-mcp/config.json"
-    target_config = Path(config_file or os.environ.get("WECHAT_CONFIG_FILE", default_config_file)).expanduser()
-
-    json_cfg: Dict[str, Any] = {}
-    if target_config.is_file():
-        try:
-            with open(target_config, "r", encoding="utf-8") as f:
-                json_cfg = json.load(f)
-        except Exception:
-            pass
+    target_config, json_cfg = _read_config_file(config_file)
 
     resolved_db_dir: Optional[Path] = None
     resolved_wxid: str = ""
