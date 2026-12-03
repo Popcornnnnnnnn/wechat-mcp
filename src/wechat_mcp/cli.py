@@ -424,5 +424,87 @@ def upgrade(check: bool, as_json: bool) -> None:
         sys.exit(code)
 
 
+@main.command()
+@click.option("--rules", type=click.Path(exists=True, dir_okay=False), default=None, help="JSON reply rules file")
+@click.option("--ledger", type=click.Path(), default=None, help="Outbound ledger SQLite path")
+@click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage or decrypted directory")
+@click.option("--transport-cmd", default=None, help="External send helper argv (shlex-parsed); receives request JSON on stdin")
+@click.option("--once", is_flag=True, help="Single poll+ingest+flush and exit")
+@click.option("--interval", "-i", type=float, default=10.0, help="Polling interval in seconds")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.pass_context
+def reply(
+    ctx: click.Context,
+    rules: str | None,
+    ledger: str | None,
+    db_dir: str | None,
+    transport_cmd: str | None,
+    once: bool,
+    interval: float,
+    config: str | None,
+) -> None:
+    """Run the auto-reply pipeline: read inbound, match rules, queue, deliver."""
+    import shlex
+    import time as _time
+
+    from wechat_mcp.db.reader import HistoryReader
+    from wechat_mcp.reply import (
+        CommandTransport,
+        NoopTransport,
+        OutboundLedger,
+        ReaderPollSource,
+        ReplyEngine,
+        RuleSet,
+    )
+
+    config_file = _resolve_config_path(ctx, config)
+    cfg = None
+    try:
+        cfg = load_config(config_file=config_file, db_dir=db_dir)
+    except Exception as e:
+        logger.debug("Config load note: %s", e)
+
+    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
+    if target_db_dir is None:
+        raise click.ClickException("No database directory. Pass --db-dir or configure wechat-mcp.")
+    reader = HistoryReader(target_db_dir)
+    self_wxid = cfg.wxid if cfg else ""
+
+    ruleset = RuleSet.from_file(rules) if rules else RuleSet([])
+    if not ruleset.rules:
+        click.secho("Warning: no reply rules configured; nothing will be queued.", fg="yellow", err=True)
+
+    ledger_path = Path(ledger) if ledger else (
+        (cfg.runtime_dir / "reply-queue.sqlite") if cfg else Path("reply-queue.sqlite")
+    )
+    out_ledger = OutboundLedger(ledger_path)
+    transport = CommandTransport(shlex.split(transport_cmd)) if transport_cmd else NoopTransport()
+    sessions = sorted(ruleset.sessions) if (ruleset.rules and not ruleset.has_catch_all) else None
+    source = ReaderPollSource(reader, self_wxid=self_wxid, sessions=sessions)
+    engine = ReplyEngine(out_ledger, ruleset, self_wxid=self_wxid, transport=transport, source=source)
+
+    click.echo(
+        f"Reply pipeline: ledger={ledger_path} "
+        f"transport={'command' if transport_cmd else 'noop'} sessions={sessions or 'all'}"
+    )
+    if once:
+        click.echo(json.dumps(engine.run_once(), ensure_ascii=False))
+        return
+
+    click.echo(f"Polling every {interval}s (Ctrl+C to stop)...")
+    try:
+        while True:
+            summary = engine.run_once()
+            if any(
+                value
+                for key, value in summary.items()
+                if key.startswith("in_queued") or key.startswith("out_sent")
+            ):
+                click.echo(json.dumps(summary, ensure_ascii=False))
+            _time.sleep(interval)
+    except KeyboardInterrupt:
+        click.echo("\nStopping reply pipeline.")
+
+
 if __name__ == "__main__":
     main()

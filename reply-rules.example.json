@@ -1,0 +1,19 @@
+{
+  "rules": [
+    {
+      "name": "self-echo-test",
+      "session": "filehelper",
+      "match": "any",
+      "pattern": "",
+      "body": "auto-reply test: {body}",
+      "priority": 100
+    },
+    {
+      "name": "greeting",
+      "match": "contains",
+      "pattern": "你好",
+      "body": "你好，{sender}！（自动回复）",
+      "priority": 10
+    }
+  ]
+}
