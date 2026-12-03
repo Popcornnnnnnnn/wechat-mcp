@@ -26,6 +26,7 @@ class ReplyRule:
     name: str
     body: str
     session: Optional[str] = None
+    target_name: Optional[str] = None
     match: str = "contains"
     pattern: str = ""
     reply_quote: bool = False
@@ -76,6 +77,7 @@ class RuleSet:
                     name=str(entry.get("name") or f"rule{i}"),
                     body=str(entry.get("body", "")),
                     session=entry.get("session"),
+                    target_name=entry.get("target_name"),
                     match=str(entry.get("match", "contains")),
                     pattern=str(entry.get("pattern", "")),
                     reply_quote=bool(entry.get("reply_quote", False)),

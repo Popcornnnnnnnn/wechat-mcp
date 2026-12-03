@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.reply.models import (
@@ -35,6 +35,7 @@ class ReplyEngine:
         transport: Optional[SendTransport] = None,
         source: Optional[MessageSource] = None,
         max_delivery_per_flush: int = 100,
+        resolve_display_name: Optional[Callable[[str], str]] = None,
     ):
         self.ledger = ledger
         self.ruleset = ruleset
@@ -42,10 +43,24 @@ class ReplyEngine:
         self.transport = transport or NoopTransport()
         self.source = source
         self.max_delivery_per_flush = max(1, int(max_delivery_per_flush))
+        self.resolve_display_name = resolve_display_name
 
     @staticmethod
     def idempotency_key(msg: IncomingMessage) -> str:
         return f"reply:{msg.session}:{msg.msg_id}"
+
+    def _display_name(self, session: str, override: Optional[str]) -> str:
+        """Resolve the UI-facing chat name used for search-style transports."""
+        if override:
+            return override
+        if self.resolve_display_name:
+            try:
+                name = self.resolve_display_name(session)
+                if name:
+                    return name
+            except Exception as e:
+                logger.debug("display name resolve failed for %s: %s", session, e)
+        return session
 
     def ingest(self, messages: Iterable[IncomingMessage]) -> Dict[str, int]:
         stats = {
@@ -78,7 +93,10 @@ class ReplyEngine:
                 body=match.body,
                 source_msg_id=msg.msg_id,
                 reply_to=str(msg.msg_id) if match.rule.reply_quote else None,
-                metadata={"rule": match.rule.name},
+                metadata={
+                    "rule": match.rule.name,
+                    "display_name": self._display_name(msg.session, match.rule.target_name),
+                },
             )
             if self.ledger.enqueue(req):
                 stats["queued"] += 1

@@ -251,3 +251,59 @@ def test_reader_poll_source_maps_and_dedupes(tmp_path):
 def test_message_from_row_defaults():
     m = message_from_row("wxid_x@chatroom", {"server_id": 3, "content": "yo", "type": 1})
     assert m.msg_id == 3 and m.text == "yo" and m.is_group is True and m.msg_type == 1
+
+
+def test_rule_target_name_overrides_resolver(tmp_path):
+    import json as _json
+
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any", target_name="File Transfer")])
+    eng = ReplyEngine(
+        led, rs, self_wxid="me", transport=NoopTransport(),
+        resolve_display_name=lambda s: "SHOULD_NOT_USE",
+    )
+    eng.ingest([_msg(msg_id=11)])
+    meta = _json.loads(led.get("reply:wxid_alice:11")["metadata"])
+    assert meta["display_name"] == "File Transfer"
+
+
+def test_engine_resolves_display_name(tmp_path):
+    import json as _json
+
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+    eng = ReplyEngine(
+        led, rs, self_wxid="me", transport=NoopTransport(),
+        resolve_display_name=lambda s: "Resolved:" + s,
+    )
+    eng.ingest([_msg(msg_id=12)])
+    meta = _json.loads(led.get("reply:wxid_alice:12")["metadata"])
+    assert meta["display_name"] == "Resolved:wxid_alice"
+
+
+def test_engine_resolver_error_falls_back_to_session(tmp_path):
+    import json as _json
+
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+
+    def boom(session: str) -> str:
+        raise RuntimeError("nope")
+
+    eng = ReplyEngine(
+        led, rs, self_wxid="me", transport=NoopTransport(), resolve_display_name=boom
+    )
+    eng.ingest([_msg(msg_id=13)])
+    meta = _json.loads(led.get("reply:wxid_alice:13")["metadata"])
+    assert meta["display_name"] == "wxid_alice"
+
+
+def test_engine_no_resolver_defaults_to_session(tmp_path):
+    import json as _json
+
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+    eng = ReplyEngine(led, rs, self_wxid="me", transport=NoopTransport())
+    eng.ingest([_msg(msg_id=14)])
+    meta = _json.loads(led.get("reply:wxid_alice:14")["metadata"])
+    assert meta["display_name"] == "wxid_alice"

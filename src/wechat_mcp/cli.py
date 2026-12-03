@@ -470,6 +470,12 @@ def reply(
     reader = HistoryReader(target_db_dir)
     self_wxid = cfg.wxid if cfg else ""
 
+    def _resolve_display_name(session: str) -> str:
+        try:
+            return reader.sender.resolve_display_name(session)
+        except Exception:
+            return session
+
     ruleset = RuleSet.from_file(rules) if rules else RuleSet([])
     if not ruleset.rules:
         click.secho("Warning: no reply rules configured; nothing will be queued.", fg="yellow", err=True)
@@ -481,7 +487,14 @@ def reply(
     transport = CommandTransport(shlex.split(transport_cmd)) if transport_cmd else NoopTransport()
     sessions = sorted(ruleset.sessions) if (ruleset.rules and not ruleset.has_catch_all) else None
     source = ReaderPollSource(reader, self_wxid=self_wxid, sessions=sessions)
-    engine = ReplyEngine(out_ledger, ruleset, self_wxid=self_wxid, transport=transport, source=source)
+    engine = ReplyEngine(
+        out_ledger,
+        ruleset,
+        self_wxid=self_wxid,
+        transport=transport,
+        source=source,
+        resolve_display_name=_resolve_display_name,
+    )
 
     click.echo(
         f"Reply pipeline: ledger={ledger_path} "

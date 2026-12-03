@@ -76,6 +76,38 @@ That helper is the place to call the reverse-engineered send path (the instrumen
 client driver). The ledger guarantees a given inbound message is delivered at most
 once, so retries are safe.
 
+## CGEvent send transport (`wxsend`)
+
+`wxrev/harness/wxsend` is a working, injection-free transport: it drives the official
+WeChat UI with synthetic events (open chat by search, paste body, click Send).
+
+```
+wechat-mcp reply --rules rules.json \
+  --transport-cmd "<WXREV_DIR>/harness/wxsend json"
+```
+
+It reads the standard transport JSON on stdin. For the search step it uses
+`display_name` (top-level, or `metadata.display_name`). The pipeline fills that in
+automatically: a rule's optional `target_name` wins; otherwise it resolves the session
+with `HistoryReader.sender.resolve_display_name` (this returns the localized name, e.g.
+`文件传输助手`, so set `target_name` when your WeChat UI is in another language);
+otherwise it falls back to the raw session id.
+
+Rules example with an explicit display name:
+
+```json
+{ "name": "greet", "session": "filehelper", "target_name": "File Transfer",
+  "match": "any", "body": "auto-reply: {body}" }
+```
+
+Requirements / caveats:
+
+- The helper needs **Accessibility** permission (it posts `CGEvent`).
+- It uses window-relative coordinates; retune with `wxsend bounds` + `WS_*` env if the
+  window is resized.
+- WeChat's login panel is Secure-Input protected, so log in manually; `wxsend` drives
+  the logged-in window only.
+
 ## Safety
 
 - Rules are deterministic — no LLM, no unbounded chatter.
