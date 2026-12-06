@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import sns_crypto
-from ..mcp.errors import redact_sensitive
 from ..private_files import private_output
 
 _MEDIA_TYPES = {"1": "image", "2": "image", "6": "video"}
@@ -337,6 +336,8 @@ class MomentsReader:
         try:
             data = self._fetch(base, token)
         except Exception as error:
+            from ..mcp.errors import redact_sensitive
+
             return {
                 "schema": "wechat.core.v1",
                 "status": "fetch_failed",

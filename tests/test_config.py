@@ -453,3 +453,26 @@ def test_config_media_and_send_env_precedence_and_redaction(tmp_path: Path, monk
     assert d["send_api_token_configured"] is True
     assert "00112233445566778899aabbccddeeff" not in json.dumps(d)
     assert "secret-send-token" not in json.dumps(d)
+
+
+def test_config_whisper_and_transcribe_settings(tmp_path: Path, monkeypatch):
+    """whisper_model_path and transcribe_cmd load cleanly from env and config JSON."""
+    db_dir = tmp_path / "wxid_test" / "db_storage"
+    db_dir.mkdir(parents=True)
+    model_file = tmp_path / "ggml-base.bin"
+    model_file.write_bytes(b"")
+
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps({"db_dir": str(db_dir), "transcribe_cmd": "mlx_whisper {wav}"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("WECHAT_WHISPER_MODEL", str(model_file))
+
+    cfg = load_config(config_file=cfg_file)
+    assert cfg.whisper_model_path == model_file.resolve()
+    assert cfg.transcribe_cmd == "mlx_whisper {wav}"
+    d = cfg.to_dict()
+    assert d["whisper_model_path"] == str(model_file.resolve())
+    assert d["transcribe_cmd"] == "mlx_whisper {wav}"
+

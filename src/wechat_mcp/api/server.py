@@ -30,8 +30,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from wechat_mcp import __version__
 from wechat_mcp.config import Config, get_user_home, load_config
 from wechat_mcp.crypto.sync import SyncManager
+from wechat_mcp.db.dossier import DossierBuilder
+from wechat_mcp.db.favorites import FavoritesReader
+from wechat_mcp.db.moments import MomentsReader
+from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.private_files import open_private_input, private_output
+from wechat_mcp.watcher.recall import RecallArchive
 
 logger = logging.getLogger("wechat_mcp.api.server")
 
@@ -104,6 +109,36 @@ def create_api_app(
         dependencies=[Depends(require_token)],
     )
 
+    base_data_dir = Path(
+        getattr(reader, "db_dir", None) or (config.decrypted_dir if config else "decrypted")
+    )
+    favorites_reader = FavoritesReader(base_data_dir, reader=reader)
+    multimodal_index = MultimodalIndex(base_data_dir)
+    try:
+        moments_reader = MomentsReader(
+            base_data_dir, container_dir=config.wechat_base_dir if config else None
+        )
+    except Exception:
+        moments_reader = None
+    recall_path = (
+        config.recall_archive_path
+        if config is not None and config.recall_archive_path is not None
+        else (base_data_dir / "recall-archive.sqlite")
+    )
+    recall_archive = None
+    if recall_path.is_file():
+        try:
+            recall_archive = RecallArchive(base_data_dir, archive_path=recall_path, reader=reader)
+        except Exception:
+            recall_archive = None
+    dossier_builder = DossierBuilder(
+        reader,
+        moments_reader=moments_reader,
+        recall_archive=recall_archive,
+        favorites_reader=favorites_reader,
+        self_wxid=config.wxid if config else None,
+    )
+
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
         """Aggregate statistics across chats, messages, and contacts."""
@@ -166,6 +201,50 @@ def create_api_app(
     ) -> List[Dict[str, Any]]:
         """Global message content search across conversation tables."""
         return reader.search_messages(query=q, limit=limit)
+
+    @app.get("/api/dossier/{contact}")
+    def dossier_endpoint(
+        contact: str,
+        days: int = Query(90, ge=0, le=3650),
+        max_messages: int = Query(100, ge=1, le=500),
+    ) -> Dict[str, Any]:
+        """Build an offline pre-meeting person dossier for a contact."""
+        return dossier_builder.build(contact, days=days, max_messages=max_messages)
+
+    @app.get("/api/favorites")
+    def favorites_endpoint(
+        q: Optional[str] = Query(None),
+        limit: int = Query(20, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        fav_type: Optional[str] = Query(None, alias="type"),
+        tag: Optional[str] = Query(None),
+    ) -> Dict[str, Any]:
+        """List or search parsed WeChat Favorites from decrypted favorite.db."""
+        if q and q.strip():
+            return favorites_reader.search_favorites(
+                q, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+            )
+        return favorites_reader.list_favorites(
+            limit=limit, offset=offset, type_filter=fav_type, tag=tag
+        )
+
+    @app.get("/api/index/stats")
+    def index_stats_endpoint() -> Dict[str, Any]:
+        """Return status and counts of the private FTS5 multimodal index."""
+        return multimodal_index.stats()
+
+    @app.get("/api/index/search")
+    def index_search_endpoint(
+        q: str = Query(..., min_length=1),
+        kind: Optional[str] = Query(None),
+        session: Optional[str] = Query(None),
+        limit: int = Query(20, ge=1, le=200),
+        offset: int = Query(0, ge=0),
+    ) -> Dict[str, Any]:
+        """Search Favorites, OCR images, and Whisper voice transcripts in the FTS5 index."""
+        return multimodal_index.search(
+            q, kind=kind, session=session, limit=limit, offset=offset
+        )
 
     @app.post("/api/sync")
     def post_sync() -> Dict[str, Any]:

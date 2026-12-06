@@ -1,0 +1,648 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Offline pre-meeting person dossier aggregator with deterministic open-loop cues."""
+from __future__ import annotations
+
+import contextlib
+import logging
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
+
+logger = logging.getLogger("wechat_mcp.db.dossier")
+
+_QUESTION_RE = re.compile(
+    r"([?？]|请问|能不能|可以吗|行吗|好吗|对吗|是不是|有没有|什么时候|啥时候|多久|多少|能否|是否)"
+)
+_COMMITMENT_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("will_send", re.compile(r"(我发你|发给你|明天发|回头发|一会儿发|稍后发|等下发)")),
+    ("will_follow_up", re.compile(r"(我确认一下|我来跟进|我安排|同步你|帮你看|答应|跟进一下)")),
+    ("schedule_cue", re.compile(r"(下周|周[一二三四五六日天]|明早|今晚|明天上午|明天下午)")),
+    (
+        "en_commitment",
+        re.compile(
+            r"(?i)\b(i'?ll send|i will send|will send|send over|follow up|let me check|get back to you|by friday|tomorrow)\b"
+        ),
+    ),
+)
+
+_MEDIA_LABEL_BY_TYPE = {
+    3: "image",
+    34: "voice",
+    43: "video",
+    49: "file_or_link",
+}
+
+
+def _extract_media_title(content: str, msg_type: int) -> str:
+    raw = (content or "").strip()
+    if not raw:
+        return _MEDIA_LABEL_BY_TYPE.get(msg_type, f"type_{msg_type}")
+    if raw.startswith("<"):
+        try:
+            root = ET.fromstring(raw)
+            title = (
+                root.findtext(".//appmsg/title")
+                or root.findtext(".//title")
+                or root.findtext(".//datatitle")
+                or ""
+            ).strip()
+            if title:
+                return title[:160]
+        except ET.ParseError:
+            pass
+    return _MEDIA_LABEL_BY_TYPE.get(msg_type, raw[:120])
+
+
+def _is_from_contact(msg: Dict[str, Any], contact_username: str, self_wxid: Optional[str] = None) -> bool:
+    sender_wxid = str(msg.get("sender_wxid") or "").strip()
+    if sender_wxid:
+        if sender_wxid == contact_username:
+            return True
+        if self_wxid and sender_wxid == self_wxid:
+            return False
+        return False
+    if msg.get("is_sender") is not None:
+        return not bool(msg.get("is_sender"))
+    return msg.get("status") != 2
+
+
+def _extract_open_loops(
+    chronological_messages: List[Dict[str, Any]],
+    contact_username: str,
+    contact_name: str,
+    self_wxid: Optional[str] = None,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Extract deterministic unanswered questions and commitment cues from 1:1 messages."""
+    text_msgs = [
+        m for m in chronological_messages
+        if int(m.get("type") or 0) == 1 and str(m.get("content") or "").strip()
+    ]
+
+    unanswered: List[Dict[str, Any]] = []
+    commitments: List[Dict[str, Any]] = []
+    seen_commitments: set[Tuple[int, str]] = set()
+
+    n = len(text_msgs)
+    for idx, msg in enumerate(text_msgs):
+        text = str(msg.get("content") or "").strip()
+        ts = int(msg.get("create_time") or msg.get("ts") or 0)
+        from_contact = _is_from_contact(msg, contact_username, self_wxid=self_wxid)
+
+        is_question = bool(_QUESTION_RE.search(text))
+        if is_question:
+            has_reply = any(
+                _is_from_contact(later, contact_username, self_wxid=self_wxid) != from_contact
+                for later in text_msgs[idx + 1 :]
+            )
+            if not has_reply:
+                unanswered.append(
+                    {
+                        "create_time": ts,
+                        "direction": "incoming" if from_contact else "outgoing",
+                        "speaker": contact_name if from_contact else "self",
+                        "text": text[:300],
+                    }
+                )
+
+        for cue_name, pat in _COMMITMENT_PATTERNS:
+            if cue_name == "schedule_cue" and is_question:
+                continue
+            if pat.search(text):
+                key = (ts, text[:120])
+                if key not in seen_commitments:
+                    seen_commitments.add(key)
+                    commitments.append(
+                        {
+                            "create_time": ts,
+                            "who": "contact" if from_contact else "self",
+                            "speaker": contact_name if from_contact else "self",
+                            "matched_cue": cue_name,
+                            "text": text[:300],
+                        }
+                    )
+                break
+
+        if idx == n - 1:
+            break
+
+    unanswered.sort(key=lambda item: item["create_time"], reverse=True)
+    commitments.sort(key=lambda item: item["create_time"], reverse=True)
+    return {
+        "unanswered_questions": unanswered[:20],
+        "commitments": commitments[:20],
+    }
+
+
+class DossierBuilder:
+    """Offline pre-meeting person dossier across DMs, groups, Moments, files, recalls, and favorites."""
+
+    def __init__(
+        self,
+        reader: Any,
+        *,
+        moments_reader: Optional[Any] = None,
+        recall_archive: Optional[Any] = None,
+        favorites_reader: Optional[Any] = None,
+        self_wxid: Optional[str] = None,
+    ) -> None:
+        self.reader = reader
+        self.moments_reader = moments_reader
+        self.recall_archive = recall_archive
+        self.favorites_reader = favorites_reader
+        self.self_wxid = self_wxid
+
+    def resolve_contact(self, query: str, limit: int = 10) -> Dict[str, Any]:
+        """Resolve a contact query (username, remark, nick_name, or alias) into ranked candidates."""
+        needle = (query or "").strip()
+        if not needle:
+            return {"query": query, "found": False, "primary": None, "candidates": []}
+
+        needle_low = needle.lower()
+        candidates_by_user: Dict[str, Dict[str, Any]] = {}
+
+        def _score_candidate(item: Dict[str, Any]) -> Tuple[int, int, str]:
+            uname = str(item.get("username") or "").lower()
+            alias = str(item.get("alias") or "").lower()
+            remark = str(item.get("remark") or "").lower()
+            nick = str(item.get("nick_name") or "").lower()
+            disp = str(item.get("display_name") or "").lower()
+            is_room = "@chatroom" in uname
+            room_penalty = 0 if ("@chatroom" in needle_low or not is_room) else 1
+
+            if uname == needle_low or alias == needle_low:
+                rank = 0
+            elif remark == needle_low or nick == needle_low or disp == needle_low:
+                rank = 1
+            elif any(f.startswith(needle_low) for f in (remark, nick, disp, alias, uname) if f):
+                rank = 2
+            else:
+                rank = 3
+            return (room_penalty, rank, disp or uname)
+
+        list_contacts = getattr(self.reader, "list_contacts", None)
+        if callable(list_contacts):
+            try:
+                for row in list_contacts(query=needle, limit=50):
+                    uname = str(row.get("username") or "").strip()
+                    if not uname:
+                        continue
+                    disp = (
+                        row.get("display_name")
+                        or row.get("remark")
+                        or row.get("nick_name")
+                        or row.get("alias")
+                        or uname
+                    )
+                    candidates_by_user[uname] = {
+                        "username": uname,
+                        "display_name": disp,
+                        "remark": row.get("remark") or "",
+                        "nick_name": row.get("nick_name") or "",
+                        "alias": row.get("alias") or "",
+                    }
+            except Exception as exc:
+                logger.debug("list_contacts error during dossier resolve: %s", exc)
+
+        list_chats = getattr(self.reader, "list_chats", None)
+        if callable(list_chats):
+            try:
+                for chat in list_chats(limit=500):
+                    uname = str(chat.get("username") or "").strip()
+                    disp = str(chat.get("display_name") or uname).strip()
+                    if not uname:
+                        continue
+                    if needle_low in uname.lower() or needle_low in disp.lower():
+                        existing = candidates_by_user.setdefault(
+                            uname,
+                            {
+                                "username": uname,
+                                "display_name": disp,
+                                "remark": "",
+                                "nick_name": "",
+                                "alias": "",
+                            },
+                        )
+                        existing["last_timestamp"] = chat.get("last_timestamp") or 0
+                        existing["last_summary"] = chat.get("summary") or ""
+            except Exception as exc:
+                logger.debug("list_chats error during dossier resolve: %s", exc)
+
+        ranked = sorted(candidates_by_user.values(), key=_score_candidate)[:limit]
+        return {
+            "query": query,
+            "found": bool(ranked),
+            "primary": ranked[0] if ranked else None,
+            "candidates": ranked,
+        }
+
+    def _collect_shared_groups(
+        self,
+        contact_username: str,
+        since_ts: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        contact_db = getattr(self.reader, "contact_db", None)
+        if contact_db is None or not isinstance(contact_db, Path) or not contact_db.is_file():
+            return []
+
+        chat_meta: Dict[str, Dict[str, Any]] = {}
+        list_chats = getattr(self.reader, "list_chats", None)
+        if callable(list_chats):
+            try:
+                for chat in list_chats(limit=500):
+                    uname = str(chat.get("username") or "")
+                    if uname.endswith("@chatroom"):
+                        chat_meta[uname] = chat
+            except Exception:
+                pass
+
+        groups: List[Dict[str, Any]] = []
+        try:
+            with contextlib.closing(
+                sqlite3.connect(
+                    f"file:{contact_db.resolve().as_posix()}?mode=ro",
+                    uri=True,
+                )
+            ) as db:
+                db.row_factory = sqlite3.Row
+                tables = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                if not {"chat_room", "chatroom_member"}.issubset(tables):
+                    return []
+
+                member_ids: List[int] = []
+                if "contact" in tables:
+                    member_ids.extend(
+                        int(r[0])
+                        for r in db.execute(
+                            "SELECT id FROM contact WHERE username = ?;",
+                            (contact_username,),
+                        ).fetchall()
+                    )
+                if "name2id" in tables:
+                    member_ids.extend(
+                        int(r[0])
+                        for r in db.execute(
+                            "SELECT rowid FROM name2id WHERE username = ?;",
+                            (contact_username,),
+                        ).fetchall()
+                    )
+                unique_ids = sorted(set(member_ids))
+                if not unique_ids:
+                    return []
+
+                placeholders = ",".join("?" for _ in unique_ids)
+                if "contact" in tables:
+                    rows = db.execute(
+                        f"""
+                        SELECT DISTINCT r.id AS room_id, r.username AS room_username,
+                               COALESCE(NULLIF(c.remark, ''), NULLIF(c.nick_name, ''), r.username) AS room_name,
+                               (SELECT COUNT(*) FROM chatroom_member cm2 WHERE cm2.room_id = r.id) AS member_count
+                        FROM chatroom_member cm
+                        JOIN chat_room r ON r.id = cm.room_id
+                        LEFT JOIN contact c ON c.username = r.username
+                        WHERE cm.member_id IN ({placeholders});
+                        """,
+                        unique_ids,
+                    ).fetchall()
+                else:
+                    rows = db.execute(
+                        f"""
+                        SELECT DISTINCT r.id AS room_id, r.username AS room_username,
+                               r.username AS room_name,
+                               (SELECT COUNT(*) FROM chatroom_member cm2 WHERE cm2.room_id = r.id) AS member_count
+                        FROM chatroom_member cm
+                        JOIN chat_room r ON r.id = cm.room_id
+                        WHERE cm.member_id IN ({placeholders});
+                        """,
+                        unique_ids,
+                    ).fetchall()
+
+                for r in rows:
+                    room_uname = str(r["room_username"] or "")
+                    if not room_uname:
+                        continue
+                    meta = chat_meta.get(room_uname, {})
+                    groups.append(
+                        {
+                            "username": room_uname,
+                            "display_name": str(meta.get("display_name") or r["room_name"] or room_uname),
+                            "member_count": int(r["member_count"] or 0),
+                            "last_timestamp": int(meta.get("last_timestamp") or 0),
+                            "recent_contact_messages": 0,
+                        }
+                    )
+        except sqlite3.Error as exc:
+            logger.debug("Shared groups query error: %s", exc)
+            return []
+
+        groups.sort(key=lambda g: g["last_timestamp"], reverse=True)
+
+        # Sample recent activity from this person in up to top 5 active shared groups
+        get_messages = getattr(self.reader, "get_messages", None)
+        if callable(get_messages):
+            for grp in groups[:5]:
+                try:
+                    tail = self._fetch_recent_messages(
+                        grp["username"], max_messages=60, since_ts=since_ts
+                    )
+                    authored = [
+                        m for m in tail if m.get("sender_wxid") == contact_username
+                    ]
+                    grp["recent_contact_messages"] = len(authored)
+                    if authored:
+                        latest = authored[-1]
+                        grp["latest_contact_message"] = {
+                            "create_time": latest.get("create_time") or 0,
+                            "content": str(latest.get("content") or "")[:160],
+                        }
+                except Exception:
+                    continue
+
+        return groups
+
+    def _fetch_recent_messages(
+        self,
+        username: str,
+        *,
+        max_messages: int,
+        since_ts: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        get_messages = getattr(self.reader, "get_messages", None)
+        if not callable(get_messages):
+            return []
+        probe = get_messages(username, limit=1, offset=0, since_time=since_ts)
+        total = int(probe.get("total") or 0)
+        if total <= 0:
+            return []
+        offset = max(0, total - max_messages)
+        page = get_messages(username, limit=max_messages, offset=offset, since_time=since_ts)
+        return list(page.get("messages") or [])
+
+    def build(
+        self,
+        contact_query: str,
+        *,
+        days: int = 90,
+        max_messages: int = 100,
+    ) -> Dict[str, Any]:
+        """Build a bounded offline person dossier across local decrypted WeChat sources."""
+        days = max(0, int(days))
+        max_messages = max(1, min(int(max_messages), 500))
+        since_ts = int(time.time()) - days * 86400 if days > 0 else None
+
+        resolution = self.resolve_contact(contact_query)
+        primary = resolution.get("primary")
+        if not primary:
+            return {
+                "schema": "wechat.core.v1",
+                "found": False,
+                "query": contact_query,
+                "contact": None,
+                "candidates": [],
+                "window_days": days,
+                "relationship": {"dm_count": 0, "first_seen": None, "last_seen": None},
+                "direct_messages": [],
+                "shared_groups": [],
+                "shared_media": [],
+                "moments": [],
+                "recalls": [],
+                "favorites": [],
+                "open_loops": {"unanswered_questions": [], "commitments": []},
+                "freshness": int(time.time()),
+            }
+
+        username = primary["username"]
+        display_name = primary["display_name"]
+
+        # 1. Direct Messages (chronological tail up to max_messages)
+        probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
+            username, limit=1, offset=0, since_time=since_ts
+        )
+        dm_total_in_window = int(probe_all.get("total") or 0)
+        chrono_msgs = self._fetch_recent_messages(
+            username, max_messages=max_messages, since_ts=since_ts
+        )
+        first_seen = int(chrono_msgs[0].get("create_time") or 0) if chrono_msgs else None
+        last_seen = int(chrono_msgs[-1].get("create_time") or 0) if chrono_msgs else None
+
+        dm_preview = [
+            {
+                "create_time": int(m.get("create_time") or 0),
+                "time": m.get("time") or "",
+                "sender": "contact" if _is_from_contact(m, username, self.self_wxid) else "self",
+                "sender_name": m.get("sender") or display_name,
+                "type": int(m.get("type") or 0),
+                "type_name": m.get("type_name") or "",
+                "content": str(m.get("content") or "")[:300],
+            }
+            for m in reversed(chrono_msgs[-30:])
+        ]
+
+        # 2. Deterministic open loops
+        open_loops = _extract_open_loops(
+            chrono_msgs, username, display_name, self_wxid=self.self_wxid
+        )
+
+        # 3. Shared groups
+        shared_groups = self._collect_shared_groups(username, since_ts=since_ts)
+
+        # 4. Shared media / files
+        shared_media: List[Dict[str, Any]] = []
+        iter_media = getattr(self.reader, "iter_media_messages", None)
+        if callable(iter_media):
+            try:
+                raw_media = iter_media(session=username, since=since_ts or 0, limit=25)
+                for m in raw_media[:25]:
+                    m_type = int(m.get("type") or 0)
+                    shared_media.append(
+                        {
+                            "server_id": m.get("server_id"),
+                            "create_time": int(m.get("create_time") or 0),
+                            "type": m_type,
+                            "media_kind": _MEDIA_LABEL_BY_TYPE.get(m_type, f"type_{m_type}"),
+                            "title": _extract_media_title(str(m.get("content") or ""), m_type),
+                        }
+                    )
+            except Exception as exc:
+                logger.debug("Shared media query error: %s", exc)
+        if not shared_media and chrono_msgs:
+            for m in reversed(chrono_msgs):
+                m_type = int(m.get("type") or 0)
+                if m_type in _MEDIA_LABEL_BY_TYPE:
+                    shared_media.append(
+                        {
+                            "server_id": m.get("server_id"),
+                            "create_time": int(m.get("create_time") or 0),
+                            "type": m_type,
+                            "media_kind": _MEDIA_LABEL_BY_TYPE[m_type],
+                            "title": _extract_media_title(str(m.get("content") or ""), m_type),
+                        }
+                    )
+                    if len(shared_media) >= 25:
+                        break
+
+        # 5. Moments
+        moments_list: List[Dict[str, Any]] = []
+        if self.moments_reader is not None:
+            try:
+                res = self.moments_reader.posts(
+                    limit=10, user=username, since=since_ts or 0
+                )
+                moments_list = list(res.get("posts") or [])
+            except Exception as exc:
+                logger.debug("Moments query error in dossier: %s", exc)
+
+        # 6. Recalls
+        recalls_list: List[Dict[str, Any]] = []
+        if self.recall_archive is not None:
+            try:
+                recalls_list = list(
+                    self.recall_archive.list_recalls(
+                        limit=15, chatroom=username, since=since_ts
+                    )
+                )
+            except Exception as exc:
+                logger.debug("Recalls query error in dossier: %s", exc)
+
+        # 7. Favorites from/in chat
+        favorites_list: List[Dict[str, Any]] = []
+        if self.favorites_reader is not None and self.favorites_reader.available():
+            try:
+                all_favs = self.favorites_reader.list_favorites(limit=200, since=since_ts).get(
+                    "favorites", []
+                )
+                favorites_list = [
+                    {
+                        "local_id": f["local_id"],
+                        "type_name": f["type_name"],
+                        "title": f["title"],
+                        "url": f["url"],
+                        "update_time": f["update_time"],
+                    }
+                    for f in all_favs
+                    if f.get("from_user") == username or f.get("chat") == username
+                ][:15]
+            except Exception as exc:
+                logger.debug("Favorites query error in dossier: %s", exc)
+
+        return {
+            "schema": "wechat.core.v1",
+            "found": True,
+            "query": contact_query,
+            "contact": primary,
+            "candidates": resolution.get("candidates", []),
+            "window_days": days,
+            "relationship": {
+                "dm_count": dm_total_in_window,
+                "scanned_messages": len(chrono_msgs),
+                "first_seen": first_seen,
+                "last_seen": last_seen,
+                "shared_group_count": len(shared_groups),
+            },
+            "direct_messages": dm_preview,
+            "shared_groups": shared_groups[:20],
+            "shared_media": shared_media,
+            "moments": moments_list,
+            "recalls": recalls_list,
+            "favorites": favorites_list,
+            "open_loops": open_loops,
+            "freshness": int(time.time()),
+        }
+
+
+def format_dossier_markdown(dossier: Dict[str, Any]) -> str:
+    """Format a person dossier dictionary into concise readable Markdown."""
+    if not dossier.get("found") or not dossier.get("contact"):
+        return f"# Contact Dossier: {dossier.get('query', '')}\n\nNo matching contact found."
+
+    c = dossier["contact"]
+    rel = dossier.get("relationship", {})
+    loops = dossier.get("open_loops", {})
+
+    lines: List[str] = [
+        f"# Person Dossier: {c.get('display_name') or c.get('username')}",
+        "",
+        f"- **Username**: `{c.get('username')}`",
+        f"- **Remark**: {c.get('remark') or '—'} | **Nickname**: {c.get('nick_name') or '—'} | **Alias**: {c.get('alias') or '—'}",
+        f"- **Window**: last {dossier.get('window_days', 0)} days | **DMs**: {rel.get('dm_count', 0)} | **Shared groups**: {rel.get('shared_group_count', 0)}",
+    ]
+
+    candidates = dossier.get("candidates") or []
+    if len(candidates) > 1:
+        others = ", ".join(f"{cand.get('display_name')} (`{cand.get('username')}`)" for cand in candidates[1:5])
+        lines.append(f"- **Other matches**: {others}")
+
+    unanswered = loops.get("unanswered_questions") or []
+    commitments = loops.get("commitments") or []
+    lines.extend(["", "## Open Loops"])
+    if not unanswered and not commitments:
+        lines.append("- None detected in scanned DMs.")
+    for q in unanswered[:10]:
+        lines.append(f"- [Question · {q.get('direction')}] {q.get('speaker')}: {q.get('text')}")
+    for cm in commitments[:10]:
+        lines.append(f"- [Commitment · {cm.get('matched_cue')}] {cm.get('speaker')}: {cm.get('text')}")
+
+    dms = dossier.get("direct_messages") or []
+    lines.extend(["", f"## Recent Direct Messages ({len(dms)})"])
+    if not dms:
+        lines.append("- No direct messages in window.")
+    for m in dms[:15]:
+        lines.append(f"- [{m.get('time') or m.get('create_time')}] **{m.get('sender_name')}**: {m.get('content')}")
+
+    groups = dossier.get("shared_groups") or []
+    lines.extend(["", f"## Shared Groups ({len(groups)})"])
+    if not groups:
+        lines.append("- None observed.")
+    for g in groups[:10]:
+        lines.append(
+            f"- {g.get('display_name')} (`{g.get('username')}`, {g.get('member_count', 0)} members, "
+            f"recent msgs: {g.get('recent_contact_messages', 0)})"
+        )
+
+    media = dossier.get("shared_media") or []
+    if media:
+        lines.extend(["", f"## Shared Media & Files ({len(media)})"])
+        for item in media[:10]:
+            lines.append(f"- [{item.get('media_kind')}] {item.get('title')}")
+
+    moments = dossier.get("moments") or []
+    if moments:
+        lines.extend(["", f"## Moments ({len(moments)})"])
+        for post in moments[:5]:
+            text = (post.get("text") or post.get("content") or post.get("title") or "").strip()[:160]
+            lines.append(f"- [{post.get('create_time')}] {text}")
+
+    recalls = dossier.get("recalls") or []
+    if recalls:
+        lines.extend(["", f"## Recalled Messages ({len(recalls)})"])
+        for r in recalls[:5]:
+            lines.append(f"- [{r.get('recalled_at')}] {r.get('sender')}: {str(r.get('content') or '')[:160]}")
+
+    favs = dossier.get("favorites") or []
+    if favs:
+        lines.extend(["", f"## Related Favorites ({len(favs)})"])
+        for f in favs[:5]:
+            lines.append(f"- [{f.get('type_name')}] {f.get('title') or f.get('url')}")
+
+    return "\n".join(lines)

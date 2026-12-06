@@ -132,6 +132,13 @@ check their ownership and permissions before reusing them.
 }
 ```
 
+### Multimodal OCR & Voice Indexing Options
+
+| Env Variable | JSON Key | Default | Description |
+| --- | --- | --- | --- |
+| `WECHAT_WHISPER_MODEL` | `whisper_model_path` | `null` | Optional path to local `ggml-*.bin` Whisper model for `whisper-cli` voice transcription |
+| `WECHAT_TRANSCRIBE_CMD` | `transcribe_cmd` | `null` | Optional local speech-to-text command template receiving `{wav}` (e.g. `mlx_whisper {wav}`) |
+
 ## Troubleshooting & FAQ
 
 - **`PermissionError: task_for_pid failed with kern_return_t=5`:** On WeChat 4.1/4.2, prefer `wechat-mcp keys --method lldb` (with `sudo DevToolsSecurity -enable`), or run `--method vm` with `sudo`.

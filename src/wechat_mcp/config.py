@@ -77,6 +77,9 @@ class Config:
     audio_export_dir: Optional[Path] = None
     image_aes_key: Optional[str] = None
     image_xor_key: Optional[int] = None
+    # Multimodal indexing settings (local-first transcription & OCR)
+    whisper_model_path: Optional[Path] = None
+    transcribe_cmd: Optional[str] = None
     # Optional external outbound send adapter settings
     send_api_url: Optional[str] = None
     send_api_token: Optional[str] = None
@@ -113,6 +116,8 @@ class Config:
             "summary_timeout_seconds": self.summary_timeout_seconds,
             "image_xor_key": self.image_xor_key,
             "image_aes_key_configured": bool(self.image_aes_key),
+            "whisper_model_path": str(self.whisper_model_path) if self.whisper_model_path else None,
+            "transcribe_cmd": self.transcribe_cmd,
             "send_api_url": self.send_api_url,
             "send_api_token_configured": bool(self.send_api_token),
             "send_allowed_targets": list(self.send_allowed_targets),
@@ -450,6 +455,15 @@ def load_config(
             raise WeChatConfigError("Invalid image_xor_key configuration") from exc
 
     # Optional outbound send adapter settings
+    raw_whisper_model = os.environ.get("WECHAT_WHISPER_MODEL") or json_cfg.get("whisper_model_path")
+    resolved_whisper_model = (
+        Path(raw_whisper_model).expanduser().resolve() if raw_whisper_model else None
+    )
+    raw_transcribe_cmd = os.environ.get("WECHAT_TRANSCRIBE_CMD") or json_cfg.get("transcribe_cmd")
+    resolved_transcribe_cmd = (
+        str(raw_transcribe_cmd).strip() if raw_transcribe_cmd and str(raw_transcribe_cmd).strip() else None
+    )
+
     send_api_url = (
         os.environ.get("WECHAT_SEND_API")
         or os.environ.get("ONEBOT_SEND_API")
@@ -515,6 +529,8 @@ def load_config(
         audio_export_dir=resolved_audio_export,
         image_aes_key=image_aes_key,
         image_xor_key=image_xor_key,
+        whisper_model_path=resolved_whisper_model,
+        transcribe_cmd=resolved_transcribe_cmd,
         send_api_url=send_api_url,
         send_api_token=send_api_token,
         send_allowed_targets=send_allowed_targets,

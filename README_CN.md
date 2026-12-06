@@ -24,6 +24,8 @@ flowchart LR
 - **纯 Python 解密**：内置 AES-256-CBC + PBKDF2-HMAC-SHA512，无需原生 C 扩展；三级 WAL 快照不锁死微信主进程。
 - **多分片查询与媒体解码**：跨分片 `ATTACH`/`TEMP VIEW` 联合查询、`Name2Id` 映射、WCDB zstd/zlib 解压、SILK→WAV 音频与 DAT→JPEG 图片导出。
 - **40 个 FastMCP 工具与 REST API**：30 个标准化核心工具（`wechat_core_*`，含 PII 脱敏）、10 个兼容别名、`wechat-core://events/{group}` 资源推送及 `:8300` HTTP 接口。
+- **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持 Apple Vision 图片 OCR 与 Whisper/自定义本地语音转写索引（`index` / `find`）。
+- **原生 MCP 资源与提示词模板**：保持 40 工具精简 Schema 不变，新增 `wechat-core://dossier/{contact}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源、`wechat_core_search_all` 的 `include_index` 选项，以及 `pre_meeting_brief` 等 3 个提示词模板。
 - **双信号防撤回与链接摘要**：结合 `sysmsg` 与消息消失对比留存撤回内容，并提供群聊链接 4 阶段摘要管线。
 
 | macOS 微信版本 | 密钥提取机制 | 模块 | 权限要求 |
@@ -66,6 +68,10 @@ wechat-mcp sync                                          # 同步 WAL 并解密�
 wechat-mcp mcp --transport stdio                         # 启动 FastMCP stdio 服务
 wechat-mcp api                                           # 启动 REST API (127.0.0.1:8300)
 wechat-mcp recall --interval 2.0                         # 持续防撤回监控
+wechat-mcp dossier "Alice"                               # 生成离线会前联系人简报
+wechat-mcp favorites -q "路线图"                         # 检索已解析的微信收藏
+wechat-mcp index --images                                # 构建 FTS5 多模态索引（收藏 + Apple Vision OCR）
+wechat-mcp find "发票"                                   # 联合检索聊天记录、收藏与多模态索引
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # 同时启动 REST (:8300) 与 SSE (:8301)
 ```
 
@@ -83,6 +89,6 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 
 ## 文档索引与协议
 
-- [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 40 个 MCP 工具参数、输出 Schema、SSE 推送与 REST 接口
-- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、15 个环境变量、客户端配置与 FAQ
+- [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 40 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
+- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 Whisper/STT）、客户端配置与 FAQ
 - 基于 [GPL-3.0-or-later](LICENSE) 开源协议发布

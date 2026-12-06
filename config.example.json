@@ -28,6 +28,8 @@
   "summary_timeout_seconds": 30,
   "image_aes_key": null,
   "image_xor_key": null,
+  "whisper_model_path": null,
+  "transcribe_cmd": null,
   "send_api_url": null,
   "send_api_token": null,
   "send_allowed_targets": [],

@@ -594,5 +594,260 @@ def reply(
         click.echo("\nStopping reply pipeline.")
 
 
+def _load_reader_context(ctx: click.Context, db_dir: Optional[str]):
+    from wechat_mcp.db.reader import HistoryReader
+
+    config_file = _resolve_config_path(ctx, None)
+    cfg = None
+    try:
+        cfg = load_config(config_file=config_file, db_dir=db_dir)
+    except Exception as exc:
+        logger.debug("Config load note: %s", exc)
+    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
+    if target_db_dir is None:
+        raise click.ClickException("No decrypted database directory found. Pass --db-dir or configure wechat-mcp.")
+    reader = HistoryReader(target_db_dir)
+    return cfg, target_db_dir, reader
+
+
+@main.command("dossier")
+@click.argument("contact")
+@click.option("--days", type=int, default=90, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--max-messages", type=int, default=100, show_default=True, help="Max DMs scanned for loops")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def dossier_cmd(
+    ctx: click.Context,
+    contact: str,
+    days: int,
+    max_messages: int,
+    db_dir: Optional[str],
+    as_json: bool,
+) -> None:
+    """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
+    from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.moments import MomentsReader
+    from wechat_mcp.watcher.recall import RecallArchive
+
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
+    moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
+    recall_path = (
+        cfg.recall_archive_path
+        if cfg is not None and cfg.recall_archive_path is not None
+        else (data_dir / "recall-archive.sqlite")
+    )
+    recall_archive = None
+    if recall_path.is_file():
+        try:
+            recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
+        except Exception:
+            recall_archive = None
+    fav_reader = FavoritesReader(data_dir, reader=reader)
+    builder = DossierBuilder(
+        reader,
+        moments_reader=moments_reader,
+        recall_archive=recall_archive,
+        favorites_reader=fav_reader,
+        self_wxid=cfg.wxid if cfg else None,
+    )
+    res = builder.build(contact, days=days, max_messages=max_messages)
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        click.echo(format_dossier_markdown(res))
+
+
+@main.command("favorites")
+@click.option("--query", "-q", default="", help="Keyword to search in saved Favorites")
+@click.option("--type", "fav_type", default=None, help="Filter by type (link, file, image, location, note, ...)")
+@click.option("--tag", default=None, help="Filter by tag name")
+@click.option("--limit", type=int, default=20, show_default=True, help="Max results to return")
+@click.option("--offset", type=int, default=0, show_default=True, help="Pagination offset")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def favorites_cmd(
+    ctx: click.Context,
+    query: str,
+    fav_type: Optional[str],
+    tag: Optional[str],
+    limit: int,
+    offset: int,
+    db_dir: Optional[str],
+    as_json: bool,
+) -> None:
+    """Read or search parsed WeChat Favorites from decrypted favorite.db."""
+    from wechat_mcp.db.favorites import FavoritesReader
+
+    _, data_dir, reader = _load_reader_context(ctx, db_dir)
+    fav_reader = FavoritesReader(data_dir, reader=reader)
+    if query.strip():
+        res = fav_reader.search_favorites(
+            query, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+        )
+    else:
+        res = fav_reader.list_favorites(
+            limit=limit, offset=offset, type_filter=fav_type, tag=tag
+        )
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res.get("available"):
+        click.echo("No decrypted favorite.db found.")
+        return
+    click.echo(f"Favorites ({len(res['favorites'])}/{res['total']}):")
+    for item in res["favorites"]:
+        title = item.get("title") or item.get("description") or item.get("url") or "(untitled)"
+        tags_str = f" [{', '.join(item['tags'])}]" if item.get("tags") else ""
+        click.echo(f"- [{item['type_name']}] #{item['local_id']} {title[:90]}{tags_str}")
+
+
+@main.command("index")
+@click.option("--favorites/--no-favorites", default=True, show_default=True, help="Index decrypted Favorites")
+@click.option("--images/--no-images", default=False, show_default=True, help="OCR decoded local images")
+@click.option("--voice/--no-voice", default=False, show_default=True, help="Transcribe local SILK voice notes")
+@click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice messages per run")
+@click.option("--session", default="", help="Restrict image/voice indexing to one session")
+@click.option("--ocr", type=click.Choice(["auto", "vision", "tesseract"]), default="auto", show_default=True)
+@click.option("--whisper-model", type=click.Path(dir_okay=False), default=None, help="Path to ggml whisper model")
+@click.option("--transcribe-cmd", default=None, help="Custom local command taking WAV via {wav}")
+@click.option("--stats", "stats_only", is_flag=True, default=False, help="Show index stats without indexing")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def index_cmd(
+    ctx: click.Context,
+    favorites: bool,
+    images: bool,
+    voice: bool,
+    limit: int,
+    session: str,
+    ocr: str,
+    whisper_model: Optional[str],
+    transcribe_cmd: Optional[str],
+    stats_only: bool,
+    db_dir: Optional[str],
+    as_json: bool,
+) -> None:
+    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Vision OCR, Whisper voice)."""
+    import tempfile
+
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.media import MediaManager
+    from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
+
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
+    idx = MultimodalIndex(data_dir)
+    if stats_only:
+        summary = {"stats": idx.stats()}
+        click.echo(json.dumps(summary, ensure_ascii=False, indent=2) if as_json else str(summary["stats"]))
+        return
+
+    report: dict = {}
+    if favorites:
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        report["favorites"] = idx.index_favorites(fav_reader)
+
+    if images or voice:
+        with tempfile.TemporaryDirectory(prefix="wechat-mcp-idx-") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            mgr = MediaManager(
+                reader=reader,
+                wechat_base_dir=cfg.wechat_base_dir if cfg else None,
+                media_export_dir=cfg.media_export_dir if cfg else None,
+                decoded_image_dir=tmp_path / "images",
+                audio_export_dir=tmp_path / "audio",
+                image_aes_key=cfg.image_aes_key if cfg else None,
+                image_xor_key=cfg.image_xor_key if cfg else None,
+                keys_file=cfg.keys_file if cfg else None,
+            )
+            if images:
+                report["images"] = idx.index_images(
+                    reader,
+                    mgr,
+                    limit=limit,
+                    session=session,
+                    ocr_backend=select_ocr_backend(ocr),
+                )
+            if voice:
+                model = whisper_model or (cfg.whisper_model_path if cfg else None)
+                cmd = transcribe_cmd or (cfg.transcribe_cmd if cfg else None)
+                report["voice"] = idx.index_voice(
+                    reader,
+                    mgr,
+                    limit=limit,
+                    session=session,
+                    model_path=model,
+                    transcribe_cmd=cmd,
+                )
+
+    report["stats"] = idx.stats()
+    if as_json:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        click.echo(f"Index summary: {report['stats']}")
+        for key in ("favorites", "images", "voice"):
+            if key in report:
+                click.echo(f"  {key}: {report[key]}")
+
+
+@main.command("find")
+@click.argument("query")
+@click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, image_ocr, voice)")
+@click.option("--session", default=None, help="Filter by conversation session")
+@click.option("--index-only", is_flag=True, default=False, help="Search only the multimodal index & Favorites")
+@click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def find_cmd(
+    ctx: click.Context,
+    query: str,
+    kind: Optional[str],
+    session: Optional[str],
+    index_only: bool,
+    limit: int,
+    db_dir: Optional[str],
+    as_json: bool,
+) -> None:
+    """Search across chat history, parsed Favorites, and the FTS5 multimodal index."""
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.multimodal_index import MultimodalIndex
+
+    _, data_dir, reader = _load_reader_context(ctx, db_dir)
+    idx = MultimodalIndex(data_dir)
+    fav_reader = FavoritesReader(data_dir, reader=reader)
+
+    chat_hits = [] if index_only else reader.search_messages(query, limit=limit, session=session)
+    idx_res = idx.search(query, kind=kind, session=session, limit=limit)
+    fav_res = (
+        fav_reader.search_favorites(query, limit=limit)
+        if (not kind or kind == "favorite") and fav_reader.available()
+        else {"favorites": []}
+    )
+    payload = {
+        "query": query,
+        "chats": chat_hits,
+        "index": idx_res.get("results", []),
+        "favorites": fav_res.get("favorites", []),
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    click.echo(
+        f"Matches for '{query}': {len(chat_hits)} chats, "
+        f"{len(payload['index'])} indexed items, {len(payload['favorites'])} favorites"
+    )
+    for m in chat_hits[:10]:
+        click.echo(f"  [chat] {m.get('session') or ''} {m.get('sender')}: {str(m.get('content') or '')[:80]}")
+    for r in payload["index"][:10]:
+        click.echo(f"  [{r['source_kind']}] {r.get('title') or r['source_id']}: {r['text'][:80]}")
+    for f in payload["favorites"][:10]:
+        click.echo(f"  [fav:{f['type_name']}] #{f['local_id']} {f.get('title') or f.get('url') or ''}")
+
+
 if __name__ == "__main__":
     main()

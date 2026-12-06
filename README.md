@@ -24,6 +24,8 @@ flowchart LR
 - **Pure-Python decryption:** AES-256-CBC + PBKDF2-HMAC-SHA512 with zero native C dependencies; non-blocking 3-tier WAL snapshots.
 - **Multi-shard queries & media:** Cross-shard `ATTACH` / `TEMP VIEW` queries, `Name2Id` mapping, WCDB zstd/zlib decompression, SILK→WAV and XOR DAT→JPEG decoding.
 - **40 FastMCP tools + REST API:** 30 structured `wechat_core_*` tools (`wechat.core.v1` + PII redaction), 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300`.
+- **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and lazy local FTS5 trigram indexing (`index` / `find`) using Apple Vision OCR and optional Whisper/custom STT.
+- **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `search_multimodal_recall`, and `group_digest` prompts alongside `include_index` on `wechat_core_search_all`.
 - **Anti-recall & link summaries:** Dual-signal (`sysmsg` + vanished-body diff) recall archive plus a 4-stage group-link editorial pipeline.
 
 | WeChat Version | Key Extraction | Module | Requirements |
@@ -66,6 +68,10 @@ wechat-mcp sync                                          # checkpoint WAL & decr
 wechat-mcp mcp --transport stdio                         # FastMCP stdio server (Claude/Cursor/Antigravity)
 wechat-mcp api                                           # REST API on http://127.0.0.1:8300
 wechat-mcp recall --interval 2.0                         # real-time anti-recall watcher
+wechat-mcp dossier "Alice"                               # offline pre-meeting contact dossier
+wechat-mcp favorites -q "roadmap"                        # search parsed WeChat Favorites
+wechat-mcp index --images                                # build FTS5 index (Favorites + Apple Vision OCR)
+wechat-mcp find "invoice"                                # unified search across chats, Favorites & index
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # REST (:8300) + FastMCP SSE (:8301)
 ```
 
@@ -83,6 +89,6 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 ## Documentation & License
 
-- [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 40 MCP tools, parameters, schemas, SSE push, and REST endpoints
-- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, 15 env vars, client snippets, and FAQ
+- [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 40 MCP tools, Resources & Prompts, SSE push, and REST endpoints
+- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including Whisper/STT), client snippets, and FAQ
 - Licensed under [GPL-3.0-or-later](LICENSE)

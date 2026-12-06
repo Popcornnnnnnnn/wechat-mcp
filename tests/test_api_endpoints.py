@@ -197,6 +197,10 @@ def test_cold_start_api_stats_on_empty_storage(tmp_path: Path):
         ("GET", "/api/chats/wxid_alice/messages"),
         ("GET", "/api/contacts"),
         ("GET", "/api/search?q=hello"),
+        ("GET", "/api/dossier/wxid_alice"),
+        ("GET", "/api/favorites"),
+        ("GET", "/api/index/stats"),
+        ("GET", "/api/index/search?q=hello"),
         ("POST", "/api/sync"),
     ],
 )
@@ -229,3 +233,51 @@ def test_rest_app_loads_generated_token_from_runtime(tmp_path: Path, monkeypatch
     assert client.get("/api/stats").status_code == 401
     token = (runtime / "api-token").read_text().strip()
     assert client.get("/api/stats", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+
+
+def test_new_dossier_favorites_and_index_endpoints(tmp_path: Path) -> None:
+    db_dir = tmp_path / "decrypted"
+    fav_dir = db_dir / "favorite"
+    contact_dir = db_dir / "contact"
+    fav_dir.mkdir(parents=True)
+    contact_dir.mkdir(parents=True)
+
+    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Boss', 'Alice');")
+        cdb.commit()
+
+    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 300, 5, 1710000000, '<favitem><title>Quarter Plan</title><link>https://example.com/plan</link><fromusr>wxid_alice</fromusr></favitem>', 's1', 'wxid_alice', '', 0);"
+        )
+        fdb.commit()
+
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.multimodal_index import MultimodalIndex
+
+    reader = HistoryReader(db_dir)
+    app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
+
+    r_dos = client.get("/api/dossier/wxid_alice?days=0")
+    assert r_dos.status_code == 200
+    assert r_dos.json()["found"] is True
+    assert r_dos.json()["contact"]["display_name"] == "Alice Boss"
+
+    r_fav = client.get("/api/favorites?q=Quarter")
+    assert r_fav.status_code == 200
+    assert r_fav.json()["total"] == 1
+
+    r_st = client.get("/api/index/stats")
+    assert r_st.status_code == 200
+    assert r_st.json()["exists"] is False
+
+    MultimodalIndex(db_dir).index_favorites(FavoritesReader(db_dir))
+    r_idx = client.get("/api/index/search?q=Quarter")
+    assert r_idx.status_code == 200
+    assert r_idx.json()["total"] == 1
+    reader.shards.close()

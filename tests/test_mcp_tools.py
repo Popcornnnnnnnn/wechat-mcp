@@ -645,3 +645,125 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     )
     assert rec["state_confirmed_from_local_proof"] is False
     assert rec["status"] == "failed"
+
+
+def test_mcp_resources_prompts_and_include_index_preserve_40_tools(tmp_path: Path):
+    """MCP Resources, Prompts, and search include_index work while preserving exact 40 tools."""
+    import time
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.multimodal_index import INDEX_FILENAME, MultimodalIndex
+
+    db_storage = tmp_path / "decrypted"
+    msg_dir = db_storage / "message"
+    contact_dir = db_storage / "contact"
+    fav_dir = db_storage / "favorite"
+    for d in (msg_dir, contact_dir, fav_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    now = int(time.time())
+    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Boss', 'Alice');")
+        cdb.execute("INSERT INTO contact VALUES(2, 'group1@chatroom', '', '', 'Dev Team');")
+        cdb.commit()
+
+    t_alice = md5_table("wxid_alice")
+    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 1000,))
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        mdb.execute(
+            f"""
+            CREATE TABLE "{t_alice}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        mdb.execute(
+            f'INSERT INTO "{t_alice}" VALUES(1, 10, 1, 1, 1, ?, 3, "", "Design review at 3pm?", NULL, 0, 0);',
+            (now - 200,),
+        )
+        mdb.commit()
+
+    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 200, 5, ?, '<favitem><title>API Design RFC</title><link>https://example.com/rfc</link><fromusr>wxid_alice</fromusr></favitem>', 's1', 'wxid_alice', '', 0);",
+            (now - 100,),
+        )
+        fdb.commit()
+
+    cfg = Config(
+        db_dir=db_storage,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=db_storage,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+    )
+    server = create_mcp_server(config=cfg, reader=HistoryReader(db_storage))
+
+    # Tool count invariant and no unsolicited multimodal-index.sqlite on startup
+    assert not (db_storage / INDEX_FILENAME).exists()
+
+    async def _inspect() -> dict:
+        tools = await server.list_tools()
+        resources = await server.list_resources()
+        templates = await server.list_resource_templates()
+        prompts = await server.list_prompts()
+        health_res = await server.read_resource("wechat-core://health")
+        fav_res = await server.read_resource("wechat-core://favorites")
+        fav_search_res = await server.read_resource("wechat-core://favorites/search/RFC")
+        dossier_res = await server.read_resource("wechat-core://dossier/wxid_alice")
+        stats_res = await server.read_resource("wechat-core://index/stats")
+        prompt_brief = await server.get_prompt("pre_meeting_brief", {"contact": "Alice Boss"})
+        prompt_recall = await server.get_prompt("search_multimodal_recall", {"query": "Design"})
+        prompt_group = await server.get_prompt("group_digest", {"group": "group1@chatroom"})
+        return {
+            "tools": len(tools),
+            "resources": {str(r.uri) for r in resources},
+            "templates": {str(t.uriTemplate) for t in templates},
+            "prompts": {p.name for p in prompts},
+            "health": json.loads(health_res[0].content),
+            "fav": json.loads(fav_res[0].content),
+            "fav_search": json.loads(fav_search_res[0].content),
+            "dossier": json.loads(dossier_res[0].content),
+            "stats": json.loads(stats_res[0].content),
+            "brief_text": prompt_brief.messages[0].content.text,
+            "recall_text": prompt_recall.messages[0].content.text,
+            "group_text": prompt_group.messages[0].content.text,
+        }
+
+    out = asyncio.run(_inspect())
+    assert out["tools"] == 40
+    assert "wechat-core://health" in out["resources"]
+    assert "wechat-core://favorites" in out["resources"]
+    assert "wechat-core://index/stats" in out["resources"]
+    assert "wechat-core://dossier/{contact}" in out["templates"]
+    assert "wechat-core://favorites/search/{query}" in out["templates"]
+    assert {"pre_meeting_brief", "search_multimodal_recall", "group_digest"}.issubset(out["prompts"])
+    assert "favorites" in out["health"]["capabilities"]
+    assert out["fav"]["total"] == 1
+    assert out["fav_search"]["total"] == 1
+    assert out["dossier"]["found"] is True
+    assert out["stats"]["exists"] is False
+    assert "Design review at 3pm?" in out["brief_text"]
+    assert "API Design RFC" in out["recall_text"]
+    assert "Group Digest Context" in out["group_text"]
+    assert not (db_storage / INDEX_FILENAME).exists()
+
+    # Build index and verify search_all(include_index=True) returns index hits
+    idx = MultimodalIndex(db_storage)
+    idx.index_favorites(FavoritesReader(db_storage))
+    combined = server.call_tool_sync("wechat_core_search_all", {"query": "Design", "include_index": True})
+    assert combined["matches"] == 1
+    assert combined["index_matches"] == 1
+    assert combined["favorite_matches"] == 1
+
