@@ -19,7 +19,7 @@ No endpoint URLs, ports, or credentials are hardcoded in this module. Callers
 must explicitly configure an adapter URL via arguments, environment variables
 (``WECHAT_SEND_API`` / ``ONEBOT_SEND_API``), or ``config.json``
 (``send_api_url``). Delivery attempts are serialized through a SQLite WAL
-:class:`~wechat_mcp.reply.ledger.OutboundLedger` with atomic idempotency keys
+:class:`~wechat_mcp.reply.ledger.OutboundLedger` with atomic idempotency claims
 and target allowlist/blocklist checks.
 """
 from __future__ import annotations
@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import secrets
 import time
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple, Union
 
@@ -186,43 +187,22 @@ def send_text(
     - Refuses to send if queue is paused, target violates policy, or adapter URL is unconfigured.
     - Deduplicates repeated ``idempotency_key`` calls with matching ``(target, body)``.
     - Rejects reusing an existing ``idempotency_key`` for a different ``(target, body)``.
+    - Atomically claims the key as ``sending`` so concurrent retries never double-send.
     """
     if not target or not isinstance(target, str) or not target.strip():
         raise ValueError("target is required")
     if not body or not isinstance(body, str):
         raise ValueError("body is required")
+    clean_target = target.strip()
 
-    key = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else f"{target}:{int(time.time() * 1000)}"
+    key = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        else f"{clean_target}:{int(time.time() * 1000)}:{secrets.token_hex(4)}"
+    )
 
-    active_ledger = ledger or OutboundLedger(resolve_outbound_ledger_path(config=config, ledger_path=ledger_path))
-
-    if active_ledger.is_paused():
+    if ledger is not None and ledger.is_paused():
         raise QueuePausedError("Outbound send queue is paused")
-
-    existing = active_ledger.get(key)
-    if existing is not None:
-        if existing["target"] != target or existing["body"] != body:
-            raise IdempotencyConflictError(
-                "idempotency_key already exists for a different target or body"
-            )
-        if existing["state"] == DeliveryState.SENT.value:
-            return {
-                "schema": "wechat.core.v1",
-                "status": "ok",
-                "target": target,
-                "idempotency_key": key,
-                "deduplicated": True,
-                "result": existing.get("last_error") or "",
-            }
-        if existing["state"] == DeliveryState.PENDING.value:
-            return {
-                "schema": "wechat.core.v1",
-                "status": "pending",
-                "target": target,
-                "idempotency_key": key,
-                "deduplicated": True,
-                "result": "delivery in progress",
-            }
 
     adapter = SendAdapterConfig.from_env_and_config(
         config=config,
@@ -237,37 +217,9 @@ def send_text(
             "Outbound send adapter is not configured. Set WECHAT_SEND_API or config.send_api_url."
         )
 
-    _check_target_policy(target, adapter)
+    _check_target_policy(clean_target, adapter)
 
-    req = OutboundRequest(idempotency_key=key, target=target, body=body)
-    inserted = active_ledger.enqueue(req)
-    if not inserted:
-        # Another concurrent writer inserted this key; re-read before deciding.
-        raced = active_ledger.get(key)
-        if raced is not None:
-            if raced["target"] != target or raced["body"] != body:
-                raise IdempotencyConflictError(
-                    "idempotency_key already exists for a different target or body"
-                )
-            if raced["state"] == DeliveryState.SENT.value:
-                return {
-                    "schema": "wechat.core.v1",
-                    "status": "ok",
-                    "target": target,
-                    "idempotency_key": key,
-                    "deduplicated": True,
-                    "result": raced.get("last_error") or "",
-                }
-            if raced["state"] == DeliveryState.PENDING.value:
-                return {
-                    "schema": "wechat.core.v1",
-                    "status": "pending",
-                    "target": target,
-                    "idempotency_key": key,
-                    "deduplicated": True,
-                    "result": "delivery in progress",
-                }
-
+    # Validate adapter URL scheme before touching disk
     transport = HttpSendTransport(
         api_url=adapter.api_url,
         token=adapter.token,
@@ -275,7 +227,44 @@ def send_text(
         allowed_targets=adapter.allowed_targets,
         blocked_targets=adapter.blocked_targets,
     )
-    outcome = transport.send(req)
+
+    active_ledger = ledger or OutboundLedger(
+        resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
+    )
+    if active_ledger.is_paused():
+        raise QueuePausedError("Outbound send queue is paused")
+
+    req = OutboundRequest(idempotency_key=key, target=clean_target, body=body)
+    claim_status, existing = active_ledger.claim_for_send(req)
+    if claim_status == "conflict":
+        raise IdempotencyConflictError(
+            "idempotency_key already exists for a different target or body"
+        )
+    if claim_status == "sent":
+        return {
+            "schema": "wechat.core.v1",
+            "status": "ok",
+            "target": clean_target,
+            "idempotency_key": key,
+            "deduplicated": True,
+            "result": (existing or {}).get("last_error") or "",
+        }
+    if claim_status == "in_flight":
+        return {
+            "schema": "wechat.core.v1",
+            "status": "pending",
+            "target": clean_target,
+            "idempotency_key": key,
+            "deduplicated": True,
+            "result": "delivery in progress",
+        }
+
+    try:
+        outcome = transport.send(req)
+    except Exception as exc:
+        active_ledger.mark_failed(key, repr(exc)[:500])
+        raise
+
     if outcome.state == DeliveryState.SENT:
         active_ledger.mark_sent(key)
         status = "ok"
@@ -286,7 +275,7 @@ def send_text(
     return {
         "schema": "wechat.core.v1",
         "status": status,
-        "target": target,
+        "target": clean_target,
         "idempotency_key": key,
         "deduplicated": False,
         "result": outcome.detail,

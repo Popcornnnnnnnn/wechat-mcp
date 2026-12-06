@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
+
+import pytest
 
 from wechat_mcp.reply import (
     CommandTransport,
@@ -307,3 +310,78 @@ def test_engine_no_resolver_defaults_to_session(tmp_path):
     eng.ingest([_msg(msg_id=14)])
     meta = _json.loads(led.get("reply:wxid_alice:14")["metadata"])
     assert meta["display_name"] == "wxid_alice"
+
+
+def test_concurrent_flush_delivers_at_most_once(tmp_path):
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+    eng_ingest = ReplyEngine(led, rs, self_wxid="me", transport=NoopTransport())
+    eng_ingest.ingest([_msg(msg_id=101)])
+
+    sent = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    class _SlowTransport:
+        def send(self, req):
+            time.sleep(0.05)
+            with lock:
+                sent.append(req)
+            return SendResult(DeliveryState.SENT, "ok")
+
+    def worker():
+        eng = ReplyEngine(led, rs, self_wxid="me", transport=_SlowTransport())
+        barrier.wait()
+        eng.flush()
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert len(sent) == 1
+    assert led.get("reply:wxid_alice:101")["state"] == "sent"
+
+
+def test_flush_preserves_metadata_across_unwired_retry(tmp_path):
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+    eng = ReplyEngine(
+        led,
+        rs,
+        self_wxid="me",
+        transport=NoopTransport(),
+        resolve_display_name=lambda s: f"Display:{s}",
+    )
+    eng.ingest([_msg(msg_id=102)])
+    assert eng.flush()["unwired"] == 1
+
+    rec = RecordingTransport(DeliveryState.SENT)
+    eng.transport = rec
+    assert eng.flush()["sent"] == 1
+    assert len(rec.sent) == 1
+    assert rec.sent[0].metadata["display_name"] == "Display:wxid_alice"
+    assert rec.sent[0].metadata["rule"] == "r"
+
+
+def test_engine_requires_non_empty_self_wxid_by_default(tmp_path):
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+    eng = ReplyEngine(led, rs, self_wxid="", transport=NoopTransport())
+    with pytest.raises(ValueError, match="self_wxid"):
+        eng.ingest([_msg(msg_id=103)])
+
+    eng_opt = ReplyEngine(
+        led, rs, self_wxid="", transport=NoopTransport(), allow_empty_self_wxid=True
+    )
+    assert eng_opt.ingest([_msg(msg_id=103)])["queued"] == 1
+
+
+def test_command_transport_rejects_empty_or_stateless_output():
+    empty = CommandTransport([sys.executable, "-c", "pass"])
+    assert empty.send(OutboundRequest("k_empty", "t", "b")).state == DeliveryState.FAILED
+
+    stateless = CommandTransport([sys.executable, "-c", "print('{\"detail\":\"ok\"}')"])
+    assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.FAILED

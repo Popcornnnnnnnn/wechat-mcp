@@ -43,6 +43,7 @@ except ImportError:  # pragma: no cover - tested via monkeypatch
 
 V1_MAGIC = b"\x07\x08V1\x08\x07"
 V2_MAGIC = b"\x07\x08V2\x08\x07"
+# Fixed public WeChat 4.0 V1 image key (md5("0")[:16]), not a user secret.
 V1_AES_KEY = b"cfcd208495d565ef"
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MiB safety limit for image decode

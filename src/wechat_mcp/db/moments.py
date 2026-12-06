@@ -19,14 +19,17 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import sns_crypto
+from ..mcp.errors import redact_sensitive
 from ..private_files import private_output
 
 _MEDIA_TYPES = {"1": "image", "2": "image", "6": "video"}
+MAX_MOMENTS_BYTES = 100 * 1024 * 1024  # 100 MiB safety limit for Moments media fetch
 
 
 def _text(element: Optional[ET.Element], tag: str) -> str:
@@ -62,7 +65,10 @@ class MomentsReader:
         if obj is None:
             return None
         local = root.find("LocalExtraInfo")
-        create_time = int(_text(obj, "createTime") or 0)
+        try:
+            create_time = int(_text(obj, "createTime") or 0)
+        except ValueError:
+            return None
         media: List[Dict[str, Any]] = []
         for item in obj.findall(".//mediaList/media"):
             url_el = item.find("url")
@@ -114,7 +120,10 @@ class MomentsReader:
         try:
             cursor = connection.execute("SELECT tid, user_name, content FROM SnsTimeLine")
             for tid, user_name, content in cursor:
-                parsed = self._parse(int(tid), user_name or "", content or "")
+                try:
+                    parsed = self._parse(int(tid), user_name or "", content or "")
+                except (TypeError, ValueError):
+                    continue
                 if parsed is not None:
                     posts.append(parsed)
         except sqlite3.Error:
@@ -123,6 +132,16 @@ class MomentsReader:
             connection.close()
         posts.sort(key=lambda post: (post["create_time"], post["tid"]), reverse=True)
         return posts
+
+    @staticmethod
+    def _public_post(post: Dict[str, Any]) -> Dict[str, Any]:
+        """Strip internal decryption seeds and signed CDN tokens from read responses."""
+        clean = {k: v for k, v in post.items() if k != "enc_key"}
+        clean["media"] = [
+            {k: v for k, v in item.items() if k not in ("key", "token", "thumb_token")}
+            for item in post.get("media", [])
+        ]
+        return clean
 
     def posts(
         self,
@@ -142,7 +161,7 @@ class MomentsReader:
                 continue
             if until is not None and post["create_time"] > until:
                 continue
-            filtered.append(post)
+            filtered.append(self._public_post(post))
         page = filtered[offset : offset + limit]
         return {
             "schema": "wechat.core.v1",
@@ -167,7 +186,7 @@ class MomentsReader:
                     [post.get("text", ""), post.get("nickname", ""), post.get("user_name", "")]
                 ).lower()
                 if needle in haystack:
-                    matches.append(post)
+                    matches.append(self._public_post(post))
         page = matches[offset : offset + limit]
         return {
             "schema": "wechat.core.v1",
@@ -206,8 +225,9 @@ class MomentsReader:
                 if not path.is_file():
                     continue
                 try:
-                    if path.read_bytes()[:3] != b"\xff\xd8\xff":
-                        continue
+                    with path.open("rb") as fh:
+                        if fh.read(3) != b"\xff\xd8\xff":
+                            continue
                     items.append({"kind": "image", "path": str(path), "bytes": path.stat().st_size})
                 except OSError:
                     continue
@@ -237,10 +257,27 @@ class MomentsReader:
         return {"schema": "wechat.core.v1", "exported": exported, "count": len(exported)}
 
     @staticmethod
+    def _strip_url_query(url: str) -> str:
+        parts = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+    @staticmethod
     def _fetch(url: str, token: Optional[str] = None, timeout: float = 30) -> bytes:
         import gzip
         import urllib.request
 
+        parsed_initial = urllib.parse.urlsplit(url)
+        if parsed_initial.scheme not in ("http", "https") or not parsed_initial.netloc:
+            raise ValueError(f"Unsupported Moments media URL scheme: {parsed_initial.scheme!r}")
+
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+                if scheme not in ("http", "https"):
+                    raise ValueError(f"Blocked non-HTTP redirect scheme: {scheme!r}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         candidates = [url]
         if url.startswith("http://"):
             candidates.insert(0, url.replace("http://", "https://", 1))
@@ -248,7 +285,7 @@ class MomentsReader:
         for base in candidates:
             target = base
             if token:
-                target += ("&" if "?" in base else "?") + f"token={token}&idx=1"
+                target += ("&" if "?" in base else "?") + f"token={urllib.parse.quote(str(token), safe='')}&idx=1"
             request = urllib.request.Request(
                 target,
                 headers={
@@ -258,8 +295,12 @@ class MomentsReader:
                 },
             )
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
-                    data = response.read()
+                with opener.open(request, timeout=timeout) as response:
+                    data = response.read(MAX_MOMENTS_BYTES + 1)
+                if len(data) > MAX_MOMENTS_BYTES:
+                    raise ValueError("Moments media payload exceeds maximum size limit")
+            except ValueError:
+                raise
             except Exception as error:
                 last_error = error
                 continue
@@ -292,6 +333,7 @@ class MomentsReader:
             token = media.get("token") or media.get("thumb_token")
         if not base:
             return {"schema": "wechat.core.v1", "status": "no_url", "tid": tid}
+        safe_url = self._strip_url_query(base)
         try:
             data = self._fetch(base, token)
         except Exception as error:
@@ -299,8 +341,8 @@ class MomentsReader:
                 "schema": "wechat.core.v1",
                 "status": "fetch_failed",
                 "tid": tid,
-                "url": base,
-                "error": repr(error),
+                "url": safe_url,
+                "error": redact_sensitive(repr(error)),
             }
         key = media.get("key")
         if (not key or str(key) == "0") and post.get("enc_key"):
@@ -316,7 +358,7 @@ class MomentsReader:
                 "schema": "wechat.core.v1",
                 "status": "encrypted",
                 "tid": tid,
-                "url": base,
+                "url": safe_url,
                 "bytes": len(data),
                 "note": "Payload is not a recognised image and could not be decrypted.",
             }

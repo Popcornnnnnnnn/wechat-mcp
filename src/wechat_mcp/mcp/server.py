@@ -198,6 +198,7 @@ def create_mcp_server(
                 queue_info: Dict[str, Any] = {
                     "paused": ledger.is_paused(),
                     "pending": counts["pending"],
+                    "sending": counts["sending"],
                     "sent": counts["sent"],
                     "failed": counts["failed"],
                 }
@@ -804,11 +805,11 @@ def create_mcp_server(
             rec_res = ledger.reconcile(idempotency_key, confirm=confirm)
             rec = rec_res.get("record")
             confirmed = bool(rec_res.get("state_confirmed_from_local_proof", False))
-            if confirm and rec is not None and not confirmed and rec.get("target") and rec.get("body"):
+            self_wxid = (config.wxid if config else "").strip()
+            if confirm and rec is not None and not confirmed and self_wxid and rec.get("target") and rec.get("body"):
                 recent = reader.get_messages(rec["target"], limit=20)
-                self_wxid = config.wxid if config else ""
                 for msg in recent.get("messages", []):
-                    if self_wxid and msg.get("sender_wxid") and msg.get("sender_wxid") != self_wxid:
+                    if msg.get("sender_wxid") != self_wxid:
                         continue
                     if (
                         msg.get("content") == rec["body"]
@@ -832,7 +833,8 @@ def create_mcp_server(
         """Pause/resume unclaimed Core requests; task intake keeps its state."""
         def _impl() -> dict:
             ledger = _get_outbound_ledger(create=True)
-            assert ledger is not None
+            if ledger is None:
+                raise RuntimeError("Outbound ledger is unavailable")
             ledger.set_paused(paused)
             return {
                 "schema": "wechat.core.v1",

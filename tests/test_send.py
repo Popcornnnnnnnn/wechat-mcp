@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import urllib.request
 
 import pytest
@@ -44,10 +46,12 @@ class _FakeResponse:
 def test_send_text_requires_configured_adapter(tmp_path, monkeypatch):
     monkeypatch.delenv("WECHAT_SEND_API", raising=False)
     monkeypatch.delenv("ONEBOT_SEND_API", raising=False)
-    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "outbound.sqlite"))
+    ledger_path = tmp_path / "outbound.sqlite"
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(ledger_path))
 
     with pytest.raises(send_mod.SendAdapterNotConfiguredError):
         send_mod.send_text("filehelper", "hello", "k_unconfigured")
+    assert not ledger_path.exists()
 
 
 def test_send_text_posts_dedupes_and_uses_configured_token(tmp_path, monkeypatch):
@@ -176,3 +180,43 @@ def test_http_send_transport_validates_url_scheme():
     transport = HttpSendTransport("http://127.0.0.1:19999/send", allowed_targets=["filehelper"])
     denied = transport.send(OutboundRequest(idempotency_key="k", target="other", body="hi"))
     assert denied.state == DeliveryState.FAILED
+
+
+def test_send_text_concurrent_retry_of_failed_key_claims_atomically(tmp_path, monkeypatch):
+    ledger_path = tmp_path / "outbound.sqlite"
+    ledger = OutboundLedger(ledger_path)
+    req = OutboundRequest(idempotency_key="k_race", target="filehelper", body="retry_me")
+    ledger.enqueue(req)
+    ledger.mark_failed("k_race", "prior timeout")
+
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(ledger_path))
+    monkeypatch.setenv("WECHAT_SEND_API", "http://127.0.0.1:19999/send_private_msg")
+    calls = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+    results = []
+
+    def slow_urlopen(request, timeout):
+        time.sleep(0.05)
+        with lock:
+            calls.append(request)
+        return _FakeResponse(b'{"status":"ok","retcode":0}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", slow_urlopen)
+
+    def worker():
+        barrier.wait()
+        res = send_mod.send_text("filehelper", "retry_me", "k_race")
+        with lock:
+            results.append(res)
+
+    t1 = threading.Thread(target=worker)
+    t2 = threading.Thread(target=worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert len(calls) == 1
+    statuses = sorted((r["status"], r["deduplicated"]) for r in results)
+    assert statuses == [("ok", False), ("pending", True)]

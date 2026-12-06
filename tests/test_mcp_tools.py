@@ -574,3 +574,74 @@ def test_mcp_media_tools_wire_to_media_manager(tmp_path: Path):
     assert drv["width"] == 256
     assert drv["height"] == 128
     assert Path(drv["image_path"]).read_bytes() == png
+
+
+def test_redact_sensitive_linux_windows_and_bearer_tokens():
+    msg = (
+        "Failed at /home/test_user/db and C:\\Users\\test_user\\data "
+        "with Authorization: Bearer super-secret-jwt and ?token=tok123"
+    )
+    redacted = redact_sensitive(msg)
+    assert "/home/test_user" not in redacted
+    assert "/home/[USER]" in redacted
+    assert "C:\\Users\\test_user" not in redacted
+    assert "C:\\Users\\[USER]" in redacted
+    assert "super-secret-jwt" not in redacted
+    assert "Bearer [REDACTED_TOKEN]" in redacted
+    assert "tok123" not in redacted
+
+
+def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
+    import time
+
+    db_storage = tmp_path / "db_storage"
+    msg_dir = db_storage / "message"
+    msg_dir.mkdir(parents=True)
+    tname = md5_table("wxid_alice")
+    now = int(time.time())
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(?);", (now,))
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        # Inbound message from wxid_alice with matching text
+        db.execute(
+            f'INSERT INTO "{tname}" VALUES(1, 701, 1, 1, 1, ?, 2, "", "hello", NULL, 0, 0);',
+            (now,),
+        )
+        db.commit()
+
+    ledger_path = tmp_path / "runtime" / "outbound.sqlite"
+    ledger = OutboundLedger(ledger_path)
+    from wechat_mcp.reply.models import OutboundRequest
+
+    ledger.enqueue(OutboundRequest("k_inbound", "wxid_alice", "hello"))
+    ledger.mark_failed("k_inbound", "timed out")
+
+    cfg = Config(
+        db_dir=db_storage,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=db_storage,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="",
+    )
+    server = create_mcp_server(
+        config=cfg, reader=HistoryReader(db_storage), outbound_ledger=ledger
+    )
+    rec = server.call_tool_sync(
+        "wechat_core_reconcile", {"idempotency_key": "k_inbound", "confirm": True}
+    )
+    assert rec["state_confirmed_from_local_proof"] is False
+    assert rec["status"] == "failed"

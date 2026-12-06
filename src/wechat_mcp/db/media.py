@@ -35,6 +35,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.media_crypto import (
+    MAX_AUDIO_BYTES,
+    MAX_MEDIA_BYTES,
     MediaDecodeError,
     decode_dat_bytes,
     decode_silk_to_wav,
@@ -525,15 +527,32 @@ class MediaManager:
             f"Requested resource_id={rid!r} not found locally for session={session} server_id={source_server_id}"
         )
 
-    def _read_resource_bytes(self, res: Dict[str, Any]) -> bytes:
+    def _read_resource_bytes(
+        self, res: Dict[str, Any], max_bytes: int = MAX_MEDIA_BYTES
+    ) -> bytes:
         disk_path = res.get("_path")
         if disk_path is not None:
-            return Path(disk_path).read_bytes()
+            path = Path(disk_path)
+            if path.stat().st_size > max_bytes:
+                raise MediaDecodeError("Media file exceeds maximum allowed size")
+            return path.read_bytes()
         db_path = res.get("_db_path")
         if db_path is not None:
             with contextlib.closing(
                 sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
             ) as db:
+                size_row = db.execute(
+                    """
+                    SELECT length(voice_data) FROM VoiceInfo
+                    WHERE svr_id = ? AND local_id = ? AND create_time = ? AND data_index = ?
+                    LIMIT 1;
+                    """,
+                    (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
+                ).fetchone()
+                if not size_row or not size_row[0]:
+                    raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
+                if int(size_row[0]) > max_bytes:
+                    raise MediaDecodeError("Audio payload exceeds maximum allowed size")
                 row = db.execute(
                     """
                     SELECT voice_data FROM VoiceInfo
@@ -793,7 +812,7 @@ class MediaManager:
                 f"Voice message not found for session={session} server_id={source_server_id}"
             )
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
-        silk_bytes = self._read_resource_bytes(chosen)
+        silk_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
 
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{_safe_token(chosen.get('_data_index', '0'), '0')}.wav"
         dest = (self.audio_export_dir / out_name).resolve()

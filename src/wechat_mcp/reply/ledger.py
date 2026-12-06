@@ -5,12 +5,13 @@
 """Durable, idempotent outbound ledger for replies awaiting delivery."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from wechat_mcp.private_files import prepare_private_database
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest
@@ -35,6 +36,18 @@ class OutboundLedger:
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        return conn
+
+    def _immediate_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=self.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
@@ -119,6 +132,132 @@ class OutboundLedger:
             )
             return [dict(r) for r in cur.fetchall()]
 
+    def claim_deliverable(
+        self, limit: int = 100, lease_seconds: float = 300.0
+    ) -> List[Dict[str, Any]]:
+        """Atomically claim deliverable rows as ``sending`` so concurrent flushes never double-send."""
+        limit = max(1, int(limit))
+        now = time.time()
+        stale_cutoff = now - max(1.0, float(lease_seconds))
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                paused_row = conn.execute(
+                    "SELECT paused FROM queue_state WHERE id = 1;"
+                ).fetchone()
+                if paused_row and paused_row["paused"]:
+                    conn.execute("ROLLBACK;")
+                    return []
+
+                rows = conn.execute(
+                    "SELECT * FROM outbound_ledger "
+                    "WHERE state IN (?, ?) OR (state = ? AND updated_at <= ?) "
+                    "ORDER BY created_at ASC LIMIT ?;",
+                    (*_DELIVERABLE, DeliveryState.SENDING.value, stale_cutoff, limit),
+                ).fetchall()
+                if not rows:
+                    conn.execute("ROLLBACK;")
+                    return []
+
+                keys = [r["idempotency_key"] for r in rows]
+                placeholders = ",".join("?" for _ in keys)
+                conn.execute(
+                    f"UPDATE outbound_ledger SET state = ?, updated_at = ? "
+                    f"WHERE idempotency_key IN ({placeholders});",
+                    (DeliveryState.SENDING.value, now, *keys),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+        claimed: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["state"] = DeliveryState.SENDING.value
+            item["updated_at"] = now
+            claimed.append(item)
+        return claimed
+
+    def claim_for_send(
+        self, req: OutboundRequest, lease_seconds: float = 300.0
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Atomically insert or transition one key to ``sending`` for single-shot send."""
+        now = time.time()
+        meta = json.dumps(req.metadata, ensure_ascii=False) if req.metadata else None
+        lease = max(1.0, float(lease_seconds))
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
+                    (req.idempotency_key,),
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO outbound_ledger
+                            (idempotency_key, target, body, source_msg_id, reply_to,
+                             state, attempts, last_error, metadata, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?);
+                        """,
+                        (
+                            req.idempotency_key,
+                            req.target,
+                            req.body,
+                            req.source_msg_id,
+                            req.reply_to,
+                            DeliveryState.SENDING.value,
+                            meta,
+                            now,
+                            now,
+                        ),
+                    )
+                    created = dict(
+                        conn.execute(
+                            "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
+                            (req.idempotency_key,),
+                        ).fetchone()
+                    )
+                    conn.execute("COMMIT;")
+                    return "claimed", created
+
+                existing = dict(row)
+                if existing["target"] != req.target or existing["body"] != req.body:
+                    conn.execute("ROLLBACK;")
+                    return "conflict", existing
+                if existing["state"] == DeliveryState.SENT.value:
+                    conn.execute("ROLLBACK;")
+                    return "sent", existing
+                if (
+                    existing["state"] == DeliveryState.SENDING.value
+                    and (now - float(existing.get("updated_at") or 0.0)) < lease
+                ):
+                    conn.execute("ROLLBACK;")
+                    return "in_flight", existing
+
+                conn.execute(
+                    "UPDATE outbound_ledger SET state = ?, updated_at = ? WHERE idempotency_key = ?;",
+                    (DeliveryState.SENDING.value, now, req.idempotency_key),
+                )
+                updated = dict(
+                    conn.execute(
+                        "SELECT * FROM outbound_ledger WHERE idempotency_key = ?;",
+                        (req.idempotency_key,),
+                    ).fetchone()
+                )
+                conn.execute("COMMIT;")
+                return "claimed", updated
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
     def _mark(self, key: str, state: str, error: Optional[str]) -> None:
         now = time.time()
         with self._conn() as conn:
@@ -141,6 +280,7 @@ class OutboundLedger:
     def counts(self) -> Dict[str, int]:
         counts: Dict[str, int] = {
             "pending": 0,
+            "sending": 0,
             "unwired": 0,
             "sent": 0,
             "failed": 0,

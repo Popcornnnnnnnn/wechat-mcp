@@ -55,12 +55,15 @@ class AppleScriptMomentsRefresher:
     def refresh(self, timeout: float = 15.0, settle: float = 4.0) -> bool:
         if sys.platform != "darwin":
             return False
-        completed = subprocess.run(
-            ["osascript", "-e", _SCRIPT],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        try:
+            completed = subprocess.run(
+                ["osascript", "-e", _SCRIPT],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
         time.sleep(settle)
         return completed.returncode == 0
 

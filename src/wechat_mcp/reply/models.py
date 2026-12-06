@@ -14,6 +14,7 @@ class DeliveryState(str, Enum):
     """Lifecycle of one outbound reply in the ledger."""
 
     PENDING = "pending"
+    SENDING = "sending"
     SENT = "sent"
     FAILED = "failed"
     UNWIRED = "unwired"  # queued correctly, but no real send transport is configured

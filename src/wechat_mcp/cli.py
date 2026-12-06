@@ -497,6 +497,8 @@ def upgrade(check: bool, as_json: bool) -> None:
 @click.option("--transport-cmd", default=None, help="External send helper argv (shlex-parsed); receives request JSON on stdin")
 @click.option("--once", is_flag=True, help="Single poll+ingest+flush and exit")
 @click.option("--interval", "-i", type=float, default=10.0, help="Polling interval in seconds")
+@click.option("--self-wxid", default=None, help="Explicit own wxid to skip self-messages (overrides config.wxid)")
+@click.option("--allow-empty-self", is_flag=True, default=False, help="Allow running without resolved self wxid (unsafe for live chats)")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
 def reply(
@@ -507,6 +509,8 @@ def reply(
     transport_cmd: str | None,
     once: bool,
     interval: float,
+    self_wxid: str | None,
+    allow_empty_self: bool,
     config: str | None,
 ) -> None:
     """Run the auto-reply pipeline: read inbound, match rules, queue, deliver."""
@@ -534,7 +538,11 @@ def reply(
     if target_db_dir is None:
         raise click.ClickException("No database directory. Pass --db-dir or configure wechat-mcp.")
     reader = HistoryReader(target_db_dir)
-    self_wxid = cfg.wxid if cfg else ""
+    resolved_self_wxid = (self_wxid or (cfg.wxid if cfg else "") or "").strip()
+    if not resolved_self_wxid and not allow_empty_self:
+        raise click.ClickException(
+            "Cannot resolve self wxid (risk of auto-reply self-loop). Set wxid in config or pass --self-wxid."
+        )
 
     def _resolve_display_name(session: str) -> str:
         try:
@@ -552,14 +560,15 @@ def reply(
     out_ledger = OutboundLedger(ledger_path)
     transport = CommandTransport(shlex.split(transport_cmd)) if transport_cmd else NoopTransport()
     sessions = sorted(ruleset.sessions) if (ruleset.rules and not ruleset.has_catch_all) else None
-    source = ReaderPollSource(reader, self_wxid=self_wxid, sessions=sessions)
+    source = ReaderPollSource(reader, self_wxid=resolved_self_wxid, sessions=sessions)
     engine = ReplyEngine(
         out_ledger,
         ruleset,
-        self_wxid=self_wxid,
+        self_wxid=resolved_self_wxid,
         transport=transport,
         source=source,
         resolve_display_name=_resolve_display_name,
+        allow_empty_self_wxid=allow_empty_self,
     )
 
     click.echo(

@@ -78,12 +78,12 @@ once, so retries are safe.
 
 ## CGEvent send transport (`wxsend`)
 
-`wxrev/harness/wxsend` is a working, injection-free transport: it drives the official
-WeChat UI with synthetic events (open chat by search, paste body, click Send).
+An optional injection-free send helper drives the official WeChat UI with synthetic
+events (open chat by search, paste body, click Send).
 
 ```
 wechat-mcp reply --rules rules.json \
-  --transport-cmd "<WXREV_DIR>/harness/wxsend json"
+  --transport-cmd "<SEND_HELPER_DIR>/wxsend json"
 ```
 
 It reads the standard transport JSON on stdin. For the search step it uses

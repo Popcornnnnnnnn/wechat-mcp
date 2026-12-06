@@ -88,12 +88,14 @@ class CommandTransport:
 
         out = (proc.stdout or "").strip()
         if not out:
-            return SendResult(DeliveryState.SENT, "")
+            return SendResult(DeliveryState.FAILED, "empty response from command transport")
         try:
             data = json.loads(out)
         except json.JSONDecodeError:
-            return SendResult(DeliveryState.SENT, out[:200])
-        state = str(data.get("state", "sent")).lower()
+            return SendResult(DeliveryState.FAILED, f"invalid JSON from command transport: {out[:200]}")
+        if not isinstance(data, dict) or "state" not in data:
+            return SendResult(DeliveryState.FAILED, f"missing state field in command transport response: {out[:200]}")
+        state = str(data["state"]).lower()
         if state not in _VALID_STATES:
             return SendResult(DeliveryState.FAILED, f"invalid transport state {state!r}")
         return SendResult(DeliveryState(state), str(data.get("detail", ""))[:500])

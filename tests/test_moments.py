@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import sqlite3
 
+import pytest
+
 from wechat_mcp.db.moments import MomentsReader
 
 ROW = (
@@ -137,3 +139,49 @@ def test_export_image_sanitizes_media_id_and_sets_private_mode(tmp_path, monkeyp
     exported = out_dir / "moment_42_m1.jpg"
     assert exported.is_file()
     assert (exported.stat().st_mode & 0o777) == 0o600
+
+
+def test_moments_posts_strip_seeds_and_tokens_and_skip_malformed_rows(tmp_path):
+    base = _make_db(tmp_path)
+    bad_xml = (
+        "<SnsDataItem><TimelineObject>"
+        "<id>99</id><username>wxid_bob</username><createTime>not-a-number</createTime>"
+        "<contentDesc>bad row</contentDesc>"
+        "</TimelineObject></SnsDataItem>"
+    )
+    db = sqlite3.connect(base / "sns" / "sns.db")
+    db.execute(
+        "INSERT INTO SnsTimeLine(tid, user_name, content, pack_info_buf) VALUES (?,?,?,?)",
+        (99, "wxid_bob", bad_xml, ""),
+    )
+    db.commit()
+    db.close()
+
+    reader = MomentsReader(base)
+    posts = reader.posts(limit=10)
+    assert posts["total"] == 1
+    post = posts["posts"][0]
+    assert "enc_key" not in post
+    assert "token" not in post["media"][0]
+    assert "thumb_token" not in post["media"][0]
+    assert "key" not in post["media"][0]
+
+    searched = reader.search("moments")
+    assert searched["matches"] == 1
+    assert "enc_key" not in searched["posts"][0]
+
+
+def test_moments_fetch_rejects_non_http_and_redacts_error_tokens(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="Unsupported Moments media URL scheme"):
+        MomentsReader._fetch("file:///etc/passwd")
+
+    reader = MomentsReader(_make_db(tmp_path))
+
+    def boom(url, token=None, timeout=30):
+        raise RuntimeError(f"GET {url}?token=secret123 failed")
+
+    monkeypatch.setattr(MomentsReader, "_fetch", staticmethod(boom))
+    failed = reader.export_image(42, output_dir=tmp_path / "out")
+    assert failed["status"] == "fetch_failed"
+    assert "secret123" not in failed["error"]
+    assert "token=[REDACTED]" in failed["error"]

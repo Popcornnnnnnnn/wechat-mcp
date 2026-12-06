@@ -5,8 +5,9 @@
 """Auto-reply engine: ingest inbound -> match rules -> enqueue -> deliver."""
 from __future__ import annotations
 
+import json
 import logging
-from typing import Callable, Dict, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.reply.models import (
@@ -36,10 +37,12 @@ class ReplyEngine:
         source: Optional[MessageSource] = None,
         max_delivery_per_flush: int = 100,
         resolve_display_name: Optional[Callable[[str], str]] = None,
+        allow_empty_self_wxid: bool = False,
     ):
         self.ledger = ledger
         self.ruleset = ruleset
-        self.self_wxid = self_wxid or ""
+        self.self_wxid = (self_wxid or "").strip()
+        self.allow_empty_self_wxid = bool(allow_empty_self_wxid)
         self.transport = transport or NoopTransport()
         self.source = source
         self.max_delivery_per_flush = max(1, int(max_delivery_per_flush))
@@ -63,6 +66,10 @@ class ReplyEngine:
         return session
 
     def ingest(self, messages: Iterable[IncomingMessage]) -> Dict[str, int]:
+        if not self.self_wxid and not self.allow_empty_self_wxid:
+            raise ValueError(
+                "self_wxid is required to prevent auto-reply self-loops; configure wxid or pass allow_empty_self_wxid=True"
+            )
         stats = {
             "seen": 0,
             "skipped_self": 0,
@@ -104,18 +111,31 @@ class ReplyEngine:
                 stats["duplicates"] += 1
         return stats
 
+    @staticmethod
+    def _parse_metadata(raw_meta: Any) -> Dict[str, Any]:
+        if isinstance(raw_meta, dict):
+            return raw_meta
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        return {}
+
     def flush(self) -> Dict[str, int]:
         if self.ledger.is_paused():
             return {"paused": 1, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
         stats = {"paused": 0, "attempted": 0, "sent": 0, "unwired": 0, "failed": 0}
-        for row in self.ledger.deliverable(limit=self.max_delivery_per_flush):
+        for row in self.ledger.claim_deliverable(limit=self.max_delivery_per_flush):
             req = OutboundRequest(
                 idempotency_key=row["idempotency_key"],
                 target=row["target"],
                 body=row["body"],
                 source_msg_id=row.get("source_msg_id"),
                 reply_to=row.get("reply_to"),
-                metadata={},
+                metadata=self._parse_metadata(row.get("metadata")),
             )
             try:
                 result = self.transport.send(req)
