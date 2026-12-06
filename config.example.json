@@ -6,6 +6,8 @@
   "decrypted_dir": "~/.local/share/wechat-mcp/decrypted",
   "keys_file": "~/.config/wechat-mcp/keys.json",
   "decoded_image_dir": "~/.local/share/wechat-mcp/decoded_images",
+  "media_export_dir": "~/.local/share/wechat-mcp/media_export",
+  "audio_export_dir": "~/.local/share/wechat-mcp/decoded_audio",
   "runtime_dir": "~/.local/share/wechat-mcp/runtime",
   "sqlcipher_bin": null,
   "api_host": "127.0.0.1",
@@ -23,5 +25,12 @@
   "summary_model": "gpt-4o-mini",
   "summary_default_tone": "analytical",
   "summary_default_template": "quick_brief",
-  "summary_timeout_seconds": 30
+  "summary_timeout_seconds": 30,
+  "image_aes_key": null,
+  "image_xor_key": null,
+  "send_api_url": null,
+  "send_api_token": null,
+  "send_allowed_targets": [],
+  "send_blocked_targets": [],
+  "send_timeout_seconds": 15.0
 }

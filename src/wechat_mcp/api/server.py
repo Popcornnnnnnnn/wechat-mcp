@@ -17,36 +17,51 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
+import re
+import secrets
 import time
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, status
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from wechat_mcp import __version__
-from wechat_mcp.config import Config, load_config
+from wechat_mcp.config import Config, get_user_home, load_config
 from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.db.reader import HistoryReader
+from wechat_mcp.private_files import open_private_input, private_output
 
 logger = logging.getLogger("wechat_mcp.api.server")
+
+
+def load_api_token(path: Path) -> str:
+    """Create a stable local credential on first use and load it thereafter."""
+    try:
+        with open_private_input(path, require_owner=True) as file:
+            token = file.read(128).strip()
+    except FileNotFoundError:
+        try:
+            with private_output(path, "w", replace=False) as file:
+                file.write(secrets.token_urlsafe(32) + "\n")
+        except FileExistsError:
+            pass  # Another process started the REST API first.
+        with open_private_input(path, require_owner=True) as file:
+            token = file.read(128).strip()
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise ValueError(f"Invalid REST API token file: {path}")
+    return token
 
 
 def create_api_app(
     config: Optional[Config] = None,
     reader: Optional[HistoryReader] = None,
+    *,
+    api_token: str | None = None,
 ) -> FastAPI:
-    """Create FastAPI application exposing backwards-compatible REST endpoints on port 8300."""
-    app = FastAPI(title="WeChat MCP REST Service", version=__version__)
-
-    # Add CORS middleware for local background intake scripts and companion tools
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    """Create the authenticated REST query service."""
 
     if reader is None:
         if config is None:
@@ -58,6 +73,36 @@ def create_api_app(
                 reader = HistoryReader(Path("decrypted"))
         else:
             reader = HistoryReader(config.decrypted_dir)
+
+    if api_token is None:
+        default_runtime = get_user_home() / ".local/share/wechat-mcp/runtime"
+        runtime_dir = config.runtime_dir if config else Path(
+            os.environ.get("WECHAT_RUNTIME_DIR", default_runtime)
+        ).expanduser()
+        api_token = load_api_token(runtime_dir / "api-token")
+    if not api_token:
+        raise ValueError("A REST API token is required")
+
+    expected = api_token.encode("utf-8")
+    bearer = HTTPBearer(auto_error=False)
+
+    def require_token(
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+    ) -> None:
+        if credentials is None or not secrets.compare_digest(
+            credentials.credentials.encode("utf-8"), expected
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="A valid REST API bearer token is required",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    app = FastAPI(
+        title="WeChat MCP REST Service",
+        version=__version__,
+        dependencies=[Depends(require_token)],
+    )
 
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:

@@ -39,7 +39,6 @@ import time
 from typing import Any, Dict, List
 
 import pytest
-from fastapi.testclient import TestClient
 
 from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
 from tests.fixtures.wechat_generator import (
@@ -59,6 +58,7 @@ from wechat_mcp.crypto.decrypt import (
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.watcher.recall import RecallArchive
 from wechat_mcp.mcp.server import create_mcp_server, TOOL_REQUIRED
+from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 from wechat_mcp.api.server import create_api_app
 from tests.conftest import MCPServerTestAdapter
 
@@ -351,8 +351,8 @@ def test_scenario_07_full_system_zero_credential_cold_start(tmp_path: Path):
     assert health["status"] == "ok"
 
     # 3. Boot REST service
-    app = create_api_app(reader=HistoryReader(work_dir))
-    client = TestClient(app)
+    app = create_api_app(reader=HistoryReader(work_dir), api_token=TEST_API_TOKEN)
+    client = authenticated_api_client(app)
     stats_res = client.get("/api/stats")
     assert stats_res.status_code == 200
     assert stats_res.json()["chats"] >= 3

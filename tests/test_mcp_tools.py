@@ -17,16 +17,28 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
+import json
 from pathlib import Path
 import sqlite3
+import sys
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
 
 import pytest
 
+from wechat_mcp.config import Config
+from wechat_mcp.config import load_config
+from wechat_mcp.crypto.sync import SyncManager
+from wechat_mcp.db import media_crypto
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 from wechat_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error
 from wechat_mcp.mcp.push import EventPush
 from wechat_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
+from wechat_mcp.reply.ledger import OutboundLedger
 
 
 @pytest.mark.parametrize("legacy_directory_exists", [False, True])
@@ -276,3 +288,360 @@ def test_safe_error_details_recursive_sanitization():
     assert sanitized["nested"]["targets"][0] == "[REDACTED_WXID]"
     assert sanitized["nested"]["targets"][1] == "plain_text"
     assert sanitized["count"] == 42
+
+
+@pytest.mark.asyncio
+async def test_stdio_reads_synced_messages_without_rest_token(
+    synthetic_encrypted_wechat, tmp_path: Path,
+) -> None:
+    db_dir, key, _ = synthetic_encrypted_wechat
+    decrypted = tmp_path / "decrypted"
+    runtime = tmp_path / "runtime"
+    keys = tmp_path / "keys.json"
+    keys.write_text(
+        json.dumps({p.relative_to(db_dir).as_posix(): key.hex() for p in db_dir.rglob("*.db")})
+    )
+    keys.chmod(0o644)
+    settings = {
+        "db_dir": str(db_dir),
+        "decrypted_dir": str(decrypted),
+        "keys_file": str(keys),
+        "runtime_dir": str(runtime),
+    }
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(settings))
+
+    config = load_config(
+        config_file=config_file,
+        db_dir=db_dir,
+        decrypted_dir=decrypted,
+        keys_file=keys,
+    )
+    sync = SyncManager(config).sync_all()
+    assert sync.synced == sync.total > 0
+    assert keys.stat().st_mode & 0o777 == 0o600
+
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "wechat_mcp.cli", "mcp", "--transport", "stdio", "--config", str(config_file)],
+        env={
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            "WECHAT_DB_DIR": str(db_dir),
+            "WECHAT_DECRYPTED_DIR": str(decrypted),
+            "WECHAT_KEYS_FILE": str(keys),
+            "WECHAT_RUNTIME_DIR": str(runtime),
+        },
+    )
+    async with stdio_client(params) as (receive, send):
+        async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=10)) as client:
+            await client.initialize()
+            tools = {tool.name for tool in (await client.list_tools()).tools}
+            assert {"wechat_chats", "wechat_messages", "wechat_search", "wechat_sync"} <= tools
+
+            async def call(name, arguments=None):
+                result = await client.call_tool(name, arguments)
+                assert not result.isError, result.content
+                if result.structuredContent is not None:
+                    return result.structuredContent
+                assert len(result.content) == 1 and isinstance(result.content[0], TextContent)
+                return json.loads(result.content[0].text)
+
+            assert (await call("wechat_sync"))["status"] == "synced"
+            assert (await call("wechat_chats"))["total"] > 0
+            assert (await call("wechat_messages", {"username": "wxid_alice111111"}))["count"] > 0
+            assert (await call("wechat_search", {"q": "Hello"}))["matches"] > 0
+
+    assert not (runtime / "api-token").exists()
+    assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
+
+
+def test_core_only_registers_30_tools(test_reader: HistoryReader):
+    """create_mcp_server(core_only=True) exposes only the 30 wechat_core_* tools."""
+    server = create_mcp_server(reader=test_reader, core_only=True)
+    tools = asyncio.run(server.list_tools())
+    assert len(tools) == 30
+    assert all(t.name.startswith("wechat_core_") for t in tools)
+
+
+def test_group_members_returns_real_chatroom_members(tmp_path: Path):
+    """wechat_core_group_members resolves stored members and pagination from contact.db."""
+    db_storage = tmp_path / "db_storage"
+    contact_dir = db_storage / "contact"
+    contact_dir.mkdir(parents=True)
+
+    with sqlite3.connect(contact_dir / "contact.db") as db:
+        db.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);"
+        )
+        db.execute("CREATE TABLE name2id(username TEXT PRIMARY KEY);")
+        db.execute("CREATE TABLE chat_room(id INT PRIMARY KEY, username TEXT, owner TEXT);")
+        db.execute("CREATE TABLE chatroom_member(room_id INT, member_id INT);")
+        db.execute("INSERT INTO contact VALUES(1, 'wxid_owner', 'a1', 'OwnerRemark', 'OwnerNick');")
+        db.execute("INSERT INTO contact VALUES(2, 'wxid_member2', '', '', 'MemberTwo');")
+        db.execute("INSERT INTO name2id(rowid, username) VALUES(1, 'wxid_owner'), (2, 'wxid_member2');")
+        db.execute("INSERT INTO chat_room VALUES(10, 'group1@chatroom', 'wxid_owner');")
+        db.execute("INSERT INTO chatroom_member VALUES(10, 1), (10, 2), (10, 999);")
+        db.commit()
+
+    server = create_mcp_server(reader=HistoryReader(db_storage))
+    page1 = server.call_tool_sync(
+        "wechat_core_group_members", {"group": "group1@chatroom", "limit": 2, "offset": 0}
+    )
+    assert page1["total"] == 3
+    assert page1["unresolved_count"] == 1
+    assert page1["has_more"] is True
+    assert page1["members"][0]["username"] == "wxid_owner"
+    assert page1["members"][0]["is_owner"] is True
+    assert page1["members"][0]["display_name"] == "OwnerRemark"
+    assert page1["members"][1]["display_name"] == "MemberTwo"
+
+
+def test_health_queue_operation_reconcile_and_honest_unsupported_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify real health/queue/ledger integration and honest NotImplementedError on unsupported tools."""
+    import urllib.request
+
+    db_storage = tmp_path / "db_storage"
+    msg_dir = db_storage / "message"
+    msg_dir.mkdir(parents=True)
+    tname = md5_table("filehelper")
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_self', 0);")
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        db.commit()
+
+    monkeypatch.delenv("WECHAT_SEND_API", raising=False)
+    monkeypatch.delenv("ONEBOT_SEND_API", raising=False)
+    ledger_path = tmp_path / "runtime" / "outbound.sqlite"
+    cfg = Config(
+        db_dir=db_storage,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=db_storage,
+        decoded_image_dir=tmp_path / "decoded_imgs",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        media_export_dir=tmp_path / "media_export",
+        audio_export_dir=tmp_path / "decoded_audio",
+    )
+    server = create_mcp_server(config=cfg, reader=HistoryReader(db_storage))
+
+    # Cold health check must not create outbound.sqlite and reports disabled send scope
+    health = server.call_tool_sync("wechat_core_health")
+    assert health["status"] == "ok"
+    assert health["db_available"] is True
+    assert health["send_scope"] == "disabled"
+    assert not ledger_path.exists()
+
+    # Honest NotImplementedError instead of fake queued/completed envelopes
+    for tool_name, args in (
+        ("wechat_core_download_original", {"session": "filehelper", "source_server_id": "1"}),
+        ("wechat_core_media_operation", {"operation_id": "op_1"}),
+        (
+            "wechat_core_reply_quote",
+            {"body": "hi", "idempotency_key": "k", "source_server_id": "1", "target": "filehelper"},
+        ),
+    ):
+        res = server.call_tool_sync(tool_name, args)
+        assert res["schema"] == ERROR_SCHEMA
+        assert res["error_type"] == "NotImplementedError"
+
+    # Pause queue -> reflected in health -> resume -> send via mock HTTP adapter -> operation_get + reconcile
+    q_paused = server.call_tool_sync("wechat_core_queue_control", {"paused": True})
+    assert q_paused["paused"] is True
+    assert server.call_tool_sync("wechat_core_health")["queue"]["paused"] is True
+
+    server.call_tool_sync("wechat_core_queue_control", {"paused": False})
+    monkeypatch.setenv("WECHAT_SEND_API", "http://127.0.0.1:19999/send_private_msg")
+
+    class _Resp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+        def read(self):
+            return b'{"status":"ok","retcode":0}'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: _Resp())
+    sent = server.call_tool_sync(
+        "wechat_core_send_text",
+        {"target": "filehelper", "body": "ping", "idempotency_key": "k_mcp_1"},
+    )
+    assert sent["status"] == "ok"
+
+    op = server.call_tool_sync("wechat_core_operation_get", {"idempotency_key": "k_mcp_1"})
+    assert op["status"] == "sent"
+    assert op["target"] == "filehelper"
+
+    rec = server.call_tool_sync(
+        "wechat_core_reconcile", {"idempotency_key": "k_mcp_1", "confirm": True}
+    )
+    assert rec["status"] == "sent"
+    assert rec["state_confirmed_from_local_proof"] is True
+
+
+def test_mcp_media_tools_wire_to_media_manager(tmp_path: Path):
+    """Verify media_status, media_inbox, media_export, and image_derive via MCP tools."""
+    base_dir = tmp_path / "acct"
+    db_dir = base_dir / "db_storage"
+    msg_dir = db_dir / "message"
+    hl_dir = db_dir / "hardlink"
+    msg_dir.mkdir(parents=True)
+    hl_dir.mkdir(parents=True)
+
+    import hashlib
+    session = "wxid_alice"
+    chat_md5 = hashlib.md5(session.encode("utf-8")).hexdigest()
+    img_dir = base_dir / "msg" / "attach" / chat_md5 / "2026-12" / "Img"
+    img_dir.mkdir(parents=True)
+
+    # Plain PNG wrapped in legacy XOR DAT
+    png = b"\x89PNG\r\n\x1a\n" + (b"\x00\x00\x00\rIHDR" + b"\x00\x00\x01\x00\x00\x00\x00\x80\x08\x02\x00\x00\x00\x00\x00\x00\x00")
+    xor_dat = bytes(b ^ 0x5A for b in png)
+    md5 = hashlib.md5(xor_dat).hexdigest()
+    (img_dir / f"{md5}.dat").write_bytes(xor_dat)
+
+    with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
+        hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
+        hdb.execute("INSERT INTO dir2id(rowid, username) VALUES (1, ?), (2, '2026-12');", (chat_md5,))
+        hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
+        hdb.execute("INSERT INTO image_hardlink_info_v4 VALUES (?, ?, ?, 1, 2, 2);", (md5, f"{md5}.dat", len(xor_dat)))
+        hdb.commit()
+
+    tname = md5_table(session)
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(1700000000);")
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, ?, 0);", (session,))
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        db.execute(
+            f'INSERT INTO "{tname}" VALUES(1, 501, 3, 1, 1, 1700000000, 2, "", ?, NULL, 0, 0);',
+            (f'<msg><img md5="{md5}" length="{len(xor_dat)}" /></msg>',),
+        )
+        db.commit()
+
+    cfg = Config(
+        db_dir=db_dir,
+        wechat_base_dir=base_dir,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=db_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        media_export_dir=tmp_path / "media_export",
+        audio_export_dir=tmp_path / "decoded_audio",
+    )
+    server = create_mcp_server(config=cfg, reader=HistoryReader(db_dir))
+
+    st = server.call_tool_sync("wechat_core_media_status", {"group": session, "source_server_id": "501"})
+    assert st["media_bytes_available"] is True
+    assert st["encrypted_container"] == "dat_xor"
+
+    exp = server.call_tool_sync(
+        "wechat_core_media_export",
+        {"resource_id": "default", "session": session, "source_server_id": "501"},
+    )
+    assert Path(exp["exported_path"]).read_bytes() == xor_dat
+
+    drv = server.call_tool_sync(
+        "wechat_core_image_derive",
+        {"resource_id": "default", "session": session, "source_server_id": "501"},
+    )
+    assert drv["format"] == "PNG"
+    assert drv["width"] == 256
+    assert drv["height"] == 128
+    assert Path(drv["image_path"]).read_bytes() == png
+
+
+def test_redact_sensitive_linux_windows_and_bearer_tokens():
+    msg = (
+        "Failed at /home/test_user/db and C:\\Users\\test_user\\data "
+        "with Authorization: Bearer super-secret-jwt and ?token=tok123"
+    )
+    redacted = redact_sensitive(msg)
+    assert "/home/test_user" not in redacted
+    assert "/home/[USER]" in redacted
+    assert "C:\\Users\\test_user" not in redacted
+    assert "C:\\Users\\[USER]" in redacted
+    assert "super-secret-jwt" not in redacted
+    assert "Bearer [REDACTED_TOKEN]" in redacted
+    assert "tok123" not in redacted
+
+
+def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
+    import time
+
+    db_storage = tmp_path / "db_storage"
+    msg_dir = db_storage / "message"
+    msg_dir.mkdir(parents=True)
+    tname = md5_table("wxid_alice")
+    now = int(time.time())
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(?);", (now,))
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        # Inbound message from wxid_alice with matching text
+        db.execute(
+            f'INSERT INTO "{tname}" VALUES(1, 701, 1, 1, 1, ?, 2, "", "hello", NULL, 0, 0);',
+            (now,),
+        )
+        db.commit()
+
+    ledger_path = tmp_path / "runtime" / "outbound.sqlite"
+    ledger = OutboundLedger(ledger_path)
+    from wechat_mcp.reply.models import OutboundRequest
+
+    ledger.enqueue(OutboundRequest("k_inbound", "wxid_alice", "hello"))
+    ledger.mark_failed("k_inbound", "timed out")
+
+    cfg = Config(
+        db_dir=db_storage,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=db_storage,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="",
+    )
+    server = create_mcp_server(
+        config=cfg, reader=HistoryReader(db_storage), outbound_ledger=ledger
+    )
+    rec = server.call_tool_sync(
+        "wechat_core_reconcile", {"idempotency_key": "k_inbound", "confirm": True}
+    )
+    assert rec["state_confirmed_from_local_proof"] is False
+    assert rec["status"] == "failed"

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -24,9 +25,17 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from mcp.server.fastmcp import FastMCP
 
 from wechat_mcp.config import Config, load_config
+from wechat_mcp.db.media import MediaManager
+from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.mcp.errors import safe_error
 from wechat_mcp.mcp.push import install_event_push
+from wechat_mcp.reply.ledger import OutboundLedger
+from wechat_mcp.send import (
+    SendAdapterConfig,
+    resolve_outbound_ledger_path,
+    send_text as _send_text,
+)
 from wechat_mcp.watcher.recall import RecallArchive
 
 logger = logging.getLogger("wechat_mcp.mcp.server")
@@ -83,8 +92,11 @@ def create_mcp_server(
     reader: Optional[HistoryReader] = None,
     journal: Optional[Any] = None,
     recall_archive: Optional[Any] = None,
+    core_only: bool = False,
+    outbound_ledger: Optional[OutboundLedger] = None,
+    media_manager: Optional[MediaManager] = None,
 ) -> FastMCP:
-    """Create and configure the FastMCP server with exactly 40 tools and resource push."""
+    """Create and configure the FastMCP server (40 tools by default, or 30 when core_only=True)."""
     server = FastMCP("wechat")
 
     if reader is None and config is None:
@@ -96,6 +108,20 @@ def create_mcp_server(
     recall_dir = getattr(reader, "db_dir", None) or (config.decrypted_dir if config else None)
     if reader is None:
         reader = HistoryReader(recall_dir if recall_dir is not None else Path("decrypted"))
+    moments_reader = MomentsReader(
+        recall_dir if recall_dir is not None else Path("decrypted"),
+        container_dir=config.wechat_base_dir if config else None,
+    )
+    active_media = media_manager or MediaManager(
+        reader=reader,
+        wechat_base_dir=config.wechat_base_dir if config else None,
+        media_export_dir=config.media_export_dir if config else None,
+        decoded_image_dir=config.decoded_image_dir if config else None,
+        audio_export_dir=config.audio_export_dir if config else None,
+        image_aes_key=config.image_aes_key if config else None,
+        image_xor_key=config.image_xor_key if config else None,
+        keys_file=config.keys_file if config else None,
+    )
 
     # The default reader can look for legacy data without opting into an archive write.
     if recall_archive is None and recall_dir is not None:
@@ -107,6 +133,28 @@ def create_mcp_server(
 
     server.recall_archive = recall_archive
     server.journal = journal
+
+    ledger_cache: Dict[str, Optional[OutboundLedger]] = {"instance": outbound_ledger}
+
+    def _get_outbound_ledger(create: bool = False) -> Optional[OutboundLedger]:
+        if ledger_cache["instance"] is not None:
+            return ledger_cache["instance"]
+        env_override = os.environ.get("WECHAT_SEND_LEDGER")
+        if env_override:
+            path = Path(env_override).expanduser().resolve()
+        elif config is not None:
+            path = resolve_outbound_ledger_path(config=config)
+        elif recall_dir is not None:
+            path = (Path(recall_dir) / "outbound.sqlite").resolve()
+        else:
+            path = None
+
+        if path is None:
+            return None
+        if not create and not path.is_file():
+            return None
+        ledger_cache["instance"] = OutboundLedger(path)
+        return ledger_cache["instance"]
 
     def safe(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Dict[str, Any]:
         """Wrap method in safe error envelope to redact personal info and prevent crashes."""
@@ -123,16 +171,50 @@ def create_mcp_server(
     def wechat_core_health() -> dict:
         """Version, service health, configured read/event/send scope and queue state."""
         def _impl() -> dict:
+            shards = getattr(reader, "shards", None)
+            contact_db = getattr(reader, "contact_db", None)
+            session_db = getattr(reader, "session_db", None)
+            reader_db_dir = getattr(reader, "db_dir", None)
+            db_avail = bool(
+                (shards is not None and shards.discover_shards())
+                or (contact_db is not None and contact_db.exists())
+                or (session_db is not None and session_db.exists())
+            )
+            send_cfg = SendAdapterConfig.from_env_and_config(config)
+            caps = ["history", "events"]
+            if moments_reader.db_path.is_file():
+                caps.append("moments")
+            if reader_db_dir is not None and (
+                (Path(reader_db_dir) / "hardlink" / "hardlink.db").is_file()
+                or any((Path(reader_db_dir) / "message").glob("media_*.db"))
+            ):
+                caps.append("media")
+            if send_cfg.api_url:
+                caps.append("send")
+
+            ledger = _get_outbound_ledger(create=False)
+            if ledger is not None:
+                counts = ledger.counts()
+                queue_info: Dict[str, Any] = {
+                    "paused": ledger.is_paused(),
+                    "pending": counts["pending"],
+                    "sending": counts["sending"],
+                    "sent": counts["sent"],
+                    "failed": counts["failed"],
+                }
+            else:
+                queue_info = {"paused": False, "pending": 0}
+
             return {
                 "schema": "wechat.core.v1",
                 "status": "ok",
                 "service": "running",
-                "wechat_version": "4.0.0",
-                "db_available": True,
-                "send_scope": "local_only",
-                "blocked_targets": [],
-                "capabilities": ["history", "events", "moments", "media"],
-                "queue": {"paused": False, "pending": 0},
+                "wechat_version": "4.x",
+                "db_available": db_avail,
+                "send_scope": send_cfg.send_scope,
+                "blocked_targets": list(send_cfg.blocked_targets),
+                "capabilities": caps,
+                "queue": queue_info,
             }
         return safe(_impl)
 
@@ -218,15 +300,7 @@ def create_mcp_server(
         def _impl() -> dict:
             if refresh:
                 reader.refresh()
-            return {
-                "schema": "wechat.core.v1",
-                "group": group,
-                "members": [],
-                "total": 0,
-                "unresolved_count": 0,
-                "has_more": False,
-                "freshness": int(time.time()),
-            }
+            return reader.get_group_members(group, limit=limit, offset=offset)
         return safe(_impl)
 
     @server.tool()
@@ -414,14 +488,9 @@ def create_mcp_server(
     ) -> dict:
         """Read paged Moments (朋友圈) posts from the local decrypted snapshot."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "posts": [],
-                "total": 0,
-                "offset": offset,
-                "has_more": False,
-                "freshness": int(time.time()),
-            }
+            return moments_reader.posts(
+                limit=limit, offset=offset, user=user, since=since, until=until
+            )
         return safe(_impl)
 
     @server.tool()
@@ -434,43 +503,43 @@ def create_mcp_server(
     ) -> dict:
         """Search Moments (朋友圈) posts by text, shared title/description, or author name."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "query": query,
-                "posts": [],
-                "matches": 0,
-                "has_more": False,
-            }
+            return moments_reader.search(query, limit=limit, offset=offset, user=user)
         return safe(_impl)
 
     @server.tool()
     def wechat_core_moments_image_export(
         tid: int,
         media_id: Optional[str] = None,
-        quality: str = "url",
+        quality: str = "full",
         refresh: bool = False,
     ) -> dict:
         """Export or decode a Moments (朋友圈) photo to a local readable image file."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.media.image-derivation.v1",
-                "tid": tid,
-                "exported_path": "",
-                "status": "not_found",
-            }
+            out_dir = (
+                config.media_export_dir / "moments"
+                if (config is not None and config.media_export_dir is not None)
+                else None
+            )
+            return moments_reader.export_image(
+                tid,
+                media_id=media_id,
+                output_dir=out_dir,
+                prefer_thumb=(quality != "full"),
+            )
         return safe(_impl)
 
     @server.tool()
     def wechat_core_moments_cache_export(
         limit: int = 10, refresh: bool = False
     ) -> dict:
-        """Export recently cached Moments photos directly from the local cache to disk."""
+        """Export recently cached Moments photos/videos directly from the local cache to disk."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "exported_files": [],
-                "count": 0,
-            }
+            output = (
+                config.media_export_dir / "moments"
+                if (config is not None and config.media_export_dir is not None)
+                else Path.home() / ".local/share/wechat-mcp/moments_export"
+            )
+            return moments_reader.export_cache(output, limit=limit)
         return safe(_impl)
 
     @server.tool()
@@ -535,14 +604,13 @@ def create_mcp_server(
     ) -> dict:
         """Resolve source-bound local media; encrypted containers and remote availability stay explicit."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "media_schema": "wechat.core.media.v1",
-                "recipient": group,
-                "server_id": source_server_id,
-                "acquisition_plan": {"type": "local_cache", "verified": False},
-                "media_bytes_available": False,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.media_status(
+                group=group,
+                source_server_id=source_server_id,
+                verify_after_open=verify_after_open,
+            )
         return safe(_impl)
 
     @server.tool()
@@ -555,42 +623,38 @@ def create_mcp_server(
     ) -> dict:
         """List exact media messages whose original is not verified locally; read-only, no download."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "media_schema": "wechat.core.media.need-original.v1",
-                "items": [],
-                "total": 0,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.media_inbox(
+                session=session, since=since, until=until, limit=limit
+            )
         return safe(_impl)
 
     @server.tool()
     def wechat_core_download_original(
         session: str, source_server_id: str
     ) -> dict:
-        """Request one exact original image in Robot Test through resident native owner."""
-        def _impl() -> dict:
-            return {
-                "operation_id": f"op_{int(time.time())}_{source_server_id}",
-                "state": "queued",
-                "session": session,
-                "server_id": source_server_id,
-            }
-        return safe(_impl)
+        """Not implemented in local-only wechat-mcp; remote downloads require the WeChat client."""
+        return safe_error(
+            NotImplementedError(
+                "Remote original media download is not implemented in local-only wechat-mcp; "
+                "open the media in WeChat to cache it locally, then use wechat_core_media_export "
+                "or wechat_core_image_derive."
+            ),
+            error_type="NotImplementedError",
+        )
 
     @server.tool()
     def wechat_core_media_operation(
         operation_id: str, refresh: bool = False
     ) -> dict:
-        """Query the native return candidate and independently verified original bytes."""
-        def _impl() -> dict:
-            return {
-                "operation_id": operation_id,
-                "state": "completed",
-                "acquisition_verified": False,
-                "original_bytes_verified": False,
-                "verification_reason": "none",
-            }
-        return safe(_impl)
+        """Not implemented in local-only wechat-mcp."""
+        return safe_error(
+            NotImplementedError(
+                "Remote media download operation tracking is not implemented in local-only wechat-mcp."
+            ),
+            error_type="NotImplementedError",
+        )
 
     @server.tool()
     def wechat_core_media_retention(
@@ -603,13 +667,15 @@ def create_mcp_server(
     ) -> dict:
         """List missing originals with arrival age and an age-based risk hint; read-only."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.v1",
-                "media_schema": "wechat.core.media.retention.v1",
-                "items": [],
-                "total": 0,
-                "expired": None,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.media_retention(
+                session=session,
+                since=since,
+                until=until,
+                limit=limit,
+                retention_seconds=retention_seconds,
+            )
         return safe(_impl)
 
     @server.tool()
@@ -621,12 +687,13 @@ def create_mcp_server(
     ) -> dict:
         """Export unchanged local bytes to a private configured directory; never downloads or sends."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.media.export.v1",
-                "exported_path": "",
-                "sha256": "",
-                "size": 0,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.export_media(
+                resource_id=resource_id,
+                session=session,
+                source_server_id=source_server_id,
+            )
         return safe(_impl)
 
     @server.tool()
@@ -638,12 +705,13 @@ def create_mcp_server(
     ) -> dict:
         """Derive bounded WAV from exact local SILK; preserve original bytes, never transcribe or send."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.media.audio-derivation.v1",
-                "wav_path": "",
-                "duration_ms": 0,
-                "sample_rate": 16000,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.derive_audio(
+                resource_id=resource_id,
+                session=session,
+                source_server_id=source_server_id,
+            )
         return safe(_impl)
 
     @server.tool()
@@ -653,52 +721,66 @@ def create_mcp_server(
         source_server_id: str,
         refresh: bool = False,
     ) -> dict:
-        """Decode an exact local V1/V2 DAT image; preserve the original, never expose keys."""
+        """Decode an exact local V1/V2/XOR DAT image; preserve the original, never expose keys."""
         def _impl() -> dict:
-            return {
-                "schema": "wechat.core.media.image-derivation.v1",
-                "image_path": "",
-                "format": "JPEG",
-                "width": 0,
-                "height": 0,
-            }
+            if refresh:
+                reader.refresh()
+            return active_media.derive_image(
+                resource_id=resource_id,
+                session=session,
+                source_server_id=source_server_id,
+            )
         return safe(_impl)
 
     @server.tool()
     def wechat_core_send_text(
         body: str, idempotency_key: str, target: str
     ) -> dict:
-        """Queue one explicit text to any resolved non-blocked session; same key never causes duplicate send."""
+        """Send one text to a resolved session via the configured send adapter; same key never sends twice."""
         def _impl() -> dict:
-            return {
-                "idempotency_key": idempotency_key,
-                "status": "queued",
-                "target": target,
-            }
+            return _send_text(
+                target=target,
+                body=body,
+                idempotency_key=idempotency_key,
+                config=config,
+                ledger=_get_outbound_ledger(create=True),
+            )
         return safe(_impl)
 
     @server.tool()
     def wechat_core_reply_quote(
         body: str, idempotency_key: str, source_server_id: str, target: str
     ) -> dict:
-        """Queue one true native quote reply referencing verified original message."""
-        def _impl() -> dict:
-            return {
-                "idempotency_key": idempotency_key,
-                "status": "queued",
-                "target": target,
-                "source_server_id": source_server_id,
-            }
-        return safe(_impl)
+        """Not implemented in wechat-mcp; use wechat_core_send_text with an explicit send adapter."""
+        return safe_error(
+            NotImplementedError(
+                "Native quote-reply sending is not implemented; use wechat_core_send_text with an explicit send adapter."
+            ),
+            error_type="NotImplementedError",
+        )
 
     @server.tool()
     def wechat_core_operation_get(idempotency_key: str) -> dict:
         """Read request, native attempt and server receipt without sending."""
         def _impl() -> dict:
+            ledger = _get_outbound_ledger(create=False)
+            rec = ledger.get(idempotency_key) if ledger is not None else None
+            if rec is None:
+                return {
+                    "schema": "wechat.core.v1",
+                    "status": "not_found",
+                    "idempotency_key": idempotency_key,
+                    "retry_unknown": False,
+                }
             return {
                 "schema": "wechat.core.v1",
-                "status": "not_found",
+                "status": rec["state"],
                 "idempotency_key": idempotency_key,
+                "target": rec["target"],
+                "attempts": rec["attempts"],
+                "last_error": rec["last_error"],
+                "created_at": rec["created_at"],
+                "updated_at": rec["updated_at"],
                 "retry_unknown": False,
             }
         return safe(_impl)
@@ -707,13 +789,42 @@ def create_mcp_server(
     def wechat_core_reconcile(
         idempotency_key: str, refresh: bool = False, confirm: bool = False
     ) -> dict:
-        """Check exact local record; optional confirm updates only our ledger/queue."""
+        """Check exact local record; optional confirm checks local history and updates ledger."""
         def _impl() -> dict:
+            if refresh:
+                reader.refresh()
+            ledger = _get_outbound_ledger(create=False)
+            if ledger is None:
+                return {
+                    "schema": "wechat.core.v1",
+                    "idempotency_key": idempotency_key,
+                    "status": "not_found",
+                    "reconciliation": {},
+                    "state_confirmed_from_local_proof": False,
+                }
+            rec_res = ledger.reconcile(idempotency_key, confirm=confirm)
+            rec = rec_res.get("record")
+            confirmed = bool(rec_res.get("state_confirmed_from_local_proof", False))
+            self_wxid = (config.wxid if config else "").strip()
+            if confirm and rec is not None and not confirmed and self_wxid and rec.get("target") and rec.get("body"):
+                recent = reader.get_messages(rec["target"], limit=20)
+                for msg in recent.get("messages", []):
+                    if msg.get("sender_wxid") != self_wxid:
+                        continue
+                    if (
+                        msg.get("content") == rec["body"]
+                        and (msg.get("create_time") or 0) >= int(rec.get("created_at") or 0) - 60
+                    ):
+                        ledger.mark_sent(idempotency_key)
+                        rec_res = ledger.reconcile(idempotency_key, confirm=True)
+                        confirmed = True
+                        break
             return {
                 "schema": "wechat.core.v1",
                 "idempotency_key": idempotency_key,
-                "reconciliation": {},
-                "state_confirmed_from_local_proof": False,
+                "status": rec_res.get("status", "not_found"),
+                "reconciliation": rec_res,
+                "state_confirmed_from_local_proof": confirmed,
             }
         return safe(_impl)
 
@@ -721,152 +832,166 @@ def create_mcp_server(
     def wechat_core_queue_control(paused: bool) -> dict:
         """Pause/resume unclaimed Core requests; task intake keeps its state."""
         def _impl() -> dict:
-            return {"paused": paused, "counts": {"pending": 0, "processed": 0}}
+            ledger = _get_outbound_ledger(create=True)
+            if ledger is None:
+                raise RuntimeError("Outbound ledger is unavailable")
+            ledger.set_paused(paused)
+            return {
+                "schema": "wechat.core.v1",
+                "paused": ledger.is_paused(),
+                "counts": ledger.counts(),
+            }
         return safe(_impl)
 
     # -----------------------------------------------------------------------
-    # 10 Legacy Alias Tools
+    # 10 Legacy Alias Tools (omitted when core_only=True)
     # -----------------------------------------------------------------------
 
-    @server.tool()
-    def wechat_stats(refresh: bool = False) -> dict:
-        """Compatibility alias for local history statistics; refresh is explicit."""
-        return wechat_core_stats(refresh=refresh)
+    if not core_only:
+        @server.tool()
+        def wechat_stats(refresh: bool = False) -> dict:
+            """Compatibility alias for local history statistics; refresh is explicit."""
+            return wechat_core_stats(refresh=refresh)
 
-    @server.tool()
-    def wechat_chats(
-        limit: int = 100, offset: int = 0, refresh: bool = False
-    ) -> dict:
-        """Compatibility alias for paged sessions, message counts and last activity."""
-        return wechat_core_sessions(limit=limit, offset=offset, refresh=refresh)
+        @server.tool()
+        def wechat_chats(
+            limit: int = 100, offset: int = 0, refresh: bool = False
+        ) -> dict:
+            """Compatibility alias for paged sessions, message counts and last activity."""
+            return wechat_core_sessions(limit=limit, offset=offset, refresh=refresh)
 
-    @server.tool()
-    def wechat_messages(
-        username: str,
-        limit: int = 50,
-        offset: int = 0,
-        since_id: int = 0,
-        since: int = 0,
-        until: Optional[int] = None,
-        cursor: Optional[str] = None,
-        refresh: bool = False,
-    ) -> dict:
-        """Read historical pages. Positive since_id is rejected; use durable events for live incremental reading."""
-        if type(since_id) is not int or since_id != 0:
-            return safe_error(
-                "Maximum server ID is not an incremental cursor. Use wechat_core_events for configured groups, or a snapshot cursor for historical pages.",
-                error_type="UnsafeLegacyCursor",
+        @server.tool()
+        def wechat_messages(
+            username: str,
+            limit: int = 50,
+            offset: int = 0,
+            since_id: int = 0,
+            since: int = 0,
+            until: Optional[int] = None,
+            cursor: Optional[str] = None,
+            refresh: bool = False,
+        ) -> dict:
+            """Read historical pages. Positive since_id is rejected; use durable events for live incremental reading."""
+            if type(since_id) is not int or since_id != 0:
+                return safe_error(
+                    "Maximum server ID is not an incremental cursor. Use wechat_core_events for configured groups, or a snapshot cursor for historical pages.",
+                    error_type="UnsafeLegacyCursor",
+                )
+            return wechat_core_messages(
+                session=username,
+                since=since,
+                until=until,
+                limit=limit,
+                cursor=cursor,
+                refresh=refresh,
+                offset=offset,
             )
-        return wechat_core_messages(
-            session=username,
-            since=since,
-            until=until,
-            limit=limit,
-            cursor=cursor,
-            refresh=refresh,
-            offset=offset,
-        )
 
-    @server.tool()
-    def wechat_search(
-        q: str,
-        limit: int = 20,
-        since: int = 0,
-        until: Optional[int] = None,
-        cursor: Optional[str] = None,
-        refresh: bool = False,
-    ) -> dict:
-        """Compatibility alias for global literal decoded search; follow next_cursor even on an empty page."""
-        return wechat_core_search_all(
-            query=q,
-            since=since,
-            until=until,
-            limit=limit,
-            cursor=cursor,
-            refresh=refresh,
-        )
+        @server.tool()
+        def wechat_search(
+            q: str,
+            limit: int = 20,
+            since: int = 0,
+            until: Optional[int] = None,
+            cursor: Optional[str] = None,
+            refresh: bool = False,
+        ) -> dict:
+            """Compatibility alias for global literal decoded search; follow next_cursor even on an empty page."""
+            return wechat_core_search_all(
+                query=q,
+                since=since,
+                until=until,
+                limit=limit,
+                cursor=cursor,
+                refresh=refresh,
+            )
 
-    @server.tool()
-    def wechat_contacts(
-        q: str = "", limit: int = 20, offset: int = 0, refresh: bool = False
-    ) -> dict:
-        """Compatibility alias for the existing authorized local contact directory."""
-        return wechat_core_contacts(
-            query=q, limit=limit, refresh=refresh, offset=offset
-        )
+        @server.tool()
+        def wechat_contacts(
+            q: str = "", limit: int = 20, offset: int = 0, refresh: bool = False
+        ) -> dict:
+            """Compatibility alias for the existing authorized local contact directory."""
+            return wechat_core_contacts(
+                query=q, limit=limit, refresh=refresh, offset=offset
+            )
 
-    @server.tool()
-    def wechat_sync() -> dict:
-        """Compatibility alias for explicit existing history synchronization; never sends."""
-        return wechat_core_sync_history()
+        @server.tool()
+        def wechat_sync() -> dict:
+            """Compatibility alias for explicit existing history synchronization; never sends."""
+            return wechat_core_sync_history()
 
-    @server.tool()
-    def wechat_moments(
-        limit: int = 20,
-        offset: int = 0,
-        user: Optional[str] = None,
-        since: int = 0,
-        until: Optional[int] = None,
-        refresh: bool = False,
-    ) -> dict:
-        """Compatibility alias for paged Moments (朋友圈) reading."""
-        return wechat_core_moments(
-            limit=limit,
-            offset=offset,
-            user=user,
-            since=since,
-            until=until,
-            refresh=refresh,
-        )
+        @server.tool()
+        def wechat_moments(
+            limit: int = 20,
+            offset: int = 0,
+            user: Optional[str] = None,
+            since: int = 0,
+            until: Optional[int] = None,
+            refresh: bool = False,
+        ) -> dict:
+            """Compatibility alias for paged Moments (朋友圈) reading."""
+            return wechat_core_moments(
+                limit=limit,
+                offset=offset,
+                user=user,
+                since=since,
+                until=until,
+                refresh=refresh,
+            )
 
-    @server.tool()
-    def wechat_moments_search(
-        query: str,
-        limit: int = 20,
-        offset: int = 0,
-        user: Optional[str] = None,
-        refresh: bool = False,
-    ) -> dict:
-        """Compatibility alias for Moments (朋友圈) search."""
-        return wechat_core_moments_search(
-            query=query, limit=limit, offset=offset, user=user, refresh=refresh
-        )
+        @server.tool()
+        def wechat_moments_search(
+            query: str,
+            limit: int = 20,
+            offset: int = 0,
+            user: Optional[str] = None,
+            refresh: bool = False,
+        ) -> dict:
+            """Compatibility alias for Moments (朋友圈) search."""
+            return wechat_core_moments_search(
+                query=query, limit=limit, offset=offset, user=user, refresh=refresh
+            )
 
-    @server.tool()
-    def wechat_moments_image_export(
-        tid: int,
-        media_id: Optional[str] = None,
-        quality: str = "url",
-        refresh: bool = False,
-    ) -> dict:
-        """Compatibility alias for Moments photo export."""
-        return wechat_core_moments_image_export(
-            tid=tid, media_id=media_id, quality=quality, refresh=refresh
-        )
+        @server.tool()
+        def wechat_moments_image_export(
+            tid: int,
+            media_id: Optional[str] = None,
+            quality: str = "full",
+            refresh: bool = False,
+        ) -> dict:
+            """Compatibility alias for Moments photo export."""
+            return wechat_core_moments_image_export(
+                tid=tid, media_id=media_id, quality=quality, refresh=refresh
+            )
 
-    @server.tool()
-    def wechat_moments_cache_export(
-        limit: int = 10, refresh: bool = False
-    ) -> dict:
-        """Compatibility alias for Moments cache export."""
-        return wechat_core_moments_cache_export(limit=limit, refresh=refresh)
+        @server.tool()
+        def wechat_moments_cache_export(
+            limit: int = 10, refresh: bool = False
+        ) -> dict:
+            """Compatibility alias for Moments cache export."""
+            return wechat_core_moments_cache_export(limit=limit, refresh=refresh)
 
     # Attach event push resource subscription
     install_event_push(server, journal=journal)
 
     # Attach TOOL_REQUIRED and sync execution helper
-    server.TOOL_REQUIRED = TOOL_REQUIRED
+    active_tool_required = (
+        {k: v for k, v in TOOL_REQUIRED.items() if k.startswith("wechat_core_")}
+        if core_only
+        else TOOL_REQUIRED
+    )
+    server.TOOL_REQUIRED = active_tool_required
 
     def call_tool_sync(
         name: str, arguments: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Synchronously execute tool with parameter validation and safe error envelopes."""
         arguments = arguments or {}
-        if name not in TOOL_REQUIRED:
+        if name not in active_tool_required:
             return safe_error(f"Unknown tool: {name}", error_type="ToolNotFound")
 
         # Validate required arguments
-        required = TOOL_REQUIRED[name]
+        required = active_tool_required[name]
         for req in required:
             if req not in arguments:
                 return safe_error(

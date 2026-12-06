@@ -69,6 +69,8 @@ wechat-mcp recall --interval 2.0                         # real-time anti-recall
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # REST (:8300) + FastMCP SSE (:8301)
 ```
 
+REST clients need a bearer token. See [REST authentication](docs/CONFIG.md#rest-authentication-and-private-files).
+
 Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `env` options and client configs):
 
 ```json

@@ -26,6 +26,8 @@ import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.reader import HistoryReader
 
+from wechat_mcp.private_files import prepare_private_database
+
 logger = logging.getLogger("wechat_mcp.watcher.recall")
 
 TYPE_SYSMSG = 10000
@@ -64,7 +66,7 @@ class RecallArchive:
 
     def _init_db(self) -> None:
         """Initialize archive SQLite database and schema."""
-        self.archive_path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_database(self.archive_path)
         with sqlite3.connect(self.archive_path) as db:
             db.execute(
                 """

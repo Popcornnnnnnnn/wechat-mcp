@@ -24,6 +24,8 @@ import struct
 from pathlib import Path
 from typing import Optional, Union
 
+from wechat_mcp.private_files import private_output
+
 logger = logging.getLogger("wechat_mcp.crypto.decrypt")
 
 PAGE_SZ = 4096
@@ -174,10 +176,8 @@ def decrypt_database(
         return False
 
     dst = Path(output_path)
-    temp_dst = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
 
     try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "rb") as fin:
             page1 = fin.read(page_size)
             if len(page1) < page_size:
@@ -190,7 +190,7 @@ def decrypt_database(
             salt = page1[:SALT_SZ]
             mac_key = derive_mac_key(key_bytes, salt)
 
-            with open(temp_dst, "wb") as fout:
+            with private_output(dst) as fout:
                 dec_p1 = decrypt_page(key_bytes, page1, 1)
                 fout.write(dec_p1)
 
@@ -200,35 +200,15 @@ def decrypt_database(
                     if len(page_data) < page_size:
                         break
                     if not verify_page_hmac(page_data, pgno, mac_key):
-                        logger.warning(
-                            "Page %d HMAC verification failed for %s (corrupted page)",
-                            pgno,
-                            path,
-                        )
-                        fout.close()
-                        try:
-                            if temp_dst.exists():
-                                temp_dst.unlink()
-                        except OSError:
-                            pass
-                        return False
+                        raise ValueError(f"Page {pgno} HMAC verification failed (corrupted page)")
                     dec_pn = decrypt_page(key_bytes, page_data, pgno)
                     fout.write(dec_pn)
                     pgno += 1
 
-                fout.flush()
-                os.fsync(fout.fileno())
-
-        os.replace(temp_dst, dst)
         return True
 
     except Exception as e:
         logger.error("Error decrypting %s: %s", path, e)
-        try:
-            if temp_dst.exists():
-                temp_dst.unlink()
-        except OSError:
-            pass
         return False
 
 

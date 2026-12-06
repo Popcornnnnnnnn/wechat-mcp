@@ -211,6 +211,6 @@ def scan_process_keys(
                 continue
             if db_salt == salt_bytes and verify_page1_hmac(page1, key_bytes):
                 matched_keys[rel_path] = key_hex
-                logger.info("Mach VM matched %s: %s", rel_path, key_hex)
+                logger.info("Mach VM matched the key for %s", rel_path)
 
     return matched_keys

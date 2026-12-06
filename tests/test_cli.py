@@ -28,7 +28,7 @@ import pytest
 from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
 from wechat_mcp import __version__
 from wechat_mcp.cli import main
-from wechat_mcp.config import AccountInfo, Config
+from wechat_mcp.config import AccountInfo, Config, WeChatConfigError
 
 
 @pytest.fixture
@@ -208,6 +208,27 @@ def test_cli_mcp_stdio_dispatch(cli_runner: CliRunner):
         mock_server.run.assert_called_once_with(transport="stdio")
 
 
+
+def test_mcp_stdio_uses_configured_snapshot_when_source_is_unavailable(
+    cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WECHAT_DECRYPTED_DIR", raising=False)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"decrypted_dir": str(snapshot)}))
+
+    with (
+        patch("wechat_mcp.cli.load_config", side_effect=WeChatConfigError("no source")),
+        patch("wechat_mcp.mcp.create_mcp_server") as server,
+    ):
+        result = cli_runner.invoke(main, ["mcp", "--config", str(config)])
+
+    assert result.exit_code == 0
+    assert server.call_args.kwargs["reader"].db_dir == snapshot.resolve()
+    server.return_value.run.assert_called_once_with(transport="stdio")
+
+
 def test_cli_mcp_sse_dispatch(cli_runner: CliRunner):
     """wechat-mcp mcp --transport sse binds custom host and port."""
     with patch("wechat_mcp.mcp.create_mcp_server") as mock_create_mcp:
@@ -281,7 +302,7 @@ def test_cli_keys_wechat_not_running(cli_runner: CliRunner):
 
 
 def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
-    """wechat-mcp keys extracts keys via LLDB and prints masked keys."""
+    """wechat-mcp keys extracts keys via LLDB and prints database names without key material."""
     fake_keys = {
         "message/message_0.db": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         "contact/contact.db": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
@@ -294,8 +315,8 @@ def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
             assert result.exit_code == 0
             assert "Successfully extracted 2 keys" in result.output
             assert "message/message_0.db" in result.output
-            # Key masking check: ensure full raw key is not dumped in plaintext stdout
-            assert "01234567...89abcdef" in result.output
+            assert "01234567" not in result.output
+            assert "89abcdef" not in result.output
 
 
 def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
@@ -311,7 +332,8 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
                 result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
                 assert result.exit_code == 0
                 assert "Successfully extracted 1 keys" in result.output
-                assert keys_out.is_file()
+                assert keys_out.stat().st_mode & 0o777 == 0o600
+                assert "abcdef01" not in result.output
                 content = json.loads(keys_out.read_text(encoding="utf-8"))
                 assert "message/message_1.db" in content
 
@@ -354,3 +376,12 @@ def test_cli_serve_modes(cli_runner: CliRunner):
                 assert "FastMCP SSE: http://127.0.0.1:8301/sse" in result.output
                 assert mock_thread.start.called
                 assert mock_srv.run.called
+
+
+@pytest.mark.parametrize("command", ["api", "serve"])
+def test_rest_rejects_non_loopback_bind(cli_runner: CliRunner, command: str) -> None:
+    with patch("uvicorn.run") as run:
+        result = cli_runner.invoke(main, [command, "--host", "0.0.0.0"])
+    assert result.exit_code == 1
+    assert "only binds to loopback" in result.output
+    run.assert_not_called()

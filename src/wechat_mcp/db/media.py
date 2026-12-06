@@ -1,0 +1,827 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Local-first media resolver, exporter, and container decoder for WeChat 4.x.
+
+Resolves local images, videos, files, and SILK voice notes from decrypted
+``hardlink.db`` + ``message/media_*.db`` and local WeChat attachment folders
+without modifying source bytes or exposing encryption keys.
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
+
+from wechat_mcp.db.media_crypto import (
+    MAX_AUDIO_BYTES,
+    MAX_MEDIA_BYTES,
+    MediaDecodeError,
+    decode_dat_bytes,
+    decode_silk_to_wav,
+    detect_dat_container,
+    parse_image_format_and_dimensions,
+)
+from wechat_mcp.db.reader import HistoryReader
+from wechat_mcp.db.shards import md5_table
+from wechat_mcp.private_files import private_output
+
+logger = logging.getLogger("wechat_mcp.db.media")
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_token(value: str, fallback: str = "item") -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", str(value or "")).strip("._")
+    return cleaned[:96] if cleaned else fallback
+
+
+def _int_attr(el: Optional[ET.Element], name: str) -> int:
+    if el is None:
+        return 0
+    try:
+        return int(el.get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _int_text(root: ET.Element, xpath: str) -> int:
+    try:
+        return int((root.findtext(xpath) or "").strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _image_variant(filename: str) -> Tuple[int, str]:
+    lower = filename.lower()
+    if lower.endswith("_h.dat"):
+        return (0, "hd")
+    if lower.endswith("_t.dat"):
+        return (2, "thumb")
+    return (1, "standard")
+
+
+def _format_extension(fmt: str) -> str:
+    mapping = {
+        "JPEG": ".jpg",
+        "PNG": ".png",
+        "GIF": ".gif",
+        "WEBP": ".webp",
+        "BMP": ".bmp",
+        "WXGF": ".wxgf",
+    }
+    return mapping.get(fmt.upper(), ".bin")
+
+
+class MediaManager:
+    """Resolve, inspect, export, and decode locally stored WeChat chat media."""
+
+    def __init__(
+        self,
+        reader: HistoryReader,
+        wechat_base_dir: Optional[Path | str] = None,
+        media_export_dir: Optional[Path | str] = None,
+        decoded_image_dir: Optional[Path | str] = None,
+        audio_export_dir: Optional[Path | str] = None,
+        image_aes_key: Optional[str] = None,
+        image_xor_key: Optional[int] = None,
+        keys_file: Optional[Path | str] = None,
+    ) -> None:
+        self.reader = reader
+        raw_db_dir = getattr(reader, "db_dir", None)
+        self._db_dir: Optional[Path] = Path(raw_db_dir) if raw_db_dir is not None else None
+        if wechat_base_dir is not None:
+            self.wechat_base_dir: Optional[Path] = Path(wechat_base_dir).expanduser()
+        elif self._db_dir is not None and self._db_dir.name == "db_storage":
+            self.wechat_base_dir = self._db_dir.parent
+        else:
+            self.wechat_base_dir = None
+
+        base_share = Path.home() / ".local/share/wechat-mcp"
+        self.media_export_dir = Path(media_export_dir).expanduser() if media_export_dir else base_share / "media_export"
+        self.decoded_image_dir = Path(decoded_image_dir).expanduser() if decoded_image_dir else base_share / "decoded_images"
+        self.audio_export_dir = Path(audio_export_dir).expanduser() if audio_export_dir else base_share / "decoded_audio"
+        self.image_aes_key = image_aes_key
+        self.image_xor_key = image_xor_key
+        self.keys_file = Path(keys_file).expanduser() if keys_file else None
+
+    def _hardlink_db_path(self) -> Optional[Path]:
+        if self._db_dir is None:
+            return None
+        return self._db_dir / "hardlink" / "hardlink.db"
+
+    def _media_db_paths(self) -> List[Path]:
+        if self._db_dir is None:
+            return []
+        msg_dir = self._db_dir / "message"
+        if not msg_dir.is_dir():
+            return []
+        return sorted(p for p in msg_dir.glob("media_*.db") if p.is_file() and not p.is_symlink())
+
+    def _resolve_aes_key(self) -> Optional[str]:
+        if self.image_aes_key:
+            return self.image_aes_key
+        env_key = os.environ.get("WECHAT_IMAGE_AES_KEY")
+        if env_key:
+            return env_key
+        if self.keys_file and self.keys_file.is_file():
+            try:
+                data = json.loads(self.keys_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    val = data.get("_image_aes_key") or data.get("image_aes_key")
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def _resolve_xor_key(self) -> Optional[int]:
+        if self.image_xor_key is not None:
+            return self.image_xor_key & 0xFF
+        raw = os.environ.get("WECHAT_IMAGE_XOR_KEY")
+        if raw and raw.strip():
+            try:
+                return int(raw.strip(), 0) & 0xFF
+            except ValueError as exc:
+                raise MediaDecodeError("Invalid WECHAT_IMAGE_XOR_KEY environment value") from exc
+        return None
+
+    @staticmethod
+    def parse_media_reference(msg: Dict[str, Any]) -> Dict[str, Any]:
+        """Extract media kind, MD5 candidates, and expected byte size from a message row."""
+        base_type = int(msg.get("type") or 0)
+        content = str(msg.get("content") or "")
+        idx = content.find("<")
+        root: Optional[ET.Element] = None
+        if idx >= 0:
+            try:
+                root = ET.fromstring(content[idx:])
+            except ET.ParseError:
+                root = None
+
+        if base_type == 3:
+            img = root.find(".//img") if root is not None else None
+            md5 = (img.get("md5") if img is not None else "") or ""
+            if not md5 and root is not None:
+                md5 = root.findtext(".//md5") or ""
+            md5 = md5.strip()
+            expected = (
+                _int_attr(img, "hdlength")
+                or _int_attr(img, "length")
+                or _int_attr(img, "cdnthumblength")
+            )
+            return {
+                "is_media": True,
+                "media_type": "image",
+                "md5_candidates": [md5] if md5 else [],
+                "expected_size": expected,
+                "title": "",
+            }
+
+        if base_type == 34:
+            voice = root.find(".//voicemsg") if root is not None else None
+            md5 = ((voice.get("voicemd5") if voice is not None else "") or "").strip()
+            expected = _int_attr(voice, "length") or _int_attr(voice, "silklength")
+            duration_ms = _int_attr(voice, "voicelength")
+            return {
+                "is_media": True,
+                "media_type": "audio",
+                "md5_candidates": [md5] if md5 else [],
+                "expected_size": expected,
+                "duration_ms": duration_ms,
+                "title": "",
+            }
+
+        if base_type == 43:
+            vid = root.find(".//videomsg") if root is not None else None
+            rawmd5 = ((vid.get("rawmd5") if vid is not None else "") or "").strip()
+            md5 = ((vid.get("md5") if vid is not None else "") or "").strip()
+            cands = []
+            for m in (rawmd5, md5):
+                if m and m not in cands:
+                    cands.append(m)
+            expected = _int_attr(vid, "rawlength") or _int_attr(vid, "length")
+            return {
+                "is_media": True,
+                "media_type": "video",
+                "md5_candidates": cands,
+                "expected_size": expected,
+                "title": "",
+            }
+
+        if base_type == 49 and root is not None:
+            app_type = (root.findtext(".//appmsg/type") or "").strip()
+            appattach = root.find(".//appattach")
+            totallen = _int_text(root, ".//appattach/totallen") or _int_text(root, ".//totallen")
+            fileext = (root.findtext(".//appattach/fileext") or root.findtext(".//fileext") or "").strip()
+            md5 = (root.findtext(".//appattach/md5") or root.findtext(".//md5") or "").strip()
+            if app_type == "6" or (appattach is not None and (totallen > 0 or fileext or md5)):
+                title = (root.findtext(".//appmsg/title") or "").strip()
+                return {
+                    "is_media": True,
+                    "media_type": "file",
+                    "md5_candidates": [md5] if md5 else [],
+                    "expected_size": totallen,
+                    "title": title,
+                }
+
+        return {"is_media": False, "media_type": "other", "md5_candidates": [], "expected_size": 0, "title": ""}
+
+    def _query_hardlink_candidates(
+        self,
+        media_type: str,
+        md5_list: List[str],
+        session: str,
+        create_time: int,
+    ) -> List[Dict[str, Any]]:
+        """Resolve local file candidates via hardlink.db and fallback disk conventions."""
+        if not md5_list and media_type not in ("image", "video", "file"):
+            return []
+
+        table_map = {
+            "image": ("image_hardlink_info_v4", "Img"),
+            "video": ("video_hardlink_info_v4", "Video"),
+            "file": ("file_hardlink_info_v4", "File"),
+        }
+        if media_type not in table_map:
+            return []
+
+        hl_table, attach_sub = table_map[media_type]
+        hl_path = self._hardlink_db_path()
+        resources: List[Dict[str, Any]] = []
+        seen_paths: set[str] = set()
+
+        if hl_path is not None and hl_path.is_file() and md5_list:
+            try:
+                with contextlib.closing(
+                    sqlite3.connect(f"file:{hl_path.resolve().as_posix()}?mode=ro", uri=True)
+                ) as db:
+                    db.row_factory = sqlite3.Row
+                    tables = {
+                        r[0]
+                        for r in db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table';"
+                        ).fetchall()
+                    }
+                    dir2id: Dict[int, str] = {}
+                    if "dir2id" in tables:
+                        dir2id = {
+                            int(r[0]): str(r[1])
+                            for r in db.execute("SELECT rowid, username FROM dir2id;").fetchall()
+                        }
+                    if hl_table in tables:
+                        placeholders = ",".join("?" for _ in md5_list)
+                        rows = db.execute(
+                            f"SELECT _rowid_, md5, file_name, file_size, dir1, dir2, type "
+                            f"FROM {hl_table} WHERE md5 IN ({placeholders});",
+                            md5_list,
+                        ).fetchall()
+                        for r in rows:
+                            fname = r["file_name"] or ""
+                            if not fname:
+                                continue
+                            d1 = dir2id.get(r["dir1"], "")
+                            d2 = dir2id.get(r["dir2"], "")
+                            disk_path: Optional[Path] = None
+                            if self.wechat_base_dir is not None:
+                                cands: List[Path] = []
+                                if media_type == "image":
+                                    if d1 and d2:
+                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "Img" / fname)
+                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / fname)
+                                elif media_type == "video":
+                                    if d1:
+                                        cands.append(self.wechat_base_dir / "msg" / "video" / d1 / fname)
+                                    if d1 and d2:
+                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "Video" / fname)
+                                elif media_type == "file":
+                                    if d1:
+                                        cands.append(self.wechat_base_dir / "msg" / "file" / d1 / fname)
+                                    if d1 and d2:
+                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "File" / fname)
+                                for cand in cands:
+                                    if cand.is_file():
+                                        disk_path = cand
+                                        break
+                            rank, variant = (
+                                _image_variant(fname)
+                                if media_type == "image"
+                                else (1, media_type)
+                            )
+                            container: Optional[str] = None
+                            actual_size = int(r["file_size"] or 0)
+                            if disk_path is not None:
+                                actual_size = disk_path.stat().st_size
+                                if media_type == "image":
+                                    with disk_path.open("rb") as fh:
+                                        container = detect_dat_container(fh.read(16))
+                                seen_paths.add(str(disk_path))
+                            res_id = f"{media_type}:{r['md5']}:{fname}"
+                            resources.append(
+                                {
+                                    "resource_id": res_id,
+                                    "kind": media_type,
+                                    "variant": variant,
+                                    "file_name": fname,
+                                    "md5": r["md5"],
+                                    "exists_locally": disk_path is not None,
+                                    "size": actual_size,
+                                    "encrypted_container": container,
+                                    "_rank": rank,
+                                    "_path": disk_path,
+                                }
+                            )
+            except sqlite3.Error as exc:
+                logger.debug("Error querying hardlink.db: %s", exc)
+
+        # Fallback: direct disk probe under msg/attach/<chat_md5>/<YYYY-MM>/Img/
+        if media_type == "image" and self.wechat_base_dir is not None and md5_list and session:
+            chat_md5 = hashlib.md5(session.encode("utf-8")).hexdigest()
+            ym_candidates = []
+            if create_time > 0:
+                ym_candidates.append(datetime.datetime.fromtimestamp(create_time).strftime("%Y-%m"))
+            attach_chat_dir = self.wechat_base_dir / "msg" / "attach" / chat_md5
+            if attach_chat_dir.is_dir():
+                for ym in ym_candidates:
+                    img_dir = attach_chat_dir / ym / attach_sub
+                    if not img_dir.is_dir():
+                        continue
+                    for md5 in md5_list:
+                        if not re.fullmatch(r"[0-9a-fA-F]{16,64}", md5):
+                            continue
+                        for cand in sorted(img_dir.glob(f"{md5}*")):
+                            if not cand.is_file() or str(cand) in seen_paths:
+                                continue
+                            seen_paths.add(str(cand))
+                            rank, variant = _image_variant(cand.name)
+                            with cand.open("rb") as fh:
+                                container = detect_dat_container(fh.read(16))
+                            resources.append(
+                                {
+                                    "resource_id": f"image:{md5}:{cand.name}",
+                                    "kind": "image",
+                                    "variant": variant,
+                                    "file_name": cand.name,
+                                    "md5": md5,
+                                    "exists_locally": True,
+                                    "size": cand.stat().st_size,
+                                    "encrypted_container": container,
+                                    "_rank": rank,
+                                    "_path": cand,
+                                }
+                            )
+
+        resources.sort(key=lambda r: (not r["exists_locally"], r["_rank"], -r["size"]))
+        return resources
+
+    def _query_voice_candidates(
+        self,
+        session: str,
+        server_id: int,
+        local_id: int,
+        create_time: int,
+    ) -> List[Dict[str, Any]]:
+        resources: List[Dict[str, Any]] = []
+        for db_path in self._media_db_paths():
+            try:
+                with contextlib.closing(
+                    sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+                ) as db:
+                    db.row_factory = sqlite3.Row
+                    tables = {
+                        r[0]
+                        for r in db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table';"
+                        ).fetchall()
+                    }
+                    if "VoiceInfo" not in tables:
+                        continue
+                    if "Name2Id" in tables and session:
+                        rows = db.execute(
+                            """
+                            SELECT v.svr_id, v.local_id, v.create_time, v.data_index,
+                                   length(v.voice_data) AS vlen
+                            FROM VoiceInfo v
+                            JOIN Name2Id n ON n.rowid = v.chat_name_id
+                            WHERE n.user_name = ?
+                              AND (v.svr_id = ? OR (v.local_id = ? AND v.create_time = ?));
+                            """,
+                            (session, server_id, local_id, create_time),
+                        ).fetchall()
+                    else:
+                        rows = db.execute(
+                            """
+                            SELECT svr_id, local_id, create_time, data_index,
+                                   length(voice_data) AS vlen
+                            FROM VoiceInfo
+                            WHERE svr_id = ? OR (local_id = ? AND create_time = ?);
+                            """,
+                            (server_id, local_id, create_time),
+                        ).fetchall()
+                    for r in rows:
+                        vlen = int(r["vlen"] or 0)
+                        idx = str(r["data_index"] or "0")
+                        svr = int(r["svr_id"] or server_id)
+                        resources.append(
+                            {
+                                "resource_id": f"voice:{svr}:{idx}",
+                                "kind": "audio",
+                                "variant": "silk",
+                                "file_name": f"voice_{svr}_{idx}.silk",
+                                "md5": "",
+                                "exists_locally": vlen > 0,
+                                "size": vlen,
+                                "encrypted_container": "silk_v3" if vlen > 0 else None,
+                                "_rank": 0,
+                                "_db_path": db_path,
+                                "_svr_id": svr,
+                                "_local_id": int(r["local_id"] or local_id),
+                                "_create_time": int(r["create_time"] or create_time),
+                                "_data_index": idx,
+                            }
+                        )
+            except sqlite3.Error as exc:
+                logger.debug("Error querying VoiceInfo in %s: %s", db_path, exc)
+        return resources
+
+    def _resolve_message_and_resources(
+        self, session: str, source_server_id: str
+    ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any], List[Dict[str, Any]]]:
+        msg = self.reader.get_message_by_server_id(session, source_server_id)
+        if msg is None:
+            return None, {"is_media": False, "media_type": "unknown", "md5_candidates": [], "expected_size": 0}, []
+
+        ref = self.parse_media_reference(msg)
+        if not ref["is_media"]:
+            return msg, ref, []
+
+        if ref["media_type"] == "audio":
+            resources = self._query_voice_candidates(
+                session=session,
+                server_id=int(msg["server_id"] or 0),
+                local_id=int(msg["local_id"] or 0),
+                create_time=int(msg["create_time"] or 0),
+            )
+        else:
+            resources = self._query_hardlink_candidates(
+                media_type=ref["media_type"],
+                md5_list=ref["md5_candidates"],
+                session=session,
+                create_time=int(msg["create_time"] or 0),
+            )
+        return msg, ref, resources
+
+    @staticmethod
+    def _public_resource_view(res: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "resource_id": res["resource_id"],
+            "kind": res["kind"],
+            "variant": res["variant"],
+            "file_name": res["file_name"],
+            "md5": res["md5"],
+            "exists_locally": res["exists_locally"],
+            "size": res["size"],
+            "encrypted_container": res["encrypted_container"],
+        }
+
+    def _pick_resource(
+        self,
+        resources: List[Dict[str, Any]],
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+    ) -> Dict[str, Any]:
+        available = [r for r in resources if r.get("exists_locally")]
+        if not available:
+            raise FileNotFoundError(
+                f"No local media bytes available for session={session} server_id={source_server_id}"
+            )
+        rid = (resource_id or "").strip()
+        if rid in ("", "default", "original", "primary"):
+            return available[0]
+        for res in available:
+            if rid in (res["resource_id"], res["file_name"], res.get("md5", "")):
+                return res
+        raise FileNotFoundError(
+            f"Requested resource_id={rid!r} not found locally for session={session} server_id={source_server_id}"
+        )
+
+    def _read_resource_bytes(
+        self, res: Dict[str, Any], max_bytes: int = MAX_MEDIA_BYTES
+    ) -> bytes:
+        disk_path = res.get("_path")
+        if disk_path is not None:
+            path = Path(disk_path)
+            if path.stat().st_size > max_bytes:
+                raise MediaDecodeError("Media file exceeds maximum allowed size")
+            return path.read_bytes()
+        db_path = res.get("_db_path")
+        if db_path is not None:
+            with contextlib.closing(
+                sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
+            ) as db:
+                size_row = db.execute(
+                    """
+                    SELECT length(voice_data) FROM VoiceInfo
+                    WHERE svr_id = ? AND local_id = ? AND create_time = ? AND data_index = ?
+                    LIMIT 1;
+                    """,
+                    (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
+                ).fetchone()
+                if not size_row or not size_row[0]:
+                    raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
+                if int(size_row[0]) > max_bytes:
+                    raise MediaDecodeError("Audio payload exceeds maximum allowed size")
+                row = db.execute(
+                    """
+                    SELECT voice_data FROM VoiceInfo
+                    WHERE svr_id = ? AND local_id = ? AND create_time = ? AND data_index = ?
+                    LIMIT 1;
+                    """,
+                    (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
+                ).fetchone()
+                if row and row[0]:
+                    return bytes(row[0])
+        raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
+
+    def media_status(
+        self,
+        group: str,
+        source_server_id: str,
+        verify_after_open: bool = False,
+    ) -> Dict[str, Any]:
+        """Inspect local availability and container format for one media message."""
+        msg, ref, resources = self._resolve_message_and_resources(group, source_server_id)
+        if msg is None:
+            return {
+                "schema": "wechat.core.v1",
+                "media_schema": "wechat.core.media.v1",
+                "recipient": group,
+                "server_id": str(source_server_id),
+                "found_message": False,
+                "media_type": "unknown",
+                "media_bytes_available": False,
+                "encrypted_container": None,
+                "resources": [],
+                "acquisition_plan": {"type": "not_found", "verified": False},
+            }
+
+        available = [r for r in resources if r["exists_locally"]]
+        available_flag = bool(available)
+        primary_container = available[0]["encrypted_container"] if available else None
+        if not ref["is_media"]:
+            plan_type = "not_media"
+        elif available_flag:
+            plan_type = "local_db" if ref["media_type"] == "audio" else "local_cache"
+        else:
+            plan_type = "remote_download_required"
+
+        return {
+            "schema": "wechat.core.v1",
+            "media_schema": "wechat.core.media.v1",
+            "recipient": group,
+            "server_id": str(source_server_id),
+            "found_message": True,
+            "media_type": ref["media_type"],
+            "media_bytes_available": available_flag,
+            "encrypted_container": primary_container,
+            "resources": [self._public_resource_view(r) for r in resources],
+            "acquisition_plan": {"type": plan_type, "verified": available_flag},
+        }
+
+    def _collect_missing_originals(
+        self,
+        session: str = "",
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
+        candidates = self.reader.iter_media_messages(
+            session=session, since=since, until=until, limit=limit
+        )
+        missing: List[Dict[str, Any]] = []
+        for msg in candidates:
+            ref = self.parse_media_reference(msg)
+            if not ref["is_media"]:
+                continue
+            sid = str(msg["server_id"] or "")
+            if ref["media_type"] == "audio":
+                resources = self._query_voice_candidates(
+                    session=msg["session"],
+                    server_id=int(msg["server_id"] or 0),
+                    local_id=int(msg["local_id"] or 0),
+                    create_time=int(msg["create_time"] or 0),
+                )
+            else:
+                resources = self._query_hardlink_candidates(
+                    media_type=ref["media_type"],
+                    md5_list=ref["md5_candidates"],
+                    session=msg["session"],
+                    create_time=int(msg["create_time"] or 0),
+                )
+            if any(r["exists_locally"] for r in resources):
+                continue
+            missing.append(
+                {
+                    "session": msg["session"],
+                    "server_id": sid,
+                    "local_id": msg["local_id"],
+                    "media_type": ref["media_type"],
+                    "create_time": msg["create_time"],
+                    "expected_size": ref.get("expected_size", 0),
+                    "md5": ref["md5_candidates"][0] if ref["md5_candidates"] else "",
+                }
+            )
+            if len(missing) >= limit:
+                break
+        return missing
+
+    def media_inbox(
+        self,
+        session: str = "",
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """List media messages whose local original bytes are missing locally."""
+        items = self._collect_missing_originals(
+            session=session, since=since, until=until, limit=limit
+        )
+        return {
+            "schema": "wechat.core.v1",
+            "media_schema": "wechat.core.media.need-original.v1",
+            "items": items,
+            "total": len(items),
+            "freshness": int(time.time()),
+        }
+
+    def media_retention(
+        self,
+        session: str = "",
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+        retention_seconds: int = 604800,
+    ) -> Dict[str, Any]:
+        """Annotate missing local media originals with age and server-retention risk hints."""
+        now = int(time.time())
+        window = max(1, int(retention_seconds))
+        items = self._collect_missing_originals(
+            session=session, since=since, until=until, limit=limit
+        )
+        expired_count = 0
+        for item in items:
+            ctime = int(item.get("create_time") or 0)
+            age = max(0, now - ctime) if ctime > 0 else 0
+            if ctime > 0 and age >= window:
+                hint = "expired"
+                expired_count += 1
+            elif ctime > 0 and age >= int(window * 0.75):
+                hint = "expiring_soon"
+            else:
+                hint = "within_window"
+            item["age_seconds"] = age
+            item["risk_hint"] = hint
+
+        return {
+            "schema": "wechat.core.v1",
+            "media_schema": "wechat.core.media.retention.v1",
+            "items": items,
+            "total": len(items),
+            "expired": expired_count,
+            "retention_seconds": window,
+            "freshness": now,
+        }
+
+    def export_media(
+        self,
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+    ) -> Dict[str, Any]:
+        """Export unchanged local bytes to private ``media_export_dir``."""
+        msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
+        if msg is None or not ref["is_media"]:
+            raise FileNotFoundError(
+                f"Media message not found for session={session} server_id={source_server_id}"
+            )
+        chosen = self._pick_resource(resources, resource_id, session, source_server_id)
+        raw_bytes = self._read_resource_bytes(chosen)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+
+        raw_fname = chosen.get("file_name") or chosen["resource_id"]
+        fname_path = Path(raw_fname)
+        stem_safe = _safe_token(fname_path.stem, "media")
+        ext_chars = _SAFE_NAME_RE.sub("", fname_path.suffix.lstrip("."))[:16]
+        ext_safe = f".{ext_chars}" if ext_chars else ""
+        orig_name = f"{stem_safe}{ext_safe}"
+        out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{orig_name}"
+        dest = (self.media_export_dir / out_name).resolve()
+        if dest.parent != self.media_export_dir.resolve():
+            raise ValueError("Invalid media export destination path")
+
+        with private_output(dest, "wb") as sink:
+            sink.write(raw_bytes)
+
+        return {
+            "schema": "wechat.core.media.export.v1",
+            "exported_path": str(dest),
+            "sha256": digest,
+            "size": len(raw_bytes),
+            "resource_id": chosen["resource_id"],
+            "media_type": ref["media_type"],
+        }
+
+    def derive_image(
+        self,
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+    ) -> Dict[str, Any]:
+        """Decode a local plain or V1/V2/XOR DAT image without mutating the source."""
+        msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
+        if msg is None or ref["media_type"] != "image":
+            raise FileNotFoundError(
+                f"Image message not found for session={session} server_id={source_server_id}"
+            )
+        chosen = self._pick_resource(resources, resource_id, session, source_server_id)
+        raw_bytes = self._read_resource_bytes(chosen)
+
+        decoded_bytes, container = decode_dat_bytes(
+            raw_bytes,
+            aes_key=self._resolve_aes_key(),
+            xor_key=self._resolve_xor_key(),
+        )
+        fmt, width, height = parse_image_format_and_dimensions(decoded_bytes)
+        ext = _format_extension(fmt)
+
+        stem = _safe_token(Path(chosen["file_name"]).stem or chosen["md5"] or "image", "image")
+        out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{stem}{ext}"
+        dest = (self.decoded_image_dir / out_name).resolve()
+        if dest.parent != self.decoded_image_dir.resolve():
+            raise ValueError("Invalid decoded image destination path")
+
+        with private_output(dest, "wb") as sink:
+            sink.write(decoded_bytes)
+
+        return {
+            "schema": "wechat.core.media.image-derivation.v1",
+            "image_path": str(dest),
+            "format": fmt,
+            "width": width,
+            "height": height,
+            "size": len(decoded_bytes),
+            "sha256": hashlib.sha256(decoded_bytes).hexdigest(),
+            "source_container": container,
+            "resource_id": chosen["resource_id"],
+        }
+
+    def derive_audio(
+        self,
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+        sample_rate: int = 16000,
+    ) -> Dict[str, Any]:
+        """Decode a local SILK voice message into a 16 kHz PCM WAV without mutating source DBs."""
+        msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
+        if msg is None or ref["media_type"] != "audio":
+            raise FileNotFoundError(
+                f"Voice message not found for session={session} server_id={source_server_id}"
+            )
+        chosen = self._pick_resource(resources, resource_id, session, source_server_id)
+        silk_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
+
+        out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{_safe_token(chosen.get('_data_index', '0'), '0')}.wav"
+        dest = (self.audio_export_dir / out_name).resolve()
+        if dest.parent != self.audio_export_dir.resolve():
+            raise ValueError("Invalid audio destination path")
+
+        result = decode_silk_to_wav(silk_bytes, dest, sample_rate=sample_rate)
+        return {
+            "schema": "wechat.core.media.audio-derivation.v1",
+            **result,
+            "resource_id": chosen["resource_id"],
+        }
