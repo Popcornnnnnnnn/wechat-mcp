@@ -45,6 +45,10 @@ def test_cli_help_lists_all_subcommands(cli_runner: CliRunner):
     expected_commands = [
         "api",
         "decrypt",
+        "dossier",
+        "favorites",
+        "find",
+        "index",
         "info",
         "keys",
         "mcp",
@@ -385,3 +389,46 @@ def test_rest_rejects_non_loopback_bind(cli_runner: CliRunner, command: str) -> 
     assert result.exit_code == 1
     assert "only binds to loopback" in result.output
     run.assert_not_called()
+
+
+def test_cli_dossier_favorites_index_and_find(cli_runner: CliRunner, tmp_path: Path):
+    """CLI dossier, favorites, index, and find run cleanly offline against decrypted dir."""
+    import sqlite3
+
+    db_dir = tmp_path / "decrypted"
+    fav_dir = db_dir / "favorite"
+    contact_dir = db_dir / "contact"
+    fav_dir.mkdir(parents=True)
+    contact_dir.mkdir(parents=True)
+
+    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Lead', 'Alice');")
+        cdb.commit()
+
+    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 500, 5, 1710000000, '<favitem><title>Deployment Checklist</title><link>https://example.com/chk</link><fromusr>wxid_alice</fromusr></favitem>', 's1', 'wxid_alice', '', 0);"
+        )
+        fdb.commit()
+
+    r_dos = cli_runner.invoke(main, ["dossier", "Alice", "--days", "0", "--db-dir", str(db_dir), "--json"])
+    assert r_dos.exit_code == 0
+    assert json.loads(r_dos.output)["contact"]["username"] == "wxid_alice"
+
+    r_fav = cli_runner.invoke(main, ["favorites", "-q", "Checklist", "--db-dir", str(db_dir), "--json"])
+    assert r_fav.exit_code == 0
+    assert json.loads(r_fav.output)["total"] == 1
+
+    r_idx = cli_runner.invoke(main, ["index", "--db-dir", str(db_dir), "--json"])
+    assert r_idx.exit_code == 0
+    assert json.loads(r_idx.output)["favorites"]["indexed"] == 1
+
+    r_find = cli_runner.invoke(main, ["find", "Checklist", "--db-dir", str(db_dir), "--json"])
+    assert r_find.exit_code == 0
+    found = json.loads(r_find.output)
+    assert len(found["index"]) == 1
+    assert len(found["favorites"]) == 1

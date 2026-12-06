@@ -16,17 +16,22 @@
 """FastMCP server registering exactly 40 tools (30 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Union
+from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
 
 from wechat_mcp.config import Config, load_config
+from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
+from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.media import MediaManager
 from wechat_mcp.db.moments import MomentsReader
+from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.mcp.errors import safe_error
 from wechat_mcp.mcp.push import install_event_push
@@ -131,6 +136,17 @@ def create_mcp_server(
             logger.debug("RecallArchive auto-initialization note: %s", e)
             recall_archive = None
 
+    base_data_dir = Path(recall_dir) if recall_dir is not None else Path("decrypted")
+    favorites_reader = FavoritesReader(base_data_dir, reader=reader)
+    multimodal_index = MultimodalIndex(base_data_dir)
+    dossier_builder = DossierBuilder(
+        reader,
+        moments_reader=moments_reader,
+        recall_archive=recall_archive,
+        favorites_reader=favorites_reader,
+        self_wxid=config.wxid if config else None,
+    )
+
     server.recall_archive = recall_archive
     server.journal = journal
 
@@ -191,6 +207,10 @@ def create_mcp_server(
                 caps.append("media")
             if send_cfg.api_url:
                 caps.append("send")
+            if favorites_reader.available():
+                caps.append("favorites")
+            if multimodal_index.exists():
+                caps.append("multimodal_index")
 
             ledger = _get_outbound_ledger(create=False)
             if ledger is not None:
@@ -451,8 +471,9 @@ def create_mcp_server(
         limit: int = 20,
         cursor: Optional[str] = None,
         refresh: bool = False,
+        include_index: bool = False,
     ) -> dict:
-        """Search decoded text/XML across authorized history; follow snapshot scan cursor until exhausted."""
+        """Search decoded text/XML across authorized history; optionally include Favorites & OCR/Voice index."""
         def _impl() -> dict:
             if not query or not query.strip():
                 return {
@@ -466,7 +487,7 @@ def create_mcp_server(
             if refresh:
                 reader.refresh()
             res = reader.search_messages(query, limit=limit)
-            return {
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "query": query,
                 "results": res,
@@ -475,6 +496,18 @@ def create_mcp_server(
                 "has_more": len(res) == limit,
                 "freshness": int(time.time()),
             }
+            if include_index:
+                idx_hits = multimodal_index.search(query, limit=limit).get("results", [])
+                fav_hits = (
+                    favorites_reader.search_favorites(query, limit=limit).get("favorites", [])
+                    if favorites_reader.available()
+                    else []
+                )
+                payload["index_results"] = idx_hits
+                payload["index_matches"] = len(idx_hits)
+                payload["favorite_results"] = fav_hits
+                payload["favorite_matches"] = len(fav_hits)
+            return payload
         return safe(_impl)
 
     @server.tool()
@@ -973,6 +1006,122 @@ def create_mcp_server(
 
     # Attach event push resource subscription
     install_event_push(server, journal=journal)
+
+    # Native MCP Resources & Resource Templates (read-only JSON)
+    @server.resource(
+        "wechat-core://health",
+        name="wechat_health",
+        description="Local service health, database availability, capabilities, and queue status",
+        mime_type="application/json",
+    )
+    def resource_health() -> str:
+        return json.dumps(wechat_core_health(), ensure_ascii=False)
+
+    @server.resource(
+        "wechat-core://dossier/{contact}",
+        name="wechat_person_dossier",
+        description="Offline pre-meeting person dossier across DMs, groups, Moments, files, recalls, and open loops",
+        mime_type="application/json",
+    )
+    def resource_dossier(contact: str) -> str:
+        def _impl() -> dict:
+            return dossier_builder.build(unquote(contact))
+        return json.dumps(safe(_impl), ensure_ascii=False)
+
+    @server.resource(
+        "wechat-core://favorites",
+        name="wechat_favorites",
+        description="Recent parsed WeChat Favorites (links, files, notes, images, locations) without raw keys",
+        mime_type="application/json",
+    )
+    def resource_favorites() -> str:
+        def _impl() -> dict:
+            return favorites_reader.list_favorites(limit=50)
+        return json.dumps(safe(_impl), ensure_ascii=False)
+
+    @server.resource(
+        "wechat-core://favorites/search/{query}",
+        name="wechat_favorites_search",
+        description="Search parsed WeChat Favorites by keyword",
+        mime_type="application/json",
+    )
+    def resource_favorites_search(query: str) -> str:
+        def _impl() -> dict:
+            return favorites_reader.search_favorites(unquote(query), limit=30)
+        return json.dumps(safe(_impl), ensure_ascii=False)
+
+    @server.resource(
+        "wechat-core://index/stats",
+        name="wechat_multimodal_index_stats",
+        description="Counts and status of the private FTS5 multimodal index (Favorites, OCR, Voice)",
+        mime_type="application/json",
+    )
+    def resource_index_stats() -> str:
+        def _impl() -> dict:
+            return multimodal_index.stats()
+        return json.dumps(safe(_impl), ensure_ascii=False)
+
+    # Native MCP Prompts
+    @server.prompt(
+        name="pre_meeting_brief",
+        description="Assemble a concise pre-meeting briefing from a contact's offline WeChat dossier",
+    )
+    def prompt_pre_meeting_brief(contact: str, days: int = 90) -> str:
+        dossier = safe(dossier_builder.build, contact, days=days)
+        if dossier.get("schema") == "wechat.core.error.v1":
+            return f"Could not build dossier for '{contact}': {dossier.get('message', '')}"
+        md = format_dossier_markdown(dossier)
+        return (
+            "Summarize key context, open questions, commitments, shared files, and recent group interactions "
+            "before a meeting with this contact. Cite timestamps/evidence strictly from the dossier below.\n\n"
+            f"{md}"
+        )
+
+    @server.prompt(
+        name="search_multimodal_recall",
+        description="Answer a question using chat messages, Favorites, image OCR, and voice transcripts",
+    )
+    def prompt_search_multimodal_recall(query: str) -> str:
+        bundle = wechat_core_search_all(query=query, limit=15, include_index=True)
+        return (
+            f"Answer the user's recall query '{query}' strictly from the local WeChat matches below "
+            "(chat messages, multimodal FTS5 index hits, and saved Favorites).\n\n"
+            f"```json\n{json.dumps(bundle, ensure_ascii=False, indent=2)}\n```"
+        )
+
+    @server.prompt(
+        name="group_digest",
+        description="Summarize recent messages, key topics, and recalls from a WeChat group chat",
+    )
+    def prompt_group_digest(group: str, limit: int = 50) -> str:
+        def _build() -> str:
+            target = group
+            group_name = group
+            chats = reader.list_chats(limit=200)
+            for chat in chats:
+                uname = str(chat.get("username") or "")
+                dname = str(chat.get("display_name") or "")
+                if group == uname or group.lower() in dname.lower():
+                    if "@chatroom" in uname:
+                        target = uname
+                        group_name = dname or uname
+                        break
+            probe = reader.get_messages(target, limit=1, offset=0)
+            total = int(probe.get("total") or 0)
+            offset = max(0, total - max(1, min(int(limit), 200)))
+            msgs = reader.get_messages(target, limit=limit, offset=offset).get("messages", [])
+            lines = [f"# Group Digest Context: {group_name} (`{target}`)", ""]
+            for m in msgs:
+                lines.append(f"- [{m.get('time') or m.get('create_time')}] {m.get('sender')}: {str(m.get('content') or '')[:240]}")
+            return (
+                "Produce a structured digest (topics, decisions, action items, open questions) "
+                "strictly from the recent group messages below.\n\n" + "\n".join(lines)
+            )
+        try:
+            return _build()
+        except Exception as exc:
+            err = safe_error(exc)
+            return f"Could not gather group digest for '{group}': {err.get('message', '')}"
 
     # Attach TOOL_REQUIRED and sync execution helper
     active_tool_required = (

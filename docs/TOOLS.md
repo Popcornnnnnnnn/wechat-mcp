@@ -73,4 +73,25 @@ Missing or invalid credentials return HTTP 401.
 - `GET /api/chats/{username}/messages?limit=100&offset=0` — Conversation messages.
 - `GET /api/contacts?q=&limit=50` — Local contacts directory search.
 - `GET /api/search?q=&limit=20` — Full-text message search across all shards.
+- `GET /api/dossier/{contact}?days=90&max_messages=100` — Offline pre-meeting person dossier (DMs, shared groups, Moments, shared media/files, recalls, Favorites, open loops).
+- `GET /api/favorites?q=&type=&tag=&limit=20&offset=0` — List or search parsed WeChat Favorites (`favorite.db`, secrets/CDN keys stripped).
+- `GET /api/index/stats` — Private FTS5 trigram index counts and freshness.
+- `GET /api/index/search?q=&kind=&session=&limit=20&offset=0` — Search indexed Favorites, Apple Vision OCR images, and Whisper voice transcripts.
 - `POST /api/sync` — Trigger on-demand WAL checkpoint and decryption.
+
+## MCP Resources & Prompts (Offline Capabilities)
+
+To preserve a compact **40-tool** schema (or **30** with `--core-only`), offline dossier, Favorites, and multimodal index views are exposed as native MCP Resources and Prompts (plus optional `include_index=True` on `wechat_core_search_all`):
+
+- **Resources / Templates**:
+  - `wechat-core://health`
+  - `wechat-core://dossier/{contact}`
+  - `wechat-core://favorites`
+  - `wechat-core://favorites/search/{query}`
+  - `wechat-core://index/stats`
+  - `wechat-core://events/{group}`
+- **Prompts**:
+  - `pre_meeting_brief(contact, days=90)`
+  - `search_multimodal_recall(query)`
+  - `group_digest(group, limit=50)`
+- **CLI Commands**: `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.
