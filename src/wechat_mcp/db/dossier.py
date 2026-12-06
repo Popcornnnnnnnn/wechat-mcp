@@ -25,6 +25,8 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
+from wechat_mcp.db.favorites import _strip_sensitive_url
+
 logger = logging.getLogger("wechat_mcp.db.dossier")
 
 _QUESTION_RE = re.compile(
@@ -65,7 +67,7 @@ def _extract_media_title(content: str, msg_type: int) -> str:
             ).strip()
             if title:
                 return title[:160]
-        except ET.ParseError:
+        except (ET.ParseError, ValueError):
             pass
     return _MEDIA_LABEL_BY_TYPE.get(msg_type, raw[:120])
 
@@ -99,7 +101,6 @@ def _extract_open_loops(
     commitments: List[Dict[str, Any]] = []
     seen_commitments: set[Tuple[int, str]] = set()
 
-    n = len(text_msgs)
     for idx, msg in enumerate(text_msgs):
         text = str(msg.get("content") or "").strip()
         ts = int(msg.get("create_time") or msg.get("ts") or 0)
@@ -138,9 +139,6 @@ def _extract_open_loops(
                         }
                     )
                 break
-
-        if idx == n - 1:
-            break
 
     unanswered.sort(key=lambda item: item["create_time"], reverse=True)
     commitments.sort(key=lambda item: item["create_time"], reverse=True)
@@ -502,14 +500,34 @@ class DossierBuilder:
                     if len(shared_media) >= 25:
                         break
 
-        # 5. Moments
+        # 5. Moments (strip any signed query tokens on media URLs)
         moments_list: List[Dict[str, Any]] = []
         if self.moments_reader is not None:
             try:
                 res = self.moments_reader.posts(
                     limit=10, user=username, since=since_ts or 0
                 )
-                moments_list = list(res.get("posts") or [])
+                for raw_post in res.get("posts") or []:
+                    post = dict(raw_post)
+                    raw_media = post.get("media")
+                    if isinstance(raw_media, list):
+                        clean_media = []
+                        for item in raw_media:
+                            if isinstance(item, dict):
+                                m_copy = dict(item)
+                                if m_copy.get("url"):
+                                    m_copy["url"] = _strip_sensitive_url(
+                                        str(m_copy["url"]), strip_all_query=True
+                                    )
+                                if m_copy.get("thumb"):
+                                    m_copy["thumb"] = _strip_sensitive_url(
+                                        str(m_copy["thumb"]), strip_all_query=True
+                                    )
+                                clean_media.append(m_copy)
+                            else:
+                                clean_media.append(item)
+                        post["media"] = clean_media
+                    moments_list.append(post)
             except Exception as exc:
                 logger.debug("Moments query error in dossier: %s", exc)
 

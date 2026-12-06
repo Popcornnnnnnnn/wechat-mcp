@@ -186,3 +186,42 @@ def test_favorites_filtering_and_search(tmp_path: Path):
 
     iterated = list(fav_reader.iter_all(batch_size=2))
     assert len(iterated) == 4
+
+
+def test_favorites_strip_wechat_cdn_keys_fragments_and_keep_out_of_index(tmp_path: Path):
+    """Stream/CDN URLs, fragments, and query keys must never leak into output or FTS index."""
+    from wechat_mcp.db.multimodal_index import MultimodalIndex
+
+    fav_dir = tmp_path / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    stream_xml = (
+        "<favitem type='5'>"
+        "<title>Video Clip</title>"
+        "<stream_weburl>https://finder.video.qq.com/251/20302/clip?encfilekey=CDNKEY123&amp;pass_ticket=PT456&amp;wxfilekey=WK789&amp;filekey=FK012&amp;chksm=CS345</stream_weburl>"
+        "<link>https://example.com/post?id=9&amp;chksm=CHK999#access_token=FRAGSECRET</link>"
+        "</favitem>"
+    )
+    with sqlite3.connect(fav_dir / "favorite.db") as db:
+        db.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        db.execute(
+            "INSERT INTO fav_db_item VALUES(1, 700, 5, 1710000100, ?, 's1', '', '', 0);",
+            (stream_xml,),
+        )
+        db.commit()
+
+    fav_reader = FavoritesReader(tmp_path)
+    items = fav_reader.list_favorites(limit=10)["favorites"]
+    assert len(items) == 1
+    item = items[0]
+    serialized = str(item)
+    for leaked in ("CDNKEY123", "PT456", "WK789", "FK012", "CS345", "CHK999", "FRAGSECRET"):
+        assert leaked not in serialized
+
+    assert item["url"] == "https://example.com/post?id=9"
+
+    idx = MultimodalIndex(tmp_path)
+    idx.index_favorites(fav_reader)
+    for leaked in ("CDNKEY123", "PT456", "WK789", "FK012", "CS345", "FRAGSECRET"):
+        assert idx.search(leaked)["total"] == 0

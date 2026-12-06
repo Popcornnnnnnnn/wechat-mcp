@@ -741,7 +741,16 @@ class MultimodalIndex:
         if favorites_reader is None or not favorites_reader.available():
             return {"status": "skipped", "reason": "favorite.db unavailable", "indexed": 0}
 
-        self._ensure_schema()
+        try:
+            self._ensure_schema()
+        except (sqlite3.Error, OSError) as exc:
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            return {
+                "status": "error",
+                "reason": redact_sensitive(str(exc)),
+                "indexed": 0,
+            }
         indexed = 0
         scanned = 0
         with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
@@ -804,7 +813,18 @@ class MultimodalIndex:
                 "indexed": 0,
             }
 
-        self._ensure_schema()
+        try:
+            self._ensure_schema()
+        except (sqlite3.Error, OSError) as exc:
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            return {
+                "status": "error",
+                "reason": redact_sensitive(str(exc)),
+                "backend": backend.name,
+                "scanned": 0,
+                "indexed": 0,
+            }
         msgs = [
             m
             for m in reader.iter_media_messages(session=session, limit=max(limit * 3, 50))
@@ -836,7 +856,8 @@ class MultimodalIndex:
                         skipped_unavailable += 1
                 except ImageKeyRequiredError:
                     skipped_missing_key += 1
-                except (FileNotFoundError, MediaDecodeError, Exception):
+                except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
+                    logger.debug("Image decode skipped for %s/%s: %s", sess, sid, exc)
                     skipped_unavailable += 1
 
             ocr_map = backend.extract_batch([item[2] for item in pending_items])
@@ -905,7 +926,18 @@ class MultimodalIndex:
                 "indexed": 0,
             }
 
-        self._ensure_schema()
+        try:
+            self._ensure_schema()
+        except (sqlite3.Error, OSError) as exc:
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            return {
+                "status": "error",
+                "reason": redact_sensitive(str(exc)),
+                "backend": stt.name,
+                "scanned": 0,
+                "indexed": 0,
+            }
         msgs = [
             m
             for m in reader.iter_media_messages(session=session, limit=max(limit * 3, 50))
@@ -933,7 +965,8 @@ class MultimodalIndex:
                 except AudioDecoderUnavailableError as exc:
                     decoder_missing_reason = str(exc)
                     break
-                except (FileNotFoundError, MediaDecodeError, Exception):
+                except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
+                    logger.debug("Audio decode skipped for %s/%s: %s", sess, sid, exc)
                     skipped_unavailable += 1
                     continue
 

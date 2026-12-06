@@ -53,31 +53,59 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "access_token",
     "auth",
     "authkey",
+    "auth_key",
     "sig",
     "sign",
+    "signature",
     "cdn_datakey",
     "cdn_thumbkey",
     "aeskey",
+    "encfilekey",
+    "wxfilekey",
+    "filekey",
+    "pass_ticket",
+    "chksm",
+    "exportkey",
+    "ticket",
+    "secret",
+    "session",
+    "session_id",
+    "uin",
 })
 
+_SENSITIVE_KEY_SUBSTRINGS = ("key", "token", "secret", "ticket", "auth", "sig", "chksm")
+_CDN_MEDIA_HOST_SUFFIXES = (".qq.com", ".qpic.cn", ".qlogo.cn")
 
-def _strip_sensitive_url(url: str) -> str:
-    """Strip sensitive auth/key query params from URLs while preserving clean links."""
+
+def _is_sensitive_query_key(param_name: str) -> bool:
+    low = param_name.strip().lower()
+    if low in _SENSITIVE_QUERY_KEYS:
+        return True
+    return any(sub in low for sub in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _strip_sensitive_url(url: str, *, strip_all_query: bool = False) -> str:
+    """Strip sensitive auth/key query params and fragments from URLs."""
     raw = (url or "").strip()
     if not raw:
         return ""
     try:
         parts = urlsplit(raw)
-        if not parts.query:
-            return raw
+        host = (parts.hostname or "").lower()
+        drop_query = strip_all_query or any(
+            host == sfx.lstrip(".") or host.endswith(sfx)
+            for sfx in _CDN_MEDIA_HOST_SUFFIXES
+        )
+        if drop_query or not parts.query:
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
         safe_q = [
             (k, v)
             for k, v in parse_qsl(parts.query, keep_blank_values=True)
-            if k.lower() not in _SENSITIVE_QUERY_KEYS
+            if not _is_sensitive_query_key(k)
         ]
         return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(safe_q), ""))
     except Exception:
-        return raw.split("?", 1)[0]
+        return raw.split("?", 1)[0].split("#", 1)[0]
 
 
 def _safe_int(val: Any) -> Optional[int]:
@@ -118,7 +146,7 @@ def _parse_fav_xml(content: str) -> Dict[str, Any]:
 
     try:
         root = ET.fromstring(raw)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         result["parse_error"] = True
         return result
 
@@ -142,7 +170,9 @@ def _parse_fav_xml(content: str) -> Dict[str, Any]:
 
     for tag in ("link", "stream_weburl"):
         for el in root.iter(tag):
-            cleaned = _strip_sensitive_url(el.text or "")
+            cleaned = _strip_sensitive_url(
+                el.text or "", strip_all_query=(tag == "stream_weburl")
+            )
             if cleaned and cleaned not in urls:
                 urls.append(cleaned)
 
@@ -328,6 +358,8 @@ class FavoritesReader:
         source_val = parsed["source_name"] or (str(row["source_id"] or "") if "source_id" in cols else "")
         loc = parsed["location"]
 
+        url_for_index = _strip_sensitive_url(url, strip_all_query=True) if url else ""
+
         text_parts: List[str] = []
         for piece in (
             title,
@@ -336,7 +368,7 @@ class FavoritesReader:
             source_val,
             loc.get("name", "") if loc else "",
             loc.get("label", "") if loc else "",
-            url,
+            url_for_index,
         ):
             p = (piece or "").strip()
             if p and p not in text_parts:
@@ -505,16 +537,7 @@ class FavoritesReader:
         }
 
     def iter_all(self, batch_size: int = 200) -> Iterator[Dict[str, Any]]:
-        """Yield all favorite items in bounded batches for indexing."""
-        offset = 0
-        batch_size = max(1, min(int(batch_size), 500))
-        while True:
-            page = self.list_favorites(limit=batch_size, offset=offset)
-            items = page.get("favorites", [])
-            if not items:
-                break
-            for item in items:
-                yield item
-            if not page.get("has_more"):
-                break
-            offset += len(items)
+        """Yield all favorite items in single pass for indexing."""
+        _available, items = self._load_filtered_items()
+        for item in items:
+            yield item

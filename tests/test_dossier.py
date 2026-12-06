@@ -94,6 +94,9 @@ def _build_dossier_fixture(tmp_path: Path) -> Path:
             "<SnsDataItem><TimelineObject>"
             f"<id>9001</id><username>wxid_alice</username><createTime>{now - 400}</createTime>"
             "<contentDesc>Launching v0.2.0!</contentDesc>"
+            "<ContentObject><mediaList><media><id>m1</id><type>2</type>"
+            "<url>https://shmmsns.qpic.cn/sns/img?encfilekey=MOMENTS_SECRET</url>"
+            "</media></mediaList></ContentObject>"
             "</TimelineObject></SnsDataItem>"
         )
         sndb.execute("INSERT INTO SnsTimeLine(tid, user_name, content, pack_info_buf) VALUES(9001, 'wxid_alice', ?, '');", (feed_xml,))
@@ -152,6 +155,7 @@ def test_dossier_aggregates_all_signals_and_open_loops(tmp_path: Path):
     assert len(dossier["shared_media"]) == 1
     assert dossier["shared_media"][0]["title"] == "spec_v2.pdf"
     assert len(dossier["moments"]) == 1
+    assert "MOMENTS_SECRET" not in str(dossier["moments"])
     assert len(dossier["recalls"]) == 1
     assert len(dossier["favorites"]) == 1
 
