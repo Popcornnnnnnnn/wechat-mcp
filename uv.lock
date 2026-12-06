@@ -495,6 +495,19 @@ wheels = [
 ]
 
 [[package]]
+name = "pilk"
+version = "0.2.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/66/bb/938dd697b6bc2d851ffec4ffe82ed20078e58bd0ef049e84f4d038d6f991/pilk-0.2.4.tar.gz", hash = "sha256:d4a1bcf93dc6ef5e95e0cfd728ed4ef4d49f9c0476d70816fecbe456cc762e7f", size = 226451, upload-time = "2023-05-26T03:32:34.133Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/46/68/bb558c4c48bccb12f8bbd0d55196cbc5e8aace33aa80828a189b0515eabc/pilk-0.2.4-cp310-cp310-win_amd64.whl", hash = "sha256:1e9d4a4f9dbc28f8b753babb70533007043b01cb7005915c956e670613ddaa2b", size = 126431, upload-time = "2023-05-26T03:32:22.493Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/06/80cac61bc7f791bcaae552ba90fb868f7af7503ef1c74e423cc20fca1a53/pilk-0.2.4-cp311-cp311-win_amd64.whl", hash = "sha256:a6692096607e8d77d348aeec00df633788c85b527aa83cbd803ddf508936db7f", size = 127024, upload-time = "2023-05-26T03:32:24.524Z" },
+]
+
+[[package]]
 name = "pluggy"
 version = "1.7.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1359,7 +1372,7 @@ wheels = [
 
 [[package]]
 name = "wechat-mcp"
-version = "0.1.3"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
@@ -1382,6 +1395,9 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
 ]
+media = [
+    { name = "pilk" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -1391,6 +1407,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.110.0" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.2.0,<2" },
+    { name = "pilk", marker = "extra == 'media'", specifier = ">=0.2.4" },
     { name = "pycryptodome", specifier = ">=3.20.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
@@ -1399,7 +1416,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.28.0" },
     { name = "zstandard", specifier = ">=0.22.0" },
 ]
-provides-extras = ["dev"]
+provides-extras = ["media", "dev"]
 
 [[package]]
 name = "zipp"
