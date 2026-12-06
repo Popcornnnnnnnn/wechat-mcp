@@ -35,6 +35,7 @@ from wechat_mcp.config import (
 )
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
+from wechat_mcp.db.moments_refresh import refresh_moments
 from wechat_mcp.private_files import invoking_user_owner, private_output
 from wechat_mcp.update import maybe_notify_update, run_upgrade
 
@@ -175,13 +176,18 @@ def keys(ctx: click.Context, method: str, output: str | None, db_dir: str | None
 
 @main.command()
 @click.option("--force", "-f", is_flag=True, help="Force sync even if up to date")
+@click.option("--refresh", is_flag=True, help="Open Moments briefly so WeChat fetches the latest timeline")
 @click.option("--db-dir", type=click.Path(), default=None, help="Source db_storage directory")
 @click.option("--keys", "-k", type=click.Path(), default=None, help="Path to keys.json")
 @click.option("--output", "-o", type=click.Path(), default=None, help="Decrypted output directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
-def sync(ctx: click.Context, force: bool, db_dir: str | None, keys: str | None, output: str | None, config: str | None) -> None:
+def sync(ctx: click.Context, force: bool, refresh: bool, db_dir: str | None, keys: str | None, output: str | None, config: str | None) -> None:
     """Synchronize, snapshot, checkpoint WAL, and decrypt WeChat databases."""
+    if refresh:
+        click.echo("Refreshing Moments timeline...")
+        if not refresh_moments():
+            click.secho("  Warning: could not trigger a Moments refresh", fg="yellow")
     config_file = _resolve_config_path(ctx, config)
     try:
         cfg = load_config(config_file=config_file, db_dir=db_dir, keys_file=keys, decrypted_dir=output)
@@ -230,9 +236,10 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--core-only", is_flag=True, default=False, help="Expose only the 30 wechat_core_* tools (omit 10 legacy aliases)")
 @click.pass_context
-def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, db_dir: str | None, config: str | None) -> None:
-    """Run the FastMCP server exposing 40 tools."""
+def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, db_dir: str | None, config: str | None, core_only: bool) -> None:
+    """Run the FastMCP server exposing 40 tools (or 30 with --core-only)."""
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
@@ -249,9 +256,9 @@ def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, 
 
     if snapshot_dir is not None and snapshot_dir.is_dir():
         logger.info("Using configured decrypted history because the WeChat source is unavailable")
-        server = create_mcp_server(reader=HistoryReader(snapshot_dir))
+        server = create_mcp_server(reader=HistoryReader(snapshot_dir), core_only=core_only)
     else:
-        server = create_mcp_server(cfg)
+        server = create_mcp_server(cfg, core_only=core_only)
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")
@@ -259,6 +266,65 @@ def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, 
         h = host or "127.0.0.1"
         p = port or 8301
         server.run(transport="sse", host=h, port=p)
+
+
+@main.command()
+@click.option("--target", "-t", required=True, help="Session id (e.g. filehelper) or wxid")
+@click.option("--body", "-b", required=True, help="Text to send")
+@click.option("--key", "-k", default=None, help="Idempotency key (default: target + timestamp)")
+@click.option("--api-url", default=None, help="Optional HTTP send adapter URL (overrides WECHAT_SEND_API)")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--allow-target", "allowed_targets", multiple=True, help="Restrict outbound sending to listed target(s)")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.pass_context
+def send(
+    ctx: click.Context,
+    target: str,
+    body: str,
+    key: str | None,
+    api_url: str | None,
+    ledger: str | None,
+    allowed_targets: tuple[str, ...],
+    config: str | None,
+) -> None:
+    """Send one text message through the configured optional outbound adapter."""
+    from wechat_mcp.send import (
+        IdempotencyConflictError,
+        QueuePausedError,
+        SendAdapterNotConfiguredError,
+        SendTargetBlockedError,
+        send_text,
+    )
+
+    config_file = _resolve_config_path(ctx, config)
+    cfg = None
+    try:
+        cfg = load_config(config_file=config_file)
+    except Exception as e:
+        logger.debug("Config load note for send: %s", e)
+
+    try:
+        result = send_text(
+            target=target,
+            body=body,
+            idempotency_key=key,
+            config=cfg,
+            ledger_path=ledger,
+            api_url=api_url,
+            allowed_targets=allowed_targets or None,
+        )
+    except (
+        SendAdapterNotConfiguredError,
+        SendTargetBlockedError,
+        QueuePausedError,
+        IdempotencyConflictError,
+        ValueError,
+    ) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if result.get("status") != "ok":
+        raise click.ClickException("send failed: " + str(result.get("result")))
 
 
 def _loopback_api_host(host: str) -> str:

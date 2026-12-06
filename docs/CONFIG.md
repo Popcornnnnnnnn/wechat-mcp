@@ -13,6 +13,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "decrypted_dir": "~/.local/share/wechat-mcp/decrypted",
   "keys_file": "~/.config/wechat-mcp/keys.json",
   "decoded_image_dir": "~/.local/share/wechat-mcp/decoded_images",
+  "media_export_dir": "~/.local/share/wechat-mcp/media_export",
+  "audio_export_dir": "~/.local/share/wechat-mcp/decoded_audio",
   "runtime_dir": "~/.local/share/wechat-mcp/runtime",
   "sqlcipher_bin": null,
   "api_host": "127.0.0.1",
@@ -30,7 +32,14 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "summary_model": "gpt-4o-mini",
   "summary_default_tone": "analytical",
   "summary_default_template": "quick_brief",
-  "summary_timeout_seconds": 30
+  "summary_timeout_seconds": 30,
+  "image_aes_key": null,
+  "image_xor_key": null,
+  "send_api_url": null,
+  "send_api_token": null,
+  "send_allowed_targets": [],
+  "send_blocked_targets": [],
+  "send_timeout_seconds": 15.0
 }
 ```
 
@@ -54,6 +63,17 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_SUMMARY_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | `WECHAT_SUMMARY_API_KEY` | None | API key for summary pipeline |
 | `WECHAT_SUMMARY_MODEL` | `gpt-4o-mini` | LLM model for link summaries |
+| `WECHAT_DECODED_IMAGE_DIR` | `~/.local/share/wechat-mcp/decoded_images` | Private directory (`0700`) for decoded chat images |
+| `WECHAT_MEDIA_EXPORT_DIR` | `~/.local/share/wechat-mcp/media_export` | Private directory (`0700`) for exported local media and Moments |
+| `WECHAT_AUDIO_EXPORT_DIR` | `~/.local/share/wechat-mcp/decoded_audio` | Private directory (`0700`) for derived 16 kHz WAV audio |
+| `WECHAT_IMAGE_AES_KEY` | None | Optional 16-byte / 32-hex AES-128 key for WeChat 4.1+ V2 `.dat` images |
+| `WECHAT_IMAGE_XOR_KEY` | Auto-detected | Optional 1-byte XOR tail/legacy key override (e.g. `0xe5`) |
+| `WECHAT_SEND_API` | None | Optional HTTP send adapter URL (e.g. `http://127.0.0.1:<port>/send_private_msg`) |
+| `WECHAT_SEND_TOKEN` | None | Optional Bearer token for the outbound HTTP send adapter |
+| `WECHAT_SEND_ALLOWED_TARGETS` | Empty (allow all when adapter enabled) | Comma-separated session allowlist for outbound sending |
+| `WECHAT_SEND_BLOCKED_TARGETS` | Empty | Comma-separated session blocklist for outbound sending |
+| `WECHAT_SEND_TIMEOUT` | `15.0` | Timeout in seconds for outbound HTTP adapter calls |
+| `WECHAT_SEND_LEDGER` | `<runtime_dir>/outbound.sqlite` | Path to the SQLite WAL outbound idempotency ledger |
 
 ## REST authentication and private files
 

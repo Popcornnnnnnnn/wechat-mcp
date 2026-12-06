@@ -526,3 +526,266 @@ class HistoryReader:
 
     # Alias for legacy core protocol
     contacts = list_contacts
+
+    def get_group_members(
+        self,
+        group: str,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Read stored group chatroom members from contact.db (non-live snapshot)."""
+        limit = max(1, min(int(limit), 1000))
+        offset = max(0, int(offset))
+        empty_result: Dict[str, Any] = {
+            "schema": "wechat.core.v1",
+            "group": group,
+            "owner": "",
+            "members": [],
+            "total": 0,
+            "unresolved_count": 0,
+            "offset": offset,
+            "limit": limit,
+            "has_more": False,
+            "freshness": int(time.time()),
+        }
+        if not group or not self.contact_db.exists():
+            return empty_result
+
+        with self._lock:
+            try:
+                with contextlib.closing(
+                    sqlite3.connect(
+                        f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                    )
+                ) as db:
+                    db.row_factory = sqlite3.Row
+                    tables = {
+                        r[0]
+                        for r in db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table';"
+                        ).fetchall()
+                    }
+                    if "chat_room" not in tables or "chatroom_member" not in tables:
+                        return empty_result
+
+                    room_row = db.execute(
+                        "SELECT id, owner FROM chat_room WHERE username = ? LIMIT 1;",
+                        (group,),
+                    ).fetchone()
+                    if not room_row:
+                        return empty_result
+
+                    room_id = room_row["id"]
+                    owner = room_row["owner"] or ""
+                    total = db.execute(
+                        "SELECT COUNT(*) FROM chatroom_member WHERE room_id = ?;",
+                        (room_id,),
+                    ).fetchone()[0]
+
+                    has_contact = "contact" in tables
+                    has_name2id = "name2id" in tables
+
+                    if has_contact and has_name2id:
+                        username_expr = "COALESCE(NULLIF(n.username, ''), c.username, '')"
+                        joins = (
+                            "LEFT JOIN contact c ON c.id = m.member_id "
+                            "LEFT JOIN name2id n ON n.rowid = m.member_id"
+                        )
+                        cols_sql = "c.nick_name, c.remark, c.alias"
+                    elif has_contact:
+                        username_expr = "COALESCE(c.username, '')"
+                        joins = "LEFT JOIN contact c ON c.id = m.member_id"
+                        cols_sql = "c.nick_name, c.remark, c.alias"
+                    elif has_name2id:
+                        username_expr = "COALESCE(n.username, '')"
+                        joins = "LEFT JOIN name2id n ON n.rowid = m.member_id"
+                        cols_sql = "'' AS nick_name, '' AS remark, '' AS alias"
+                    else:
+                        username_expr = "''"
+                        joins = ""
+                        cols_sql = "'' AS nick_name, '' AS remark, '' AS alias"
+
+                    unresolved_row = db.execute(
+                        f"SELECT COUNT(*) FROM chatroom_member m {joins} "
+                        f"WHERE m.room_id = ? AND {username_expr} = '';",
+                        (room_id,),
+                    ).fetchone()
+                    unresolved_count = int(unresolved_row[0]) if unresolved_row else 0
+
+                    rows = db.execute(
+                        f"""
+                        SELECT m.member_id, {username_expr} AS username, {cols_sql}
+                        FROM chatroom_member m
+                        {joins}
+                        WHERE m.room_id = ?
+                        ORDER BY m.rowid ASC
+                        LIMIT ? OFFSET ?;
+                        """,
+                        (room_id, limit, offset),
+                    ).fetchall()
+
+                    members: List[Dict[str, Any]] = []
+                    for r in rows:
+                        uname = r["username"] or ""
+                        nick = r["nick_name"] or ""
+                        remark = r["remark"] or ""
+                        alias = r["alias"] or ""
+                        display = remark or nick or alias or (
+                            self.sender.resolve_display_name(uname) if uname else str(r["member_id"])
+                        )
+                        members.append(
+                            {
+                                "member_id": r["member_id"],
+                                "username": uname,
+                                "nick_name": nick,
+                                "remark": remark,
+                                "alias": alias,
+                                "display_name": display,
+                                "is_owner": bool(uname and owner and uname == owner),
+                            }
+                        )
+
+                    return {
+                        "schema": "wechat.core.v1",
+                        "group": group,
+                        "owner": owner,
+                        "members": members,
+                        "total": int(total),
+                        "unresolved_count": unresolved_count,
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": (offset + len(members)) < int(total),
+                        "freshness": int(time.time()),
+                    }
+            except Exception as e:
+                logger.debug("Error querying group members: %s", e)
+                return empty_result
+
+    def get_message_by_server_id(
+        self, session: str, server_id: Union[int, str]
+    ) -> Optional[Dict[str, Any]]:
+        """Look up one message in a session by exact server_id."""
+        if not session:
+            return None
+        try:
+            sid = int(str(server_id).strip())
+        except (TypeError, ValueError):
+            return None
+
+        tname = md5_table(session)
+        with self.shards._lock:
+            if not self.shards.table_exists(tname):
+                return None
+            try:
+                conn = self.shards.get_connection()
+                row = conn.execute(
+                    f"""
+                    SELECT local_id, server_id, local_type, sort_seq, real_sender_id,
+                           create_time, status, source, message_content, compress_content,
+                           WCDB_CT_message_content, _shard
+                    FROM "v_{tname}"
+                    WHERE server_id = ?
+                    LIMIT 1;
+                    """,
+                    (sid,),
+                ).fetchone()
+            except Exception as e:
+                logger.debug("Error looking up server_id=%s: %s", sid, e)
+                return None
+
+            if not row:
+                return None
+
+            wc_ct = row["WCDB_CT_message_content"] if "WCDB_CT_message_content" in row.keys() else None
+            text = decompress_content(row["message_content"], wc_ct, row["compress_content"])
+            raw_type = row["local_type"] or 0
+            base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+            sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
+            shard_tag = (row["_shard"] if ("_shard" in row.keys() and row["_shard"]) else None) or "main"
+            sender_wxid, sender_name = self.sender.resolve(shard_tag, row["real_sender_id"] or 0)
+            return {
+                "session": session,
+                "local_id": row["local_id"],
+                "server_id": row["server_id"],
+                "type": base_type,
+                "sub_type": sub_type,
+                "type_name": MSG_TYPE_NAMES.get(base_type, f"类型{base_type}"),
+                "create_time": row["create_time"],
+                "time": fmt_time(row["create_time"]),
+                "sender": sender_name,
+                "sender_wxid": sender_wxid,
+                "content": text,
+                "shard": shard_tag,
+            }
+
+    def iter_media_messages(
+        self,
+        session: str = "",
+        since: int = 0,
+        until: Optional[int] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Return bounded recent media-bearing messages (image/voice/video/file)."""
+        scan_cap = max(1, min(int(limit), 200)) * 4
+        if session:
+            sessions = [session]
+        else:
+            sessions = [c["username"] for c in self.list_chats(limit=25) if c.get("username")]
+
+        collected: List[Dict[str, Any]] = []
+        with self.shards._lock:
+            try:
+                conn = self.shards.get_connection()
+            except Exception:
+                return []
+
+            for sess in sessions:
+                tname = md5_table(sess)
+                if not self.shards.table_exists(tname):
+                    continue
+                clauses = ["(local_type & 0xFFFFFFFF) IN (3, 34, 43, 49)"]
+                params: List[Any] = []
+                if since and int(since) > 0:
+                    clauses.append("create_time >= ?")
+                    params.append(int(since))
+                if until is not None:
+                    clauses.append("create_time <= ?")
+                    params.append(int(until))
+                where_sql = " AND ".join(clauses)
+                try:
+                    rows = conn.execute(
+                        f"""
+                        SELECT local_id, server_id, local_type, create_time,
+                               message_content, compress_content, WCDB_CT_message_content, _shard
+                        FROM "v_{tname}"
+                        WHERE {where_sql}
+                        ORDER BY create_time DESC
+                        LIMIT ?;
+                        """,
+                        (*params, scan_cap),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    continue
+
+                for r in rows:
+                    wc_ct = r["WCDB_CT_message_content"] if "WCDB_CT_message_content" in r.keys() else None
+                    text = decompress_content(r["message_content"], wc_ct, r["compress_content"])
+                    raw_type = r["local_type"] or 0
+                    base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+                    sub_type = (raw_type >> 32) & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else 0
+                    shard_tag = (r["_shard"] if ("_shard" in r.keys() and r["_shard"]) else None) or "main"
+                    collected.append(
+                        {
+                            "session": sess,
+                            "local_id": r["local_id"],
+                            "server_id": r["server_id"],
+                            "type": base_type,
+                            "sub_type": sub_type,
+                            "create_time": r["create_time"] or 0,
+                            "content": text,
+                            "shard": shard_tag,
+                        }
+                    )
+
+        collected.sort(key=lambda item: (item["create_time"], item["server_id"] or 0), reverse=True)
+        return collected[:scan_cap]
