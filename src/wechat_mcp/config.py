@@ -72,6 +72,17 @@ class Config:
     summary_default_tone: str = "analytical"
     summary_default_template: str = "quick_brief"
     summary_timeout_seconds: int = 30
+    # Media export & decoding settings (local-first, secrets never serialized)
+    media_export_dir: Optional[Path] = None
+    audio_export_dir: Optional[Path] = None
+    image_aes_key: Optional[str] = None
+    image_xor_key: Optional[int] = None
+    # Optional external outbound send adapter settings
+    send_api_url: Optional[str] = None
+    send_api_token: Optional[str] = None
+    send_allowed_targets: List[str] = field(default_factory=list)
+    send_blocked_targets: List[str] = field(default_factory=list)
+    send_timeout_seconds: float = 15.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -80,6 +91,8 @@ class Config:
             "keys_file": str(self.keys_file),
             "decrypted_dir": str(self.decrypted_dir),
             "decoded_image_dir": str(self.decoded_image_dir),
+            "media_export_dir": str(self.media_export_dir) if self.media_export_dir else None,
+            "audio_export_dir": str(self.audio_export_dir) if self.audio_export_dir else None,
             "runtime_dir": str(self.runtime_dir),
             "wxid": self.wxid,
             "api_host": self.api_host,
@@ -98,6 +111,13 @@ class Config:
             "summary_default_tone": self.summary_default_tone,
             "summary_default_template": self.summary_default_template,
             "summary_timeout_seconds": self.summary_timeout_seconds,
+            "image_xor_key": self.image_xor_key,
+            "image_aes_key_configured": bool(self.image_aes_key),
+            "send_api_url": self.send_api_url,
+            "send_api_token_configured": bool(self.send_api_token),
+            "send_allowed_targets": list(self.send_allowed_targets),
+            "send_blocked_targets": list(self.send_blocked_targets),
+            "send_timeout_seconds": self.send_timeout_seconds,
         }
 
     @classmethod
@@ -405,6 +425,68 @@ def load_config(
     )
     summary_timeout_seconds = int(summary_timeout_val)
 
+    # Media export & decoding settings
+    default_media_export = home / ".local/share/wechat-mcp/media_export"
+    env_media_export = os.environ.get("WECHAT_MEDIA_EXPORT_DIR") or json_cfg.get("media_export_dir")
+    resolved_media_export = Path(env_media_export or default_media_export).expanduser().resolve()
+
+    default_audio_export = home / ".local/share/wechat-mcp/decoded_audio"
+    env_audio_export = os.environ.get("WECHAT_AUDIO_EXPORT_DIR") or json_cfg.get("audio_export_dir")
+    resolved_audio_export = Path(env_audio_export or default_audio_export).expanduser().resolve()
+
+    image_aes_key = (
+        os.environ.get("WECHAT_IMAGE_AES_KEY")
+        or json_cfg.get("image_aes_key")
+        or None
+    )
+    raw_xor = os.environ.get("WECHAT_IMAGE_XOR_KEY")
+    if raw_xor is None or raw_xor == "":
+        raw_xor = json_cfg.get("image_xor_key")
+    image_xor_key: Optional[int] = None
+    if raw_xor is not None and raw_xor != "":
+        try:
+            image_xor_key = int(str(raw_xor).strip(), 0) & 0xFF
+        except ValueError as exc:
+            raise WeChatConfigError("Invalid image_xor_key configuration") from exc
+
+    # Optional outbound send adapter settings
+    send_api_url = (
+        os.environ.get("WECHAT_SEND_API")
+        or os.environ.get("ONEBOT_SEND_API")
+        or json_cfg.get("send_api_url")
+        or None
+    )
+    send_api_token = (
+        os.environ.get("WECHAT_SEND_TOKEN")
+        or os.environ.get("ONEBOT_TOKEN")
+        or json_cfg.get("send_api_token")
+        or None
+    )
+
+    def _parse_target_list(raw_val: Any) -> List[str]:
+        if raw_val is None:
+            return []
+        if isinstance(raw_val, str):
+            return [item.strip() for item in raw_val.split(",") if item.strip()]
+        if isinstance(raw_val, (list, tuple)):
+            return [str(item).strip() for item in raw_val if str(item).strip()]
+        return []
+
+    raw_allowed = os.environ.get("WECHAT_SEND_ALLOWED_TARGETS")
+    send_allowed_targets = _parse_target_list(
+        raw_allowed if raw_allowed is not None else json_cfg.get("send_allowed_targets")
+    )
+    raw_blocked = os.environ.get("WECHAT_SEND_BLOCKED_TARGETS")
+    send_blocked_targets = _parse_target_list(
+        raw_blocked if raw_blocked is not None else json_cfg.get("send_blocked_targets")
+    )
+    send_timeout_val = (
+        os.environ.get("WECHAT_SEND_TIMEOUT")
+        or os.environ.get("ONEBOT_SEND_TIMEOUT")
+        or json_cfg.get("send_timeout_seconds", 15.0)
+    )
+    send_timeout_seconds = float(send_timeout_val)
+
     return Config(
         db_dir=resolved_db_dir,
         wechat_base_dir=resolved_base_dir,
@@ -429,4 +511,13 @@ def load_config(
         summary_default_tone=summary_default_tone,
         summary_default_template=summary_default_template,
         summary_timeout_seconds=summary_timeout_seconds,
+        media_export_dir=resolved_media_export,
+        audio_export_dir=resolved_audio_export,
+        image_aes_key=image_aes_key,
+        image_xor_key=image_xor_key,
+        send_api_url=send_api_url,
+        send_api_token=send_api_token,
+        send_allowed_targets=send_allowed_targets,
+        send_blocked_targets=send_blocked_targets,
+        send_timeout_seconds=send_timeout_seconds,
     )

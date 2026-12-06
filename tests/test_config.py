@@ -413,3 +413,43 @@ def test_config_example_json_completeness():
     assert data["summary_api_key"] is None or data["summary_api_key"] == ""
     assert data["wxid"] == ""
     assert not any("/Users/" in str(v) for v in data.values() if isinstance(v, str))
+
+
+def test_config_media_and_send_env_precedence_and_redaction(tmp_path: Path, monkeypatch):
+    """New media/send settings load from env/JSON and never leak secrets in to_dict()."""
+    db_dir = tmp_path / "wxid_test" / "db_storage"
+    db_dir.mkdir(parents=True)
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "db_dir": str(db_dir),
+                "image_aes_key": "00112233445566778899aabbccddeeff",
+                "image_xor_key": "0xe5",
+                "send_api_url": "http://127.0.0.1:18080/send_private_msg",
+                "send_api_token": "secret-send-token",
+                "send_allowed_targets": ["filehelper"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("WECHAT_MEDIA_EXPORT_DIR", str(tmp_path / "custom_media"))
+    monkeypatch.setenv("WECHAT_AUDIO_EXPORT_DIR", str(tmp_path / "custom_audio"))
+    monkeypatch.setenv("WECHAT_SEND_BLOCKED_TARGETS", "wxid_bad1, wxid_bad2")
+
+    cfg = load_config(config_file=cfg_file)
+    assert cfg.media_export_dir == (tmp_path / "custom_media").resolve()
+    assert cfg.audio_export_dir == (tmp_path / "custom_audio").resolve()
+    assert cfg.image_xor_key == 0xE5
+    assert cfg.image_aes_key == "00112233445566778899aabbccddeeff"
+    assert cfg.send_api_url == "http://127.0.0.1:18080/send_private_msg"
+    assert cfg.send_api_token == "secret-send-token"
+    assert cfg.send_allowed_targets == ["filehelper"]
+    assert cfg.send_blocked_targets == ["wxid_bad1", "wxid_bad2"]
+
+    d = cfg.to_dict()
+    assert d["image_aes_key_configured"] is True
+    assert d["send_api_token_configured"] is True
+    assert "00112233445566778899aabbccddeeff" not in json.dumps(d)
+    assert "secret-send-token" not in json.dumps(d)

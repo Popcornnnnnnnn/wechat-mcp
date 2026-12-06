@@ -16,6 +16,9 @@ import json
 import logging
 import subprocess
 from typing import Protocol, Sequence, runtime_checkable
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest, SendResult
 
@@ -94,3 +97,73 @@ class CommandTransport:
         if state not in _VALID_STATES:
             return SendResult(DeliveryState.FAILED, f"invalid transport state {state!r}")
         return SendResult(DeliveryState(state), str(data.get("detail", ""))[:500])
+
+
+class HttpSendTransport:
+    """Optional HTTP adapter (e.g. OneBot-compatible ``POST /send_private_msg``).
+
+    Enforces target allowlists/blocklists and strict JSON status verification
+    before claiming ``sent``. Never hardcodes credentials or endpoints.
+    """
+
+    def __init__(
+        self,
+        api_url: str,
+        token: str | None = None,
+        timeout: float = 15.0,
+        allowed_targets: Sequence[str] = (),
+        blocked_targets: Sequence[str] = (),
+    ):
+        parsed = urllib.parse.urlparse(api_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("api_url must be a valid http:// or https:// URL")
+        self.api_url = api_url
+        self.token = token or None
+        self.timeout = float(timeout)
+        self.allowed_targets = frozenset(t.strip() for t in allowed_targets if t and t.strip())
+        self.blocked_targets = frozenset(t.strip() for t in blocked_targets if t and t.strip())
+
+    def send(self, req: OutboundRequest) -> SendResult:
+        if req.target in self.blocked_targets:
+            return SendResult(DeliveryState.FAILED, "target is blocked")
+        if self.allowed_targets and req.target not in self.allowed_targets:
+            return SendResult(DeliveryState.FAILED, "target is not in allowed_targets")
+
+        payload = {
+            "user_id": req.target,
+            "message": [{"type": "text", "data": {"text": req.body}}],
+        }
+        request = urllib.request.Request(
+            self.api_url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+        )
+        request.add_header("Content-Type", "application/json")
+        if self.token:
+            request.add_header("Authorization", f"Bearer {self.token}")
+
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as error:
+            detail = error.read().decode("utf-8", errors="replace") if error.fp else str(error)
+            return SendResult(DeliveryState.FAILED, f"HTTP {error.code}: {detail.strip()[:400]}")
+        except Exception as error:
+            return SendResult(DeliveryState.FAILED, repr(error)[:500])
+
+        stripped = raw.strip()
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError:
+            return SendResult(
+                DeliveryState.FAILED, f"invalid JSON response from send adapter: {stripped[:200]}"
+            )
+
+        if not isinstance(data, dict):
+            return SendResult(DeliveryState.FAILED, f"unexpected response payload: {stripped[:200]}")
+
+        status_ok = str(data.get("status", "")).lower() == "ok"
+        retcode_ok = "retcode" not in data or data.get("retcode") == 0
+        if status_ok and retcode_ok:
+            return SendResult(DeliveryState.SENT, stripped[:500])
+        return SendResult(DeliveryState.FAILED, stripped[:500])

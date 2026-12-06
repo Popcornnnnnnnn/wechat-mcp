@@ -20,6 +20,7 @@ from wechat_mcp.reply.sources import (
 )
 from wechat_mcp.reply.transport import (
     CommandTransport,
+    HttpSendTransport,
     NoopTransport,
     SendTransport,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "ReaderPollSource",
     "message_from_row",
     "CommandTransport",
+    "HttpSendTransport",
     "NoopTransport",
     "SendTransport",
 ]

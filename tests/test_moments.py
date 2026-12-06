@@ -1,0 +1,139 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Tests for the decrypted Moments (朋友圈) reader."""
+from __future__ import annotations
+
+import sqlite3
+
+from wechat_mcp.db.moments import MomentsReader
+
+ROW = (
+    "<SnsDataItem><TimelineObject>"
+    "<id>42</id><username>wxid_alice</username><createTime>1700000000</createTime>"
+    "<contentDesc>hello moments</contentDesc>"
+    "<location latitude=\"0\" longitude=\"0\"/>"
+    "<ContentObject><type>7</type><mediaList><media>"
+    "<id>m1</id><type>2</type>"
+    "<thumb type=\"1\" token=\"TT\">http://example/thumb</thumb>"
+    "<url type=\"1\" md5=\"84b3348d5b91c55145be1733fec7a00c\" key=\"9582828648172248965\" token=\"UT\">http://example/full</url>"
+    "</media></mediaList></ContentObject>"
+    "</TimelineObject><LocalExtraInfo><tid>42</tid><nickname>Alice</nickname></LocalExtraInfo></SnsDataItem>"
+)
+
+
+def _make_db(tmp_path):
+    sns_dir = tmp_path / "sns"
+    sns_dir.mkdir(parents=True)
+    db = sns_dir / "sns.db"
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT)"
+    )
+    connection.execute(
+        "INSERT INTO SnsTimeLine(tid, user_name, content, pack_info_buf) VALUES (?,?,?,?)",
+        (42, "wxid_alice", ROW, ""),
+    )
+    connection.commit()
+    connection.close()
+    return tmp_path
+
+
+def test_moments_posts(tmp_path):
+    reader = MomentsReader(_make_db(tmp_path))
+    result = reader.posts(limit=10)
+    assert result["total"] == 1
+    post = result["posts"][0]
+    assert post["tid"] == 42
+    assert post["text"] == "hello moments"
+    assert post["nickname"] == "Alice"
+    assert post["media"][0]["type"] == "image"
+    assert post["media"][0]["url"] == "http://example/full"
+
+
+def test_moments_search_and_filter(tmp_path):
+    reader = MomentsReader(_make_db(tmp_path))
+    assert reader.search("moments")["matches"] == 1
+    assert reader.search("nope")["matches"] == 0
+    assert reader.search("alice")["matches"] == 1
+    assert reader.posts(user="wxid_alice")["total"] == 1
+    assert reader.posts(user="wxid_bob")["total"] == 0
+
+
+def test_moments_missing_db(tmp_path):
+    result = MomentsReader(tmp_path / "missing").posts(limit=5)
+    assert result["total"] == 0
+    assert result["posts"] == []
+
+
+def test_moments_media_metadata(tmp_path):
+    reader = MomentsReader(_make_db(tmp_path))
+    media = reader.posts(limit=1)["posts"][0]["media"][0]
+    assert media["id"] == "m1"
+    assert media["md5"] == "84b3348d5b91c55145be1733fec7a00c"
+
+
+def test_export_image_writes_jpeg(tmp_path, monkeypatch):
+    reader = MomentsReader(_make_db(tmp_path))
+    monkeypatch.setattr(
+        MomentsReader, "_fetch", staticmethod(lambda url, token=None, timeout=30: b"\xff\xd8\xff\xe0" + b"0" * 64)
+    )
+    result = reader.export_image(42, output_dir=tmp_path / "out")
+    assert result["status"] == "exported"
+    assert result["bytes"] > 0
+    assert (tmp_path / "out").is_dir()
+
+
+def test_export_image_decrypts_xor_payload(tmp_path, monkeypatch):
+    from wechat_mcp.db import sns_crypto
+
+    plain = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 4
+    encrypted = sns_crypto.decrypt(plain, 9582828648172248965)
+    reader = MomentsReader(_make_db(tmp_path))
+    monkeypatch.setattr(
+        MomentsReader, "_fetch", staticmethod(lambda url, token=None, timeout=30: encrypted)
+    )
+    result = reader.export_image(42, output_dir=tmp_path / "out")
+    assert result["status"] == "exported"
+    assert result["decrypted"] is True
+    assert result["format"] == "jpg"
+
+
+def test_export_image_reports_encrypted(tmp_path, monkeypatch):
+    reader = MomentsReader(_make_db(tmp_path))
+    monkeypatch.setattr(
+        MomentsReader, "_fetch", staticmethod(lambda url, token=None, timeout=30: b"\x00" * 128)
+    )
+    result = reader.export_image(42, output_dir=tmp_path / "out")
+    assert result["status"] == "encrypted"
+    assert "decrypted" in result["note"]
+
+
+def test_cache_media_missing_container(tmp_path):
+    reader = MomentsReader(tmp_path, container_dir=tmp_path / "nocontainer")
+    assert reader.cache_media() == []
+
+
+def test_export_image_sanitizes_media_id_and_sets_private_mode(tmp_path, monkeypatch):
+    reader = MomentsReader(_make_db(tmp_path))
+    monkeypatch.setattr(
+        MomentsReader, "_fetch", staticmethod(lambda url, token=None, timeout=30: b"\xff\xd8\xff\xe0" + b"0" * 64)
+    )
+    out_dir = tmp_path / "out"
+    result = reader.export_image(42, media_id="../../etc/passwd", output_dir=out_dir)
+    assert result["status"] == "exported"
+    exported = out_dir / "moment_42_m1.jpg"
+    assert exported.is_file()
+    assert (exported.stat().st_mode & 0o777) == 0o600
