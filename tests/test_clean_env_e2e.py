@@ -184,6 +184,8 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
 
         health = _call_tool(3, "wechat_core_health", {})
         assert health["db_available"] is True
+        assert health["demo_mode"] is True
+        assert health["send_scope"] == "disabled"
 
         sessions = _call_tool(4, "wechat_core_sessions", {"limit": 10})
         assert len(sessions["sessions"]) >= 3
@@ -196,7 +198,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
             "wechat_core_image_derive",
             {"resource_id": "default", "session": "wxid_alice", "source_server_id": "5001"},
         )
-        assert img["format"] == "JPEG"
+        assert img["format"] == "PNG"
         assert img["source_container"] == "dat_v2"
         assert Path(img["image_path"]).is_file()
 

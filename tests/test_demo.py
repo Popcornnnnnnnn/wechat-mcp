@@ -58,9 +58,10 @@ def test_demo_workspace_populates_full_end_to_end_synthetic_data(tmp_path: Path)
         keys_file=ws.config.keys_file,
     )
     img_res = mgr.derive_image("default", "wxid_alice", "5001")
-    assert img_res["format"] == "JPEG"
+    assert img_res["format"] == "PNG"
     assert img_res["source_container"] == "dat_v2"
-    assert Path(img_res["image_path"]).is_file()
+    img_bytes = Path(img_res["image_path"]).read_bytes()
+    assert img_bytes.startswith(b"\x89PNG\r\n\x1a\n")
 
     if media_crypto.pilk is not None:
         aud_res = mgr.derive_audio("default", "wxid_alice", "5002")
@@ -118,3 +119,72 @@ def test_demo_clean_refuses_non_demo_dir_and_cli_lifecycle(tmp_path: Path):
     assert res_clean.exit_code == 0
     assert json.loads(res_clean.output)["removed"] is True
     assert not target.exists()
+
+
+def test_demo_reset_marker_guard_reseed_and_send_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """--reset and --clean refuse unmarked/symlink dirs; marker loss reseeds cleanly; demo_mode blocks send env."""
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    # 1. --reset refuses an arbitrary directory lacking .demo-ready.json
+    unrelated = tmp_path / "important_user_data"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("precious", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        create_demo_workspace(unrelated, force=True)
+    assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "precious"
+
+    res_cli_reset = CliRunner().invoke(main, ["demo", "--dir", str(unrelated), "--reset"])
+    assert res_cli_reset.exit_code != 0
+    assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "precious"
+
+    # 2. Even default_demo_dir() requires .demo-ready.json for clean_demo_workspace, and symlinks are refused
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    unmarked_default = fake_home / ".local" / "share" / "wechat-mcp" / "demo"
+    unmarked_default.mkdir(parents=True)
+    (unmarked_default / "note.txt").write_text("keep", encoding="utf-8")
+    with pytest.raises(ValueError):
+        clean_demo_workspace()
+    assert (unmarked_default / "note.txt").is_file()
+
+    symlink_demo = tmp_path / "link_demo"
+    symlink_demo.symlink_to(unrelated)
+    with pytest.raises(ValueError):
+        clean_demo_workspace(symlink_demo)
+    with pytest.raises(ValueError):
+        create_demo_workspace(symlink_demo, force=True)
+
+    # 3. Losing/corrupting .demo-ready.json recovers cleanly instead of crashing with table-already-exists
+    sandbox = tmp_path / "recoverable_demo"
+    create_demo_workspace(sandbox)
+    (sandbox / ".demo-ready.json").unlink()
+    reseeded = create_demo_workspace(sandbox)
+    assert (sandbox / ".demo-ready.json").is_file()
+    assert reseeded.decrypted_dir.is_dir()
+
+    # 4. demo_mode isolates send adapter and outbound ledger from real env vars
+    forbidden_ledger = tmp_path / "forbidden_outbound.sqlite"
+    monkeypatch.setenv("WECHAT_SEND_API", "http://127.0.0.1:59999/send_private_msg")
+    monkeypatch.setenv("WECHAT_SEND_TOKEN", "real-secret-token")
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(forbidden_ledger))
+
+    server = create_mcp_server(
+        reseeded.config,
+        reader=HistoryReader(reseeded.decrypted_dir),
+        demo_mode=True,
+    )
+    health = server.call_tool_sync("wechat_core_health", {})
+    assert health["demo_mode"] is True
+    assert health["send_scope"] == "disabled"
+    assert "send" not in health["capabilities"]
+
+    send_res = server.call_tool_sync(
+        "wechat_core_send_text",
+        {"body": "hello", "idempotency_key": "k-demo-1", "target": "wxid_alice"},
+    )
+    assert send_res["error_type"] == "DemoModeSendDisabled"
+    assert not forbidden_ledger.exists()

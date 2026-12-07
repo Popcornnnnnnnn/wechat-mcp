@@ -27,6 +27,7 @@ import struct
 import tempfile
 import time
 from typing import Any, Dict, List, Optional
+import zlib
 
 from Crypto.Cipher import AES
 
@@ -41,6 +42,16 @@ _DEMO_MARKER = ".demo-ready.json"
 _DEMO_UIN = "123456789"
 _DEMO_BASE_WXID = "wxid_test_self"
 _DEMO_ACCT_WXID = f"{_DEMO_BASE_WXID}_de30"
+_DEMO_SUBPATHS = (
+    "Documents",
+    "decrypted",
+    "decoded_images",
+    "decoded_audio",
+    "media_export",
+    "runtime",
+    "keys.json",
+    _DEMO_MARKER,
+)
 
 
 @dataclass
@@ -71,10 +82,19 @@ def _md5_table(username: str) -> str:
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
 
-def _make_demo_jpeg(width: int = 640, height: int = 480) -> bytes:
-    app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    sof0 = b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", height, width) + b"\x01\x11\x00"
-    return b"\xff\xd8" + app0 + sof0 + (b"\x44" * 1600) + b"\xff\xd9"
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _make_demo_png(width: int = 64, height: int = 64) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0
+        for x in range(width):
+            raw_rows.extend(((x * 4) & 0xFF, (y * 4) & 0xFF, 160))
+    idat = zlib.compress(bytes(raw_rows), level=0)
+    return b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", idat) + _png_chunk(b"IEND", b"")
 
 
 def _encode_demo_v2_dat(plain: bytes, uin: str, base_wxid: str, xor_size: int = 256) -> bytes:
@@ -83,12 +103,13 @@ def _encode_demo_v2_dat(plain: bytes, uin: str, base_wxid: str, xor_size: int = 
     xor_key = int(uin) & 0xFF
 
     aes_size = min(1024, len(plain))
+    actual_xor = min(xor_size, max(0, len(plain) - aes_size))
     head = plain[:aes_size]
     pad_len = 16 - (len(head) % 16)
     enc_head = AES.new(aes_key, AES.MODE_ECB).encrypt(head + bytes([pad_len]) * pad_len)
-    mid = plain[aes_size : len(plain) - xor_size]
-    enc_tail = bytes(b ^ xor_key for b in plain[len(plain) - xor_size :])
-    header = media_crypto.V2_MAGIC + struct.pack("<II", aes_size, xor_size) + b"\x01"
+    mid = plain[aes_size : len(plain) - actual_xor] if actual_xor else plain[aes_size:]
+    enc_tail = bytes(b ^ xor_key for b in plain[len(plain) - actual_xor :]) if actual_xor else b""
+    header = media_crypto.V2_MAGIC + struct.pack("<II", aes_size, actual_xor) + b"\x01"
     return header + enc_head + mid + enc_tail
 
 
@@ -129,6 +150,22 @@ def _build_demo_config(base: Path) -> Config:
     )
 
 
+def _unlink_sqlite_with_sidecars(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        p = db_path if not suffix else db_path.with_name(db_path.name + suffix)
+        if p.exists() or p.is_symlink():
+            p.unlink()
+
+
+def _remove_demo_subpaths(base: Path) -> None:
+    for rel in _DEMO_SUBPATHS:
+        target = base / rel
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
+            shutil.rmtree(target)
+
+
 def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
     docs_root = base / "Documents"
     kv_dir = docs_root / "app_data" / "net" / "kvcomm"
@@ -156,6 +193,19 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
     ):
         _mkdir_private(d)
 
+    for rel_db in (
+        "contact/contact.db",
+        "session/session.db",
+        "message/message_0.db",
+        "hardlink/hardlink.db",
+        "message/media_0.db",
+        "favorite/favorite.db",
+        "sns/sns.db",
+        "recall-archive.sqlite",
+        "multimodal-index.sqlite",
+    ):
+        _unlink_sqlite_with_sidecars(dec_dir / rel_db)
+
     # Plant kvcomm statistic file so offline V2 DAT derivation resolves and verifies naturally
     stat_file = kv_dir / f"key_{_DEMO_UIN}_0.statistic"
     stat_file.write_bytes(b"\x00")
@@ -167,14 +217,14 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
     session_group = "demo_team@chatroom"
     sessions = [session_alice, session_group, session_bob]
 
-    # 1. Plant V2 encrypted image in account container
+    # 1. Plant V2 encrypted PNG image in account container
     chat_md5 = hashlib.md5(session_alice.encode("utf-8")).hexdigest()
     ym = "2026-12"
     img_dir = acct_dir / "msg" / "attach" / chat_md5 / ym / "Img"
     _mkdir_private(img_dir)
 
-    plain_jpg = _make_demo_jpeg(640, 480)
-    v2_bytes = _encode_demo_v2_dat(plain_jpg, _DEMO_UIN, _DEMO_BASE_WXID)
+    plain_png = _make_demo_png(64, 64)
+    v2_bytes = _encode_demo_v2_dat(plain_png, _DEMO_UIN, _DEMO_BASE_WXID)
     img_md5 = hashlib.md5(v2_bytes).hexdigest()
     dat_path = img_dir / f"{img_md5}_h.dat"
     dat_path.write_bytes(v2_bytes)
@@ -411,11 +461,16 @@ def create_demo_workspace(
     force: bool = False,
 ) -> DemoWorkspace:
     """Create or reuse an isolated synthetic WeChat sandbox under *root_dir*."""
-    base = Path(root_dir).expanduser().resolve() if root_dir else default_demo_dir().resolve()
+    raw_base = Path(root_dir).expanduser() if root_dir else default_demo_dir()
+    if raw_base.is_symlink():
+        raise ValueError(f"Refusing to use symlinked demo directory: {raw_base}")
+    base = raw_base.resolve()
     marker_path = base / _DEMO_MARKER
 
     if force and base.exists():
-        shutil.rmtree(base)
+        if not marker_path.is_file():
+            raise ValueError(f"Refusing to reset non-demo directory without {_DEMO_MARKER}: {base}")
+        _remove_demo_subpaths(base)
 
     cfg = _build_demo_config(base)
     if marker_path.is_file() and cfg.decrypted_dir.is_dir():
@@ -468,11 +523,16 @@ def create_demo_workspace(
 
 def clean_demo_workspace(root_dir: Optional[Path | str] = None) -> bool:
     """Safely remove a created demo sandbox without touching unrelated folders."""
-    base = Path(root_dir).expanduser().resolve() if root_dir else default_demo_dir().resolve()
-    if not base.exists():
+    raw_base = Path(root_dir).expanduser() if root_dir else default_demo_dir()
+    if raw_base.is_symlink():
+        raise ValueError(f"Refusing to remove symlinked directory: {raw_base}")
+    if not raw_base.exists():
         return False
+    base = raw_base.resolve()
     marker = base / _DEMO_MARKER
-    if not marker.is_file() and base != default_demo_dir().resolve():
+    if not marker.is_file():
         raise ValueError(f"Refusing to remove directory without {_DEMO_MARKER}: {base}")
-    shutil.rmtree(base)
+    _remove_demo_subpaths(base)
+    if base.exists() and not any(base.iterdir()):
+        base.rmdir()
     return True

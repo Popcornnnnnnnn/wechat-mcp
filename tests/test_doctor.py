@@ -260,3 +260,11 @@ def test_doctor_invalid_config_and_offline_keys_without_keys_json(
     rep_typed_bad = run_doctor(config_file=str(typed_bad_cfg), wechat_app_path=tmp_path / "NoApp.app")
     assert rep_typed_bad["overall"] == "fail"
     assert {c["id"]: c for c in rep_typed_bad["checks"]}["config_file"]["status"] == "fail"
+
+    # Default ~/.config/wechat-mcp/config.json with invalid types also fails cleanly when --config is omitted
+    default_cfg_dir = home / ".config" / "wechat-mcp"
+    default_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (default_cfg_dir / "config.json").write_text(json.dumps({"keys_file": 999}), encoding="utf-8")
+    rep_default_bad = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
+    assert rep_default_bad["overall"] == "fail"
+    assert {c["id"]: c for c in rep_default_bad["checks"]}["config_file"]["status"] == "fail"

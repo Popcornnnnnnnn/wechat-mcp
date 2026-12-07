@@ -146,3 +146,27 @@ def test_setup_cli_print_write_and_overview(tmp_path: Path, monkeypatch: pytest.
     )
     assert len(steps) == 1
     assert "ready" in steps[0].lower()
+
+    # Partial failure numbers steps sequentially starting at 1
+    partial_steps = build_onboarding_steps(
+        {
+            "checks": [
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "keys_file", "status": "ok"},
+                {"id": "decrypted_snapshots", "status": "warn"},
+            ]
+        }
+    )
+    assert partial_steps[0].startswith("1. ")
+
+    # Antigravity resolves to ~/.gemini/config/mcp_config.json
+    from wechat_mcp.setup_wizard import default_client_config_path
+
+    assert default_client_config_path("antigravity", home=tmp_path) == tmp_path / ".gemini/config/mcp_config.json"
+
+    # Refusing invalid mcpServers type does not create a stray .bak file
+    bad_servers = tmp_path / "bad_servers.json"
+    bad_servers.write_text(json.dumps({"mcpServers": ["not-a-dict"]}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        write_client_config("cursor", config_path=bad_servers, command="/opt/homebrew/bin/wechat-mcp")
+    assert not (tmp_path / "bad_servers.json.bak").exists()

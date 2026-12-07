@@ -100,6 +100,8 @@ def create_mcp_server(
     core_only: bool = False,
     outbound_ledger: Optional[OutboundLedger] = None,
     media_manager: Optional[MediaManager] = None,
+    *,
+    demo_mode: bool = False,
 ) -> FastMCP:
     """Create and configure the FastMCP server (40 tools by default, or 30 when core_only=True)."""
     server = FastMCP("wechat")
@@ -155,9 +157,11 @@ def create_mcp_server(
     def _get_outbound_ledger(create: bool = False) -> Optional[OutboundLedger]:
         if ledger_cache["instance"] is not None:
             return ledger_cache["instance"]
-        env_override = os.environ.get("WECHAT_SEND_LEDGER")
+        env_override = None if demo_mode else os.environ.get("WECHAT_SEND_LEDGER")
         if env_override:
             path = Path(env_override).expanduser().resolve()
+        elif demo_mode and config is not None and config.runtime_dir is not None:
+            path = (Path(config.runtime_dir) / "outbound.sqlite").resolve()
         elif config is not None:
             path = resolve_outbound_ledger_path(config=config)
         elif recall_dir is not None:
@@ -196,7 +200,7 @@ def create_mcp_server(
                 or (contact_db is not None and contact_db.exists())
                 or (session_db is not None and session_db.exists())
             )
-            send_cfg = SendAdapterConfig.from_env_and_config(config)
+            send_cfg = SendAdapterConfig() if demo_mode else SendAdapterConfig.from_env_and_config(config)
             caps = ["history", "events"]
             if moments_reader.db_path.is_file():
                 caps.append("moments")
@@ -225,7 +229,7 @@ def create_mcp_server(
             else:
                 queue_info = {"paused": False, "pending": 0}
 
-            return {
+            payload = {
                 "schema": "wechat.core.v1",
                 "status": "ok",
                 "service": "running",
@@ -236,6 +240,9 @@ def create_mcp_server(
                 "capabilities": caps,
                 "queue": queue_info,
             }
+            if demo_mode:
+                payload["demo_mode"] = True
+            return payload
         return safe(_impl)
 
     @server.tool()
@@ -770,6 +777,11 @@ def create_mcp_server(
         body: str, idempotency_key: str, target: str
     ) -> dict:
         """Send one text to a resolved session via the configured send adapter; same key never sends twice."""
+        if demo_mode:
+            return safe_error(
+                PermissionError("Outbound messaging is disabled in demo mode."),
+                error_type="DemoModeSendDisabled",
+            )
         def _impl() -> dict:
             return _send_text(
                 target=target,

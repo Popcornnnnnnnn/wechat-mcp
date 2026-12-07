@@ -49,7 +49,7 @@ def default_client_config_path(client: str, home: Optional[Path] = None) -> Opti
     if client == "cursor":
         return user_home / ".cursor/mcp.json"
     if client == "antigravity":
-        return user_home / ".config/gemini/mcp_config.json"
+        return user_home / ".gemini/config/mcp_config.json"
     if client == "codex":
         return user_home / ".codex/config.toml"
     return None
@@ -84,6 +84,7 @@ def build_client_snippet(
     demo: bool = False,
     core_only: bool = False,
     demo_dir: Optional[str] = None,
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Generate a ready-to-use MCP configuration snippet for *client*."""
     if client not in SUPPORTED_CLIENTS:
@@ -99,7 +100,7 @@ def build_client_snippet(
         if demo_dir:
             args.extend(["--demo-dir", str(demo_dir)])
 
-    cfg_path = default_client_config_path(client)
+    cfg_path = default_client_config_path(client, home=home)
     entry = {"command": exe, "args": args}
 
     if client in _WRITABLE_JSON_CLIENTS:
@@ -149,6 +150,7 @@ def write_client_config(
         demo=demo,
         core_only=core_only,
         demo_dir=demo_dir,
+        home=home,
     )
     target = (
         Path(config_path).expanduser().resolve()
@@ -159,6 +161,7 @@ def write_client_config(
 
     data: Dict[str, Any] = {}
     backup_path: Optional[Path] = None
+    raw_text: Optional[str] = None
     if target.exists():
         if not target.is_file():
             raise ValueError(f"Refusing to overwrite non-file path: {target}")
@@ -170,9 +173,6 @@ def write_client_config(
         if not isinstance(loaded, dict):
             raise ValueError(f"Refusing to overwrite non-object JSON config: {target}")
         data = loaded
-        backup_path = target.with_name(target.name + ".bak")
-        with private_output(backup_path, "w") as bak:
-            bak.write(raw_text)
 
     servers = data.get("mcpServers")
     if servers is None:
@@ -180,6 +180,11 @@ def write_client_config(
         data["mcpServers"] = servers
     elif not isinstance(servers, dict):
         raise ValueError(f"Refusing to overwrite config where `mcpServers` is not a JSON object: {target}")
+
+    if raw_text is not None:
+        backup_path = target.with_name(target.name + ".bak")
+        with private_output(backup_path, "w") as bak:
+            bak.write(raw_text)
 
     servers[info["server_name"]] = info["entry"]
     with private_output(target, "w") as out:
@@ -198,36 +203,36 @@ def write_client_config(
 def build_onboarding_steps(doctor_report: Dict[str, Any]) -> List[str]:
     """Build an ordered, plain-English onboarding checklist from a `run_doctor()` report."""
     by_id = {c.get("id"): c for c in doctor_report.get("checks", [])}
-    steps: List[str] = []
+    raw_steps: List[str] = []
 
     fda = by_id.get("full_disk_access", {})
     if fda.get("status") in ("fail", "warn"):
-        steps.append(
-            "1. Grant Full Disk Access to your terminal/IDE in System Settings -> Privacy & Security -> Full Disk Access (and sign into WeChat 4.x once)."
+        raw_steps.append(
+            "Grant Full Disk Access to your terminal/IDE in System Settings -> Privacy & Security -> Full Disk Access (and sign into WeChat 4.x once)."
         )
 
     keys = by_id.get("keys_file", {})
     if keys.get("status") in ("fail", "warn"):
         sip = by_id.get("sip_and_lldb", {})
         if sip.get("status") == "ok":
-            steps.append(
-                "2. Extract database & V2 image keys while WeChat is open: `wechat-mcp keys`."
+            raw_steps.append(
+                "Extract database & V2 image keys while WeChat is open: `wechat-mcp keys`."
             )
         else:
-            steps.append(
-                "2. Extract database keys with WeChat open (`wechat-mcp keys` after enabling `sudo DevToolsSecurity -enable` + SIP debug relax, or `--image-keys-only` for offline V2 image keys)."
+            raw_steps.append(
+                "Extract database keys with WeChat open (`wechat-mcp keys` after enabling `sudo DevToolsSecurity -enable` + SIP debug relax, or `--image-keys-only` for offline V2 image keys)."
             )
 
     snaps = by_id.get("decrypted_snapshots", {})
     if snaps.get("status") in ("fail", "warn"):
-        steps.append("3. Decrypt and snapshot local WeChat history: `wechat-mcp sync`.")
+        raw_steps.append("Decrypt and snapshot local WeChat history: `wechat-mcp sync`.")
 
-    if steps:
-        steps.append(
+    if raw_steps:
+        numbered = [f"{idx}. {text}" for idx, text in enumerate(raw_steps, start=1)]
+        numbered.append(
             "Shortcut (30s zero-risk trial): run `wechat-mcp mcp --demo` or `wechat-mcp setup --client claude-desktop --demo --write` to test every tool on synthetic data first."
         )
-    else:
-        steps.append(
-            "All prerequisites look ready. Connect your AI client with `wechat-mcp setup --client <client> --write` (or `--print`)."
-        )
-    return steps
+        return numbered
+    return [
+        "All prerequisites look ready. Connect your AI client with `wechat-mcp setup --client <client> --write` (or `--print`)."
+    ]

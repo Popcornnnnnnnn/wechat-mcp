@@ -322,7 +322,12 @@ def mcp(
             f"Starting FastMCP DEMO server (synthetic data only) at {ws.root_dir}...",
             err=True,
         )
-        server = create_mcp_server(ws.config, reader=HistoryReader(ws.decrypted_dir), core_only=core_only)
+        server = create_mcp_server(
+            ws.config,
+            reader=HistoryReader(ws.decrypted_dir),
+            core_only=core_only,
+            demo_mode=True,
+        )
     else:
         config_file = _resolve_config_path(ctx, config)
         cfg = None
@@ -979,7 +984,10 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
             click.echo(f"Demo sandbox not present at {target}")
         return
 
-    ws = create_demo_workspace(demo_dir, force=reset)
+    try:
+        ws = create_demo_workspace(demo_dir, force=reset)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
     payload = {
         "schema": "wechat.core.demo.v1",
         "root_dir": str(ws.root_dir),

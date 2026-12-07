@@ -579,13 +579,21 @@ def run_doctor(
     """Run all read-only environment, permission, key, and decoder checks."""
     home = get_user_home()
     explicit_cfg = config_file or os.environ.get("WECHAT_CONFIG_FILE")
+    default_cfg = home / ".config/wechat-mcp/config.json"
     pre_checks: List[Dict[str, Any]] = []
     json_cfg: Dict[str, Any] = {}
     config_invalid = False
 
+    target_cfg_path: Optional[Path] = None
+    require_exists = False
     if explicit_cfg:
-        cfg_path = Path(explicit_cfg).expanduser()
-        if not cfg_path.is_file():
+        target_cfg_path = Path(explicit_cfg).expanduser()
+        require_exists = True
+    elif default_cfg.is_file():
+        target_cfg_path = default_cfg
+
+    if target_cfg_path is not None:
+        if require_exists and not target_cfg_path.is_file():
             pre_checks.append(
                 _make_check(
                     "config_file",
@@ -597,9 +605,9 @@ def run_doctor(
                 )
             )
             config_invalid = True
-        else:
+        elif target_cfg_path.is_file():
             try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                loaded = json.loads(target_cfg_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     json_cfg = loaded
                     bad_fields = [
@@ -625,8 +633,8 @@ def run_doctor(
                             "config_file",
                             "Config File",
                             "fail",
-                            "Specified config file is not a JSON object",
-                            hint="Fix the config JSON object or omit --config to use defaults.",
+                            "Config file is not a JSON object",
+                            hint="Fix the config JSON object or remove the invalid config file.",
                             details={"exists": True, "parse_ok": False},
                         )
                     )
@@ -637,8 +645,8 @@ def run_doctor(
                         "config_file",
                         "Config File",
                         "fail",
-                        "Specified config file could not be read or parsed as JSON",
-                        hint="Fix the config file syntax/permissions or omit --config.",
+                        "Config file could not be read or parsed as JSON",
+                        hint="Fix the config file syntax/permissions or remove the invalid config file.",
                         details={"exists": True, "parse_ok": False},
                     )
                 )
