@@ -26,7 +26,9 @@ Supports:
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
+import stat
 import struct
 import tempfile
 from typing import Any, Dict, Optional, Tuple, Union
@@ -48,6 +50,9 @@ V1_AES_KEY = b"cfcd208495d565ef"
 
 MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MiB safety limit for image decode
 MAX_AUDIO_BYTES = 10 * 1024 * 1024  # 10 MiB safety limit for SILK decode
+MAX_PCM_BYTES = 64 * 1024 * 1024  # 64 MiB safety limit for decoded PCM output
+_MIN_SAMPLE_RATE = 8000
+_MAX_SAMPLE_RATE = 192000
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND = b"\x49\x45\x4e\x44\xae\x42\x60\x82"
@@ -114,7 +119,10 @@ def parse_aes_key(key: Optional[Union[str, bytes]]) -> Optional[bytes]:
     if not text:
         return None
     if len(text) == 16:
-        return text.encode("latin-1")
+        try:
+            return text.encode("latin-1")
+        except UnicodeEncodeError as exc:
+            raise MediaDecodeError("Invalid characters in image AES key") from exc
     if len(text) == 32:
         try:
             return bytes.fromhex(text)
@@ -169,11 +177,16 @@ def detect_tail_xor_key(tail: bytes, plain_head: bytes = b"") -> Optional[int]:
     return None
 
 
+_XOR_TABLES: Tuple[bytes, ...] = tuple(
+    bytes(b ^ k for b in range(256)) for k in range(256)
+)
+
+
 def _xor_bytes(data: bytes, key: int) -> bytes:
     k = key & 0xFF
     if k == 0:
         return data
-    return bytes(b ^ k for b in data)
+    return data.translate(_XOR_TABLES[k])
 
 
 def _unpad_pkcs7(block: bytes, expected_len: int) -> bytes:
@@ -342,9 +355,14 @@ def decode_silk_to_wav(
             "SILK decoder (pilk) is not installed; install optional dependency wechat-mcp[media]"
         )
 
-    rate = int(sample_rate)
-    if rate <= 0:
-        raise ValueError("sample_rate must be positive")
+    if isinstance(sample_rate, bool):
+        raise ValueError("sample_rate must be an integer between 8000 and 192000")
+    try:
+        rate = int(sample_rate)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sample_rate must be an integer between 8000 and 192000") from exc
+    if not (_MIN_SAMPLE_RATE <= rate <= _MAX_SAMPLE_RATE):
+        raise ValueError("sample_rate must be between 8000 and 192000 Hz")
 
     with tempfile.TemporaryDirectory(prefix="wechat-silk-") as tmpdir:
         tmp_dir = Path(tmpdir)
@@ -357,27 +375,53 @@ def decode_silk_to_wav(
         except Exception as exc:
             raise MediaDecodeError(f"Failed decoding SILK stream: {exc}") from exc
 
-        pcm_data = pcm_file.read_bytes() if pcm_file.is_file() else b""
-        if not pcm_data:
+        if not pcm_file.is_file() or pcm_file.is_symlink():
             raise MediaDecodeError("SILK decoder produced empty PCM output")
+        pcm_size = pcm_file.stat().st_size
+        if pcm_size <= 0:
+            raise MediaDecodeError("SILK decoder produced empty PCM output")
+        if pcm_size > MAX_PCM_BYTES:
+            raise MediaDecodeError("Decoded PCM payload exceeds maximum allowed size")
 
-        tmp_wav = tmp_dir / "output.wav"
-        with wave.open(str(tmp_wav), "wb") as wav_writer:
-            wav_writer.setnchannels(1)
-            wav_writer.setsampwidth(2)
-            wav_writer.setframerate(rate)
-            wav_writer.writeframes(pcm_data)
+        usable_pcm = pcm_size - (pcm_size % 2)
+        if usable_pcm <= 0:
+            raise MediaDecodeError("SILK decoder produced truncated PCM frame")
 
-        wav_bytes = tmp_wav.read_bytes()
         with private_output(output_wav, "wb") as out_fh:
-            out_fh.write(wav_bytes)
+            with wave.open(out_fh, "wb") as wav_writer:
+                wav_writer.setnchannels(1)
+                wav_writer.setsampwidth(2)
+                wav_writer.setframerate(rate)
+                remaining = usable_pcm
+                with pcm_file.open("rb") as pcm_fh:
+                    while remaining > 0:
+                        chunk = pcm_fh.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        wav_writer.writeframesraw(chunk)
+                        remaining -= len(chunk)
 
-    nframes = len(pcm_data) // 2
+    fd = os.open(output_wav, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise MediaDecodeError("WAV output is not a regular file")
+        wav_size = st.st_size
+        digest = hashlib.sha256()
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+
+    nframes = usable_pcm // 2
     duration_ms = int(round(nframes * 1000.0 / rate))
     return {
         "wav_path": str(output_wav),
         "duration_ms": duration_ms,
         "sample_rate": rate,
-        "size": len(wav_bytes),
-        "sha256": hashlib.sha256(wav_bytes).hexdigest(),
+        "size": wav_size,
+        "sha256": digest.hexdigest(),
     }

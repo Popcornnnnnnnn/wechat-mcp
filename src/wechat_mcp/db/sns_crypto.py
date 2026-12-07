@@ -143,12 +143,22 @@ def keystream(seed: int, length: int) -> bytes:
 
 def decrypt(data: bytes, key: int | str, *, video: bool = False) -> bytes:
     """XOR ``data`` with WeChat's ISAAC-64 keystream."""
+    if isinstance(key, bool) or key is None:
+        raise ValueError("Invalid ISAAC-64 seed key")
+    try:
+        seed = int(key)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid ISAAC-64 seed key") from exc
+    if not data:
+        return b""
     limit = min(len(data), VIDEO_ENCRYPTED_BYTES) if video else len(data)
-    stream = keystream(int(key), limit)
-    out = bytearray(data)
-    for i in range(limit):
-        out[i] ^= stream[i]
-    return bytes(out)
+    stream = keystream(seed, limit)
+    xored = (
+        int.from_bytes(data[:limit], "little") ^ int.from_bytes(stream, "little")
+    ).to_bytes(limit, "little")
+    if limit == len(data):
+        return xored
+    return xored + data[limit:]
 
 
 def sniff_image(data: bytes) -> str | None:

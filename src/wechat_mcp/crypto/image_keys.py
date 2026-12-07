@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 from typing import Any, Dict, List, Optional, Sequence, Union
 
@@ -34,9 +36,40 @@ from wechat_mcp.db.media_crypto import (
     sniff_plain_image_format,
 )
 
-_KVCOMM_UIN_RE = re.compile(r"^key_(-?\d+)_.*\.statistic$")
+_KVCOMM_UIN_RE = re.compile(r"^key_(-?[0-9]{1,12})_.*\.statistic$")
+_ASCII_INT_RE = re.compile(r"^-?[0-9]{1,12}$")
 _WXID_HASH_SUFFIX_RE = re.compile(r"^(.+)_[0-9a-fA-F]{4}$")
 _MAX_SAMPLE_BYTES = 4 * 1024 * 1024
+_UIN_MIN = -0x80000000
+_UIN_MAX = 0xFFFFFFFF
+
+
+def _in_uin_bounds(val: int) -> bool:
+    return _UIN_MIN <= val <= _UIN_MAX
+
+
+def _sanitize_uins(uins: Sequence[Any], max_items: int = 128) -> List[str]:
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for raw in uins:
+        if len(cleaned) >= max_items:
+            break
+        if raw is None or isinstance(raw, bool):
+            continue
+        s = str(raw).strip()
+        if not _ASCII_INT_RE.fullmatch(s):
+            continue
+        try:
+            val = int(s)
+        except ValueError:
+            continue
+        if not _in_uin_bounds(val):
+            continue
+        norm = str(val)
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return cleaned
 
 
 def verify_v2_image_aes_key(dat_bytes: bytes, aes_key: Union[str, bytes]) -> bool:
@@ -73,7 +106,7 @@ def verify_v2_image_aes_key(dat_bytes: bytes, aes_key: Union[str, bytes]) -> boo
 
 def _extract_v2_tail_xor(dat_bytes: bytes, aes_key: Union[str, bytes]) -> Optional[int]:
     """Try inferring the V2 tail XOR byte from one sample once the AES key is known."""
-    if len(dat_bytes) < 15 or not dat_bytes.startswith(V2_MAGIC):
+    if not dat_bytes or len(dat_bytes) < 15 or len(dat_bytes) > MAX_MEDIA_BYTES or not dat_bytes.startswith(V2_MAGIC):
         return None
     aes_size, xor_size = struct.unpack("<II", dat_bytes[6:14])
     if aes_size <= 0 or xor_size <= 0:
@@ -101,11 +134,25 @@ def collect_v2_dat_samples(
     max_dirs: int = 200,
 ) -> List[bytes]:
     """Bounded read-only scan for local V2 DAT image files without following symlinks."""
+    if max_samples <= 0 or max_scan <= 0 or max_dirs <= 0:
+        return []
     base = Path(wechat_base_dir)
-    search_root = base / "msg" / "attach"
-    if not search_root.is_dir():
+    if base.is_symlink() or not base.is_dir():
+        return []
+
+    msg_dir = base / "msg"
+    attach_dir = msg_dir / "attach"
+    if msg_dir.is_symlink() or attach_dir.is_symlink():
+        return []
+
+    if attach_dir.exists():
+        if not attach_dir.is_dir():
+            return []
+        search_root = attach_dir
+    else:
         search_root = base
-    if not search_root.is_dir():
+
+    if search_root.is_symlink() or not search_root.is_dir():
         return []
 
     samples: List[bytes] = []
@@ -126,15 +173,30 @@ def collect_v2_dat_samples(
             if fp.is_symlink():
                 continue
             try:
-                sz = fp.stat().st_size
-                if sz < 128 or sz > _MAX_SAMPLE_BYTES:
-                    continue
-                with fp.open("rb") as fh:
-                    head = fh.read(len(V2_MAGIC))
-                    if head != V2_MAGIC:
+                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                fh = os.fdopen(fd, "rb")
+            except Exception:
+                os.close(fd)
+                continue
+            except BaseException:
+                os.close(fd)
+                raise
+            try:
+                with fh:
+                    info = os.fstat(fh.fileno())
+                    if not stat.S_ISREG(info.st_mode):
                         continue
-                    fh.seek(0)
-                    samples.append(fh.read())
+                    if info.st_size < 128 or info.st_size > _MAX_SAMPLE_BYTES:
+                        continue
+                    buf = fh.read(_MAX_SAMPLE_BYTES + 1)
+                    if len(buf) < 128 or len(buf) > _MAX_SAMPLE_BYTES:
+                        continue
+                    if not buf.startswith(V2_MAGIC):
+                        continue
+                    samples.append(buf)
                 if len(samples) >= max_samples:
                     return samples
             except OSError:
@@ -142,45 +204,66 @@ def collect_v2_dat_samples(
     return samples
 
 
-def discover_kvcomm_uins(wechat_base_dir: Path) -> List[str]:
+def discover_kvcomm_uins(
+    wechat_base_dir: Path,
+    max_dirs: int = 200,
+    max_files: int = 2000,
+) -> List[str]:
     """Collect candidate account uin integers from WeChat kvcomm statistic filenames."""
     base = Path(wechat_base_dir)
+    if base.is_symlink() or not base.is_dir():
+        return []
+
     search_roots: List[Path] = []
-    if base.parent.name == "xwechat_files":
+    if base.parent.name == "xwechat_files" and not base.parent.is_symlink():
         docs_dir = base.parent.parent
-        for rel in ("app_data/net/kvcomm", "app_data/kvcomm", "ilink/kvcomm"):
-            cand = docs_dir / rel
-            if cand.is_dir():
-                search_roots.append(cand)
+        if not docs_dir.is_symlink():
+            for rel in ("app_data/net/kvcomm", "app_data/kvcomm", "ilink/kvcomm"):
+                cand = docs_dir / rel
+                if not cand.is_symlink() and cand.is_dir():
+                    search_roots.append(cand)
     for extra in (base / "kvcomm", base.parent / "all_users" / "kvcomm"):
-        if extra.is_dir() and extra not in search_roots:
+        if not extra.is_symlink() and extra.is_dir() and extra not in search_roots:
             search_roots.append(extra)
 
     raw_uins: List[str] = []
     seen: set[str] = set()
+    dirs_visited = 0
+    files_visited = 0
     for root in search_roots:
         try:
-            for dirpath, _dirs, files in os.walk(root, followlinks=False):
+            for dirpath, dirs, files in os.walk(root, followlinks=False):
+                dirs_visited += 1
+                if dirs_visited > max_dirs:
+                    return raw_uins
+                dirs[:] = sorted(d for d in dirs if not (Path(dirpath) / d).is_symlink())
                 for name in sorted(files):
+                    files_visited += 1
+                    if files_visited > max_files:
+                        return raw_uins
+                    if (Path(dirpath) / name).is_symlink():
+                        continue
                     m = _KVCOMM_UIN_RE.match(name)
                     if not m:
                         continue
                     u = m.group(1)
+                    try:
+                        val = int(u)
+                    except ValueError:
+                        continue
+                    if not _in_uin_bounds(val):
+                        continue
                     if u not in seen:
                         seen.add(u)
                         raw_uins.append(u)
-                    try:
-                        val = int(u)
-                        alt: Optional[str] = None
-                        if val >= 0x80000000:
-                            alt = str(val - 0x100000000)
-                        elif val < 0:
-                            alt = str(val + 0x100000000)
-                        if alt and alt not in seen:
-                            seen.add(alt)
-                            raw_uins.append(alt)
-                    except ValueError:
-                        pass
+                    alt: Optional[str] = None
+                    if val >= 0x80000000:
+                        alt = str(val - 0x100000000)
+                    elif val < 0:
+                        alt = str(val + 0x100000000)
+                    if alt and alt not in seen:
+                        seen.add(alt)
+                        raw_uins.append(alt)
         except OSError:
             continue
     return raw_uins
@@ -223,14 +306,14 @@ def derive_v2_image_keys(
     if wechat_base_dir is None:
         return None
     base = Path(wechat_base_dir).expanduser()
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
         return None
 
-    v2_samples = list(samples) if samples is not None else collect_v2_dat_samples(base)
+    v2_samples = list(itertools.islice(samples, 16)) if samples is not None else collect_v2_dat_samples(base)
     if not v2_samples:
         return None
 
-    cand_uins = list(uins) if uins is not None else discover_kvcomm_uins(base)
+    cand_uins = _sanitize_uins(uins) if uins is not None else discover_kvcomm_uins(base)
     if not cand_uins:
         return None
 

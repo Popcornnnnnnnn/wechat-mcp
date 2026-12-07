@@ -16,11 +16,13 @@
 """FastAPI REST query service hosted on port 8300 for local background intake scripts."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -35,10 +37,13 @@ from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
+from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.private_files import open_private_input, private_output
 from wechat_mcp.watcher.recall import RecallArchive
 
 logger = logging.getLogger("wechat_mcp.api.server")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def load_api_token(path: Path) -> str:
@@ -56,7 +61,7 @@ def load_api_token(path: Path) -> str:
             token = file.read(128).strip()
 
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
-        raise ValueError(f"Invalid REST API token file: {path}")
+        raise ValueError("Invalid REST API token file")
     return token
 
 
@@ -85,11 +90,12 @@ def create_api_app(
             os.environ.get("WECHAT_RUNTIME_DIR", default_runtime)
         ).expanduser()
         api_token = load_api_token(runtime_dir / "api-token")
-    if not api_token:
-        raise ValueError("A REST API token is required")
+    if not isinstance(api_token, str) or not api_token.strip():
+        raise ValueError("A non-empty REST API token is required")
 
     expected = api_token.encode("utf-8")
     bearer = HTTPBearer(auto_error=False)
+    sync_lock = threading.Lock()
 
     def require_token(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -103,10 +109,21 @@ def create_api_app(
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            shards = getattr(reader, "shards", None)
+            close_fn = getattr(shards, "close", None)
+            if callable(close_fn):
+                close_fn()
+
     app = FastAPI(
         title="WeChat MCP REST Service",
         version=__version__,
         dependencies=[Depends(require_token)],
+        lifespan=lifespan,
     )
 
     base_data_dir = Path(
@@ -126,7 +143,7 @@ def create_api_app(
         else (base_data_dir / "recall-archive.sqlite")
     )
     recall_archive = None
-    if recall_path.is_file():
+    if recall_path.is_file() and not recall_path.is_symlink():
         try:
             recall_archive = RecallArchive(base_data_dir, archive_path=recall_path, reader=reader)
         except Exception:
@@ -158,7 +175,7 @@ def create_api_app(
     @app.get("/api/chats")
     def get_chats(
         limit: int = Query(100, ge=1, le=1000),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> List[Dict[str, Any]]:
         """List active chat sessions sorted by last_timestamp descending."""
         return reader.list_chats(limit=limit, offset=offset)
@@ -166,11 +183,11 @@ def create_api_app(
     @app.get("/api/chats/{username}/messages")
     def get_chat_messages(
         username: str,
-        limit: int = 100,
-        offset: int = 0,
-        since_id: int = 0,
-        type_: Optional[int] = Query(None, alias="type"),
-        since_time: Optional[int] = None,
+        limit: int = Query(100, ge=_INT64_MIN, le=_INT64_MAX),
+        offset: int = Query(0, ge=_INT64_MIN, le=_INT64_MAX),
+        since_id: int = Query(0, ge=_INT64_MIN, le=_INT64_MAX),
+        type_: Optional[int] = Query(None, alias="type", ge=_INT64_MIN, le=_INT64_MAX),
+        since_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
     ) -> Dict[str, Any]:
         """Paged conversation message retrieval with optional since_id and type filter."""
         # Enforce memory bounds
@@ -215,7 +232,7 @@ def create_api_app(
     def favorites_endpoint(
         q: Optional[str] = Query(None),
         limit: int = Query(20, ge=1, le=500),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=_INT64_MAX),
         fav_type: Optional[str] = Query(None, alias="type"),
         tag: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
@@ -239,7 +256,7 @@ def create_api_app(
         kind: Optional[str] = Query(None),
         session: Optional[str] = Query(None),
         limit: int = Query(20, ge=1, le=200),
-        offset: int = Query(0, ge=0),
+        offset: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> Dict[str, Any]:
         """Search Favorites, OCR images, and Whisper voice transcripts in the FTS5 index."""
         return multimodal_index.search(
@@ -249,21 +266,23 @@ def create_api_app(
     @app.post("/api/sync")
     def post_sync() -> Dict[str, Any]:
         """Trigger database sync and return execution summary."""
-        logs = []
-        if config is not None:
-            try:
-                manager = SyncManager(config)
-                summary = manager.sync_all()
-                logs = [f"Synced {summary.synced}/{summary.total} databases"]
-            except Exception as e:
-                logger.error("Sync error: %s", e)
-                logs.append(f"Sync error: {e}")
+        with sync_lock:
+            logs = []
+            if config is not None:
+                try:
+                    manager = SyncManager(config)
+                    summary = manager.sync_all()
+                    logs = [f"Synced {summary.synced}/{summary.total} databases"]
+                except Exception as e:
+                    safe_err = redact_sensitive(str(e))
+                    logger.error("Sync error: %s", safe_err)
+                    logs.append(f"Sync error: {safe_err}")
 
-        reader.refresh()
-        return {
-            "status": "sync_completed",
-            "timestamp": int(time.time()),
-            "log": logs,
-        }
+            reader.refresh()
+            return {
+                "status": "sync_completed",
+                "timestamp": int(time.time()),
+                "log": logs,
+            }
 
     return app

@@ -16,8 +16,9 @@
 """WCDB message content decompression engine supporting zstandard, zlib, and bounded memory caps."""
 from __future__ import annotations
 
+import io
 import logging
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 import zlib
 
 try:
@@ -30,6 +31,7 @@ logger = logging.getLogger("wechat_mcp.db.decompress")
 # Magic byte signatures
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZLIB_MAGIC = b"\x78"
+_ZSTD_READ_CHUNK = 32 * 1024
 
 # Maximum allowed size for decompressed text (256 KB)
 MAX_CONTENT_BYTES: int = 256 * 1024
@@ -49,6 +51,113 @@ class ContentDecodeError(ValueError):
     pass
 
 
+def _drop_incomplete_utf8_tail(raw: bytes) -> bytes:
+    if not raw:
+        return raw
+    n = len(raw)
+    start = max(0, n - 4)
+    i = n - 1
+    while i >= start and (raw[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < start:
+        return raw
+    lead = raw[i]
+    if lead < 0x80:
+        return raw
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return raw
+    if n - i < expected:
+        return raw[:i]
+    return raw
+
+
+def truncate_utf8_bytes(value: str | bytes, max_bytes: int) -> str:
+    """Truncate text or UTF-8 bytes to at most *max_bytes* UTF-8 bytes safely."""
+    cap = max(1, int(max_bytes))
+    raw = value.encode("utf-8", errors="replace") if isinstance(value, str) else value
+    sliced = _drop_incomplete_utf8_tail(raw[:cap])
+    decoded = sliced.decode("utf-8", errors="replace")
+    while decoded and len(decoded.encode("utf-8")) > cap:
+        decoded = decoded[:-1]
+    return decoded
+
+
+def _decompress_zlib_bounded(payload: bytes, cap: int, wbits: int) -> Tuple[bytes, bool]:
+    dobj = zlib.decompressobj(wbits)
+    out = dobj.decompress(payload, cap + 1)
+    if len(out) > cap:
+        return out[:cap], True
+    tail = dobj.flush(cap + 1 - len(out))
+    out += tail
+    if len(out) > cap:
+        return out[:cap], True
+    if not dobj.eof:
+        raise zlib.error("Incomplete zlib/deflate stream")
+    return out, False
+
+
+def _decompress_zlib_with_fallback(payload: bytes, cap: int) -> Tuple[bytes, bool]:
+    try:
+        return _decompress_zlib_bounded(payload, cap, zlib.MAX_WBITS)
+    except Exception:
+        return _decompress_zlib_bounded(payload, cap, -15)
+
+
+def _validate_zstd_frames_bounded(
+    dctx: "zstandard.ZstdDecompressor", payload: bytes, cap: int
+) -> None:
+    remaining = payload
+    total = 0
+    slice_sz = 4096
+    while remaining:
+        dobj = dctx.decompressobj()
+        offset = 0
+        while offset < len(remaining):
+            chunk = remaining[offset : offset + slice_sz]
+            offset += len(chunk)
+            out = dobj.decompress(chunk)
+            total += len(out)
+            if total > cap:
+                raise ContentOverflowError("Decompressed zstd stream exceeds bounded cap")
+            if dobj.eof:
+                remaining = dobj.unused_data + remaining[offset:]
+                break
+        else:
+            if not dobj.eof:
+                raise zstandard.ZstdError("Incomplete zstandard frame")
+            remaining = dobj.unused_data
+        if remaining and not remaining.startswith(ZSTD_MAGIC):
+            raise zstandard.ZstdError("Unexpected trailing data after zstandard frame")
+
+
+def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
+    dctx = zstandard.ZstdDecompressor()
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    with dctx.stream_reader(io.BytesIO(payload), read_across_frames=True) as reader:
+        while True:
+            chunk = reader.read(min(_ZSTD_READ_CHUNK, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                truncated = True
+                break
+
+    if not truncated:
+        _validate_zstd_frames_bounded(dctx, payload, cap)
+        return b"".join(chunks), False
+    return b"".join(chunks)[:cap], True
+
+
 def decompress_content(
     content: Any,
     wc_ct: Optional[int] = None,
@@ -66,27 +175,23 @@ def decompress_content(
        c. Fallback to direct UTF-8 decode
     4. Safe fallback to [Decompression Failed] on corrupted data, or [Binary Data]
     """
+    cap = max(1, int(max_bytes))
+
     # 1. Check legacy compress_content column
     if compress_col:
         try:
-            decomp = zlib.decompress(compress_col)
-            if len(decomp) > max_bytes:
-                return decomp[:max_bytes].decode("utf-8", errors="replace") + "... [TRUNCATED]"
+            decomp, truncated = _decompress_zlib_with_fallback(compress_col, cap)
+            if truncated:
+                return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
             return decomp.decode("utf-8", errors="replace")
         except Exception:
-            try:
-                # Raw deflate fallback (-15)
-                decomp = zlib.decompress(compress_col, -15)
-                if len(decomp) > max_bytes:
-                    return decomp[:max_bytes].decode("utf-8", errors="replace") + "... [TRUNCATED]"
-                return decomp.decode("utf-8", errors="replace")
-            except Exception:
-                return "[Decompression Failed]"
+            return "[Decompression Failed]"
 
     # 2. String payload
     if isinstance(content, str):
-        if len(content.encode("utf-8", errors="replace")) > max_bytes:
-            return content[:max_bytes] + "... [TRUNCATED]"
+        encoded = content.encode("utf-8", errors="replace")
+        if len(encoded) > cap:
+            return truncate_utf8_bytes(encoded, cap) + "... [TRUNCATED]"
         return content
 
     # 3. None or empty
@@ -100,18 +205,9 @@ def decompress_content(
             if not zstandard:
                 return "[Decompression Failed]"
             try:
-                # Check declared frame size if available for decompression bomb protection
-                try:
-                    declared_size = zstandard.frame_content_size(content)
-                    if declared_size > max_bytes * 10:  # Suspicious compression bomb
-                        return "[Content Overflow]"
-                except Exception:
-                    pass
-
-                dctx = zstandard.ZstdDecompressor()
-                decomp = dctx.decompress(content, max_output_size=max_bytes + 1024)
-                if len(decomp) > max_bytes:
-                    return decomp[:max_bytes].decode("utf-8", errors="replace") + "... [TRUNCATED]"
+                decomp, truncated = _decompress_zstd_bounded(content, cap)
+                if truncated:
+                    return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
                 return decomp.decode("utf-8", errors="replace")
             except Exception:
                 return "[Decompression Failed]"
@@ -119,24 +215,18 @@ def decompress_content(
         # 4b. Zlib decompression
         if content.startswith(ZLIB_MAGIC):
             try:
-                decomp = zlib.decompress(content)
-                if len(decomp) > max_bytes:
-                    return decomp[:max_bytes].decode("utf-8", errors="replace") + "... [TRUNCATED]"
+                decomp, truncated = _decompress_zlib_with_fallback(content, cap)
+                if truncated:
+                    return truncate_utf8_bytes(decomp, cap) + "... [TRUNCATED]"
                 return decomp.decode("utf-8", errors="replace")
             except Exception:
-                try:
-                    decomp = zlib.decompress(content, -15)
-                    if len(decomp) > max_bytes:
-                        return decomp[:max_bytes].decode("utf-8", errors="replace") + "... [TRUNCATED]"
-                    return decomp.decode("utf-8", errors="replace")
-                except Exception:
-                    return "[Decompression Failed]"
+                return "[Decompression Failed]"
 
         # 4c. Plain UTF-8 bytes fallback
         try:
             decoded = content.decode("utf-8")
-            if len(content) > max_bytes:
-                return decoded[:max_bytes] + "... [TRUNCATED]"
+            if len(content) > cap:
+                return truncate_utf8_bytes(content, cap) + "... [TRUNCATED]"
             return decoded
         except UnicodeDecodeError:
             return "[Binary Data]"
