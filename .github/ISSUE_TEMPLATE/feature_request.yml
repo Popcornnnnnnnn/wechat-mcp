@@ -1,0 +1,39 @@
+name: Feature Request
+description: Propose a new feature or improvement for wechat-mcp
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep examples synthetic (`wxid_alice`, `wxid_test_user`, `robot_test@chatroom`). Never include real chat logs, `wxid`s, or credentials.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: Describe the workflow gap or limitation you ran into.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Behavior
+      description: Describe the desired CLI command, MCP tool/resource, REST endpoint, or configuration option.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Mention any existing workarounds or alternative designs.
+
+  - type: checkboxes
+    id: safety_alignment
+    attributes:
+      label: Design Alignment
+      options:
+        - label: This proposal keeps `wechat-mcp` local-first, read-only by default, and free of personal data or OS security bypasses.
+          required: true

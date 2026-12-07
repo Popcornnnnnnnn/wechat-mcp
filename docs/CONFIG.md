@@ -4,7 +4,9 @@
 
 **Explicit CLI Flags > Environment Variables > JSON Config File > Auto-Discovery Defaults**
 
-Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/config.json` to customize defaults:
+Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/config.json` to customize defaults.
+
+> **Config notes:** `sqlcipher_bin` is resolved via `SQLCIPHER_PATH` / `WECHAT_SQLCIPHER_PATH` or `PATH` (not loaded from `config.json`), and `mcp_transport` / `mcp_port` are controlled by `wechat-mcp mcp` and `wechat-mcp serve` CLI flags rather than `config.json`. `Config` defaults `summary_default_tone` / `summary_default_template` to `"analytical"` / `"quick_brief"` (while `SummaryPipeline` itself defaults to `"technical"` / `"default_card"` and accepts tones `"technical"`, `"executive"`, `"casual"`, `"bulletin"`), and `wechat-mcp recall` CLI `--interval` defaults to `2.0`s (vs `recall_interval_seconds: 3` in `Config`).
 
 ```json
 {
@@ -32,6 +34,8 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "summary_model": "gpt-4o-mini",
   "summary_default_tone": "analytical",
   "summary_default_template": "quick_brief",
+  "whisper_model_path": null,
+  "transcribe_cmd": null,
   "summary_timeout_seconds": 30,
   "image_aes_key": null,
   "image_xor_key": null,
@@ -143,7 +147,9 @@ check their ownership and permissions before reusing them.
 }
 ```
 
-### Cursor (`.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
+> **Quick onboarding (`wechat-mcp setup`):** Run `wechat-mcp setup --client <client> --write` (supported for `claude-desktop`, `cursor`, and `antigravity`, creating a `.bak` backup) or `--print` (all 5 clients including `claude-code` and `codex`). Add `--demo` to connect an isolated synthetic sandbox first.
+
+### Cursor (`~/.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json
 {
   "mcpServers": {
@@ -153,6 +159,18 @@ check their ownership and permissions before reusing them.
     }
   }
 }
+```
+
+### Claude Code
+```bash
+claude mcp add wechat -- wechat-mcp mcp --transport stdio
+```
+
+### Codex (`~/.codex/config.toml`)
+```toml
+[mcp_servers.wechat]
+command = "wechat-mcp"
+args = ["mcp", "--transport", "stdio"]
 ```
 
 ### SSE Remote Companion
@@ -166,6 +184,25 @@ check their ownership and permissions before reusing them.
 }
 ```
 
+> **REST Token Note:** Starting the REST service via `wechat-mcp serve --mode api` (as well as `wechat-mcp api` and `wechat-mcp serve --mode all`) creates `<runtime_dir>/api-token` (`0600`) on first launch.
+
+### Additional Environment Variables
+
+| Variable | Default / Alias | Purpose |
+| --- | --- | --- |
+| `WECHAT_WXID` | Auto-discovered | Explicit WeChat account `wxid` override when `WECHAT_DB_DIR` is unset |
+| `SQLCIPHER_PATH`, `WECHAT_SQLCIPHER_PATH` | Auto-discovered (`PATH` / Homebrew) | Explicit path to the `sqlcipher` CLI binary |
+| `WECHAT_SYNC_INTERVAL_SECONDS` | `20` (alias of `WECHAT_SYNC_INTERVAL`) | Interval in seconds between WAL sync checks |
+| `WECHAT_WATCHER_DEBOUNCE_MS` | `500` (alias of `WECHAT_DEBOUNCE_INTERVAL_MS`) | Kqueue file event debounce duration in milliseconds |
+| `WECHAT_WATCHER_MAX_WATCHES` | `50` (alias of `WECHAT_MAX_WATCHES`) | Maximum file descriptors watched by `kqueue` |
+| `WECHAT_RECALL_INTERVAL` | `3` (alias of `WECHAT_RECALL_INTERVAL_SECONDS`) | Config polling interval in seconds for anti-recall scanning |
+| `WECHAT_SUMMARY_DEFAULT_TONE` | `analytical` (`Config`) / `technical` (`SummaryPipeline`) | Default editorial tone (`technical`, `executive`, `casual`, `bulletin`) |
+| `WECHAT_SUMMARY_DEFAULT_TEMPLATE` | `quick_brief` (`Config`) / `default_card` (`SummaryPipeline`) | Default visual card template for group link summaries |
+| `WECHAT_SUMMARY_TIMEOUT_SECONDS`, `WECHAT_SUMMARY_TIMEOUT` | `30` | Timeout in seconds for summary LLM HTTP calls |
+| `WECHAT_MCP_NO_UPDATE_CHECK` | Unset (`0`) | Set to `1` / `true` to disable daily GitHub Release update checks |
+| `WECHAT_MCP_CACHE_DIR` | `~/.config/wechat-mcp` | Directory where `update-check.json` is stored |
+| `ONEBOT_SEND_API`, `ONEBOT_TOKEN`, `ONEBOT_SEND_TIMEOUT` | Fallback aliases | Legacy aliases for `WECHAT_SEND_API`, `WECHAT_SEND_TOKEN`, and `WECHAT_SEND_TIMEOUT` |
+
 ### Multimodal OCR & Voice Indexing Options
 
 | Env Variable | JSON Key | Default | Description |
@@ -173,9 +210,12 @@ check their ownership and permissions before reusing them.
 | `WECHAT_WHISPER_MODEL` | `whisper_model_path` | `null` | Optional path to local `ggml-*.bin` Whisper model for `whisper-cli` voice transcription |
 | `WECHAT_TRANSCRIBE_CMD` | `transcribe_cmd` | `null` | Optional local speech-to-text command template receiving `{wav}` (e.g. `mlx_whisper {wav}`) |
 
+- **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available.
+- **Whisper model auto-discovery:** When `WECHAT_WHISPER_MODEL` / `whisper_model_path` is unset, `wechat-mcp index --voice` scans `~/.local/share/wechat-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `WECHAT_TRANSCRIBE_CMD` / `transcribe_cmd`.
+
 ## Troubleshooting & FAQ
 
-- **`PermissionError: task_for_pid failed with kern_return_t=5`:** On WeChat 4.1/4.2, prefer `wechat-mcp keys --method lldb` (with `sudo DevToolsSecurity -enable`), or run `--method vm` with `sudo`.
+- **`PermissionError: task_for_pid failed with kern_return_t=5` (Hardened Runtime & SIP):** Stock signed macOS WeChat 4.1/4.2 builds use **Hardened Runtime** without `get-task-allow`, so macOS System Integrity Protection (SIP) blocks LLDB / `task_for_pid` attachment even when `sudo DevToolsSecurity -enable` is enabled. Extracting new SQLCipher keys requires relaxing SIP debugging restrictions or attaching to a debug-signed binary copy; meanwhile `wechat-mcp doctor`, `wechat-mcp demo`, `wechat-mcp keys --image-keys-only`, and reading existing `keys.json` / decrypted snapshots all work with stock SIP enabled.
 - **`Operation not permitted` reading WeChat directory:** Grant **Full Disk Access** to your terminal, IDE, or Python runtime in **System Settings → Privacy & Security → Full Disk Access**.
 - **`UnsafeLegacyCursor: Maximum server ID is not an incremental cursor`:** In WeChat 4.0+, `server_id` is not globally monotonic across shards. Legacy `since_id` is rejected; use cursor pagination (`wechat_core_messages`) or `wechat_core_events`.
 - **`database is locked` during decryption:** `wechat-mcp` reads live WAL frames into memory snapshots; if contention persists, run `wechat-mcp sync --force`.

@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to `wechat-mcp` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.2] - 2026-12-07
+
+### Added
+- Isolated synthetic sandbox (`wechat-mcp demo --dir ... --reset --clean --json`) and `wechat-mcp mcp --demo` mode with zero SIP or real data requirements.
+- Guided onboarding checklist and MCP client configuration helper (`wechat-mcp setup`) supporting `claude-desktop`, `cursor`, `claude-code`, `codex`, and `antigravity` (`--print`, `--write` with `.bak` backup, `--demo`, `--core-only`).
+- Blank-`HOME` end-to-end CLI and live FastMCP stdio JSON-RPC test suite (`tests/test_clean_env_e2e.py`) and macOS GitHub Actions CI workflow.
+- LINUX DO community link in `README.md` and `README_CN.md`.
+
+### Fixed
+- Demo subpath symlink/path traversal guards, `--reset` directory safety, setup path resolution, and CI watcher debounce test stability.
+
+## [0.2.1] - 2026-12-07
+
+### Added
+- Read-only diagnostic suite (`wechat-mcp doctor [--strict] [--json]`) checking WeChat.app, Full Disk Access, SIP/LLDB readiness, `keys.json`, decrypted snapshots, media decoders, multimodal index, and outbound send scope.
+- Offline V2 `.dat` image AES/XOR key derivation from local `kvcomm` metadata (`wechat-mcp keys --image-keys-only`).
+- macOS WeChat 4.0/4.1/4.2 compatibility matrix, media caveats, front AI-agent install prompt, and collapsible manual setup in `README.md` and `README_CN.md`.
+
+### Fixed
+- Safer atomic `keys.json` merge validation, `doctor` diagnostics, and media crypto error handling.
+
+## [0.2.0] - 2026-12-07
+
+### Added
+- Pre-meeting person dossier (`wechat-mcp dossier`, `GET /api/dossier/{contact}`, `wechat-core://dossier/{contact}` resource, and `pre_meeting_brief` prompt) across DMs, shared groups, Moments, shared files, recalls, and Favorites.
+- WeChat Favorites (`favorite.db`) parser (`wechat-mcp favorites`, `GET /api/favorites`, `wechat-core://favorites`, `wechat-core://favorites/search/{query}`).
+- Private SQLite FTS5 trigram multimodal index (`wechat-mcp index`, `wechat-mcp find`, `GET /api/index/stats`, `GET /api/index/search`, `wechat-core://index/stats`, `search_multimodal_recall` and `group_digest` prompts, and `include_index` on `wechat_core_search_all`) with Apple Vision OCR (`/usr/bin/swift`) / Tesseract fallback and optional `whisper-cli` / custom command STT.
+- Moments (`sns.db`) reader and ISAAC-64 media decryption (`wechat_core_moments*` tools).
+- Local media availability inspection, unchanged export, SILK v3 to 16 kHz WAV decoding (`wechat-mcp[media]` / `pilk`), V1/V2/XOR `.dat` image derivation, and group member directory reads (`wechat_core_group_members`).
+- Auto-reply pipeline (`wechat-mcp reply` with `OutboundLedger`, `RuleSet`, `ReplyEngine`, and `CommandTransport`) and hardened optional outbound HTTP send adapter (`wechat-mcp send` and `wechat_core_send_text`).
+
+### Security
+- Enforced `Authorization: Bearer` authentication on all REST endpoints (`:8300`) with owner-only `0600` `api-token`, `keys.json`, and exported private media files, plus configured snapshot fallback when live WeChat sources are unavailable.
+- Added atomic outbound queue claims, self-`wxid` reply loop guards, URL token/CDN key stripping in Favorites, and single-pass Favorites / index schema hardening.
+
+## [0.1.3] - 2026-11-30
+
+### Fixed
+- Skipped automatic recall archive initialization in the MCP server when no configuration is present.
+
+## [0.1.2] - 2026-11-26
+
+### Fixed
+- Avoided creating a recall archive directory from the CLI when configuration is missing.
+
+## [0.1.1] - 2026-11-23
+
+### Added
+- Daily GitHub Release update notification check (`WECHAT_MCP_NO_UPDATE_CHECK`, `WECHAT_MCP_CACHE_DIR`) and `wechat-mcp upgrade` command (`--check`, `--json`).
+- Chinese `README_CN.md` documentation and extracted `docs/CONFIG.md` and `docs/TOOLS.md` reference guides.
+
+## [0.1.0] - 2026-11-22
+
+### Added
+- Initial public release under GNU GPL-3.0-or-later (`LICENSE`).
+- Pure-Python SQLCipher 4 decryptor (`AES-256-CBC` + `PBKDF2-HMAC-SHA512`), Mach VM / LLDB key capture, and non-blocking 3-tier WAL snapshot sync.
+- Multi-shard SQLite `ATTACH` / `TEMP VIEW` query engine with per-shard `Name2Id` mapping and WCDB `zstd` / `zlib` decompression.
+- FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
+- FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
+
+[0.2.2]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.1.3...v0.2.0
+[0.1.3]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.1.2...v0.1.3
+[0.1.2]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/releases/tag/v0.1.0
