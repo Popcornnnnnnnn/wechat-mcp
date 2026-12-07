@@ -276,6 +276,8 @@ def test_crypto_unwritable_destination_graceful_failure(tmp_path: Path) -> None:
 
 def test_crypto_wal_checkpoint_corrupted_and_truncated_frames(tmp_path: Path) -> None:
     """Adversarial stress testing of pure-Python WAL frame replayer."""
+    from wechat_mcp.crypto.sync import _wal_checksum_bytes
+
     db_file = tmp_path / "wal_test.db"
     wal_file = tmp_path / "wal_test.db-wal"
 
@@ -292,7 +294,9 @@ def test_crypto_wal_checkpoint_corrupted_and_truncated_frames(tmp_path: Path) ->
     assert checkpoint_wal_pure_python(db_file, wal_file) is True
 
     # Sub-case 3: Valid 32-byte header followed by truncated frame
-    hdr = b"\x37\x7f\x06\x82" + b"\x00" * 28
+    hdr_prefix = struct.pack(">IIIIII", 0x377F0682, 3007000, PAGE_SZ, 1, 0xABCD, 0xEF01)
+    h_s0, h_s1 = _wal_checksum_bytes(hdr_prefix, True)
+    hdr = hdr_prefix + struct.pack(">II", h_s0, h_s1)
     # Frame size = 24 bytes frame header + 4096 bytes page data = 4120 bytes
     # Write header + partial frame of 100 bytes
     wal_file.write_bytes(hdr + b"\x00\x00\x00\x01" + b"\xFF" * 96)
@@ -300,19 +304,24 @@ def test_crypto_wal_checkpoint_corrupted_and_truncated_frames(tmp_path: Path) ->
     assert checkpoint_wal_pure_python(db_file, wal_file) is True
     assert wal_file.stat().st_size == 0
 
-    # Sub-case 4: Valid frame for page 2 and pgno=0 skipped frame
-    frame1_pg0 = struct.pack(">I", 0) + b"\x00" * 20 + b"\x99" * PAGE_SZ
+    # Sub-case 4: Valid committed frame for page 2 followed by pgno=0 stop frame
     new_p2_data = b"\x77" * PAGE_SZ
-    frame2_p2 = struct.pack(">I", 2) + b"\x00" * 20 + new_p2_data
+    f1_prefix = struct.pack(">IIII", 2, 2, 0xABCD, 0xEF01)
+    s0, s1 = _wal_checksum_bytes(f1_prefix[:8], True, h_s0, h_s1)
+    s0, s1 = _wal_checksum_bytes(new_p2_data, True, s0, s1)
+    frame1_p2 = f1_prefix + struct.pack(">II", s0, s1) + new_p2_data
 
-    wal_file.write_bytes(hdr + frame1_pg0 + frame2_p2)
+    frame2_pg0 = struct.pack(">IIIIII", 0, 2, 0xABCD, 0xEF01, 0, 0) + b"\x99" * PAGE_SZ
+    frame3_p1 = struct.pack(">IIIIII", 1, 2, 0xABCD, 0xEF01, 0, 0) + b"\x99" * PAGE_SZ
+
+    wal_file.write_bytes(hdr + frame1_p2 + frame2_pg0 + frame3_p1)
     assert checkpoint_wal_pure_python(db_file, wal_file) is True
     assert wal_file.stat().st_size == 0
 
     # Verify db_file has updated page 2 data at offset 4096..8192
     content = db_file.read_bytes()
     assert content[PAGE_SZ : 2 * PAGE_SZ] == new_p2_data
-    # Page 1 remains unmodified
+    # Page 1 remains unmodified (pgno=0 stopped replay)
     assert content[:PAGE_SZ] == b"\x11" * PAGE_SZ
 
 
