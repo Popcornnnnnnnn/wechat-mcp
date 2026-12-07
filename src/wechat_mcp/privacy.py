@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import hashlib
 import os
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
@@ -26,9 +27,8 @@ import unicodedata
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
 
 # Ordered from most specific/structural secrets down to general PII identifiers.
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----"
-)
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]{1,20}\s+){0,4}PRIVATE\s+KEY-----")
+_PEM_END_RE = re.compile(r"-----END\s+(?:[A-Z0-9]{1,20}\s+){0,4}PRIVATE\s+KEY-----")
 _SQLCIPHER_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])x'[0-9a-f]{16,}'")
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}")
 _API_TOKEN_RE = re.compile(
@@ -42,16 +42,11 @@ _API_TOKEN_RE = re.compile(
 )
 _URL_RE = re.compile(r"https?://[^\s<>'\"\]]+")
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._-])"
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])"
 )
 _CN_ID_RE = re.compile(
     r"(?<![0-9A-Za-z_-])(?<!\d\.)"
     r"[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]"
-    r"(?!\.\d)(?![0-9A-Za-z_-])"
-)
-_CARD_OR_ACCOUNT_RE = re.compile(
-    r"(?<![0-9A-Za-z_-])(?<!\d\.)"
-    r"(?:\d{13,19}|(?:\d{4,6}[ -]){2,4}\d{1,5})"
     r"(?!\.\d)(?![0-9A-Za-z_-])"
 )
 _CN_MOBILE_RE = re.compile(
@@ -64,6 +59,11 @@ _INTL_PHONE_RE = re.compile(
     r"\+[1-9]\d{0,2}(?:[\s.-]?\(?\d{1,4}\)?){2,5}|"
     r"\(\d{3}\)\s?\d{3}[\s-]\d{4}"
     r")(?!\.\d)(?![0-9A-Za-z_-])"
+)
+_CARD_OR_ACCOUNT_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?<!\d\.)"
+    r"(?:\d{13,19}|(?:\d{4,6}[ -]){2,4}\d{1,5})"
+    r"(?!\.\d)(?![0-9A-Za-z_-])"
 )
 
 _COMPACT_DT14_RE = re.compile(
@@ -94,6 +94,8 @@ def _parse_entries(raw: Any) -> Tuple[str, ...]:
 
     seen_norm: set[str] = set()
     for item in candidates:
+        if item is None:
+            continue
         cleaned = " ".join(unicodedata.normalize("NFKC", str(item)).strip().split())
         if not cleaned:
             continue
@@ -107,6 +109,18 @@ def _parse_entries(raw: Any) -> Tuple[str, ...]:
 def _is_group_session_id(session_id: str) -> bool:
     low = (session_id or "").strip().lower()
     return low.endswith(_GROUP_SUFFIXES)
+
+
+def _table_hashes_for_entries(entries: Iterable[str]) -> set[str]:
+    hashes: set[str] = set()
+    for entry in entries:
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        for candidate in {cleaned, cleaned.lower()}:
+            digest = hashlib.md5(candidate.encode("utf-8")).hexdigest().lower()
+            hashes.add(f"msg_{digest}")
+    return hashes
 
 
 def _looks_like_timestamp_digits(digits: str, *, has_separators: bool) -> bool:
@@ -151,6 +165,8 @@ class PrivacyPolicy:
         object.__setattr__(self, "_contacts_norm", frozenset(_normalize_text(x) for x in contacts))
         object.__setattr__(self, "_groups_norm", frozenset(_normalize_text(x) for x in groups))
         object.__setattr__(self, "_tags_norm", frozenset(_normalize_text(x) for x in tags))
+        table_hashes = _table_hashes_for_entries(contacts) | _table_hashes_for_entries(groups)
+        object.__setattr__(self, "_excluded_table_hashes", frozenset(table_hashes))
 
     @classmethod
     def from_env_and_config(
@@ -200,13 +216,14 @@ class PrivacyPolicy:
         alias: str = "",
         is_group: Optional[bool] = None,
     ) -> bool:
-        """Return True if the session matches excluded contacts, groups, or tags."""
+        """Return True if the session matches excluded contacts, groups, tags, or Msg_<md5> hashes."""
         if self.is_empty:
             return False
 
         contacts_norm: frozenset[str] = getattr(self, "_contacts_norm")
         groups_norm: frozenset[str] = getattr(self, "_groups_norm")
         tags_norm: frozenset[str] = getattr(self, "_tags_norm")
+        table_hashes: frozenset[str] = getattr(self, "_excluded_table_hashes")
 
         if tags_norm and tags is not None:
             for tag in _parse_entries(tags):
@@ -215,7 +232,12 @@ class PrivacyPolicy:
 
         sid_norm = _normalize_text(session_id)
         if sid_norm:
-            if sid_norm in contacts_norm or sid_norm in groups_norm:
+            canonical_table = sid_norm[2:] if sid_norm.startswith("v_msg_") else sid_norm
+            if (
+                sid_norm in contacts_norm
+                or sid_norm in groups_norm
+                or canonical_table in table_hashes
+            ):
                 return True
 
         group_flag = bool(is_group) if is_group is not None else _is_group_session_id(session_id)
@@ -265,6 +287,7 @@ class PrivacyPolicy:
                 or msg.get("session_id")
                 or msg.get("username")
                 or msg.get("chat")
+                or msg.get("table")
                 or ""
             )
             meta = meta_lookup.get(sid) or {}
@@ -318,22 +341,45 @@ def _record_hit(counts: Dict[str, int], category: str) -> None:
     counts[category] = counts.get(category, 0) + 1
 
 
-def redact_text(text: str, *, redact_urls: bool = False) -> Tuple[str, Dict[str, int]]:
+def _redact_pem_blocks(text: str, counts: Dict[str, int]) -> str:
+    """Linear-time O(N) scan for PEM private key blocks without backtracking."""
+    out: List[str] = []
+    pos = 0
+    while True:
+        begin = _PEM_BEGIN_RE.search(text, pos)
+        if begin is None:
+            break
+        end = _PEM_END_RE.search(text, begin.end())
+        if end is None:
+            break
+        nxt_begin = _PEM_BEGIN_RE.search(text, begin.end())
+        if nxt_begin is not None and nxt_begin.start() < end.start():
+            out.append(text[pos : nxt_begin.start()])
+            pos = nxt_begin.start()
+            continue
+        out.append(text[pos : begin.start()])
+        out.append("[REDACTED_PRIVATE_KEY]")
+        _record_hit(counts, "private_key")
+        pos = end.end()
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def redact_text(text: Any, *, redact_urls: bool = False) -> Tuple[str, Dict[str, int]]:
     """Redact PII, phones, emails, CN IDs, card/account runs, and secrets from text.
 
     Returns ``(redacted_text, counts_by_category)``.
     """
-    if not text:
-        return "" if text is None else text, {}
+    if text is None:
+        return "", {}
+    out = text if isinstance(text, str) else str(text)
+    if not out:
+        return "", {}
 
     counts: Dict[str, int] = {}
-    out = str(text)
-
-    def _sub_pem(_match: re.Match[str]) -> str:
-        _record_hit(counts, "private_key")
-        return "[REDACTED_PRIVATE_KEY]"
-
-    out = _PEM_BLOCK_RE.sub(_sub_pem, out)
+    out = _redact_pem_blocks(out, counts)
 
     def _sub_sqlcipher(_match: re.Match[str]) -> str:
         _record_hit(counts, "sqlcipher_key")
@@ -380,19 +426,6 @@ def redact_text(text: str, *, redact_urls: bool = False) -> Tuple[str, Dict[str,
 
     out = _CN_ID_RE.sub(_sub_cn_id, out)
 
-    def _sub_card(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        digits = "".join(ch for ch in raw if ch.isdigit())
-        if not (13 <= len(digits) <= 19):
-            return raw
-        has_sep = any(ch in (" ", "-") for ch in raw)
-        if _looks_like_timestamp_digits(digits, has_separators=has_sep):
-            return raw
-        _record_hit(counts, "card")
-        return "[REDACTED_CARD]"
-
-    out = _CARD_OR_ACCOUNT_RE.sub(_sub_card, out)
-
     def _sub_cn_mobile(_match: re.Match[str]) -> str:
         _record_hit(counts, "phone")
         return "[REDACTED_PHONE]"
@@ -408,6 +441,19 @@ def redact_text(text: str, *, redact_urls: bool = False) -> Tuple[str, Dict[str,
         return "[REDACTED_PHONE]"
 
     out = _INTL_PHONE_RE.sub(_sub_intl_phone, out)
+
+    def _sub_card(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not (13 <= len(digits) <= 19):
+            return raw
+        has_sep = any(ch in (" ", "-") for ch in raw)
+        if _looks_like_timestamp_digits(digits, has_separators=has_sep):
+            return raw
+        _record_hit(counts, "card")
+        return "[REDACTED_CARD]"
+
+    out = _CARD_OR_ACCOUNT_RE.sub(_sub_card, out)
 
     return out, counts
 

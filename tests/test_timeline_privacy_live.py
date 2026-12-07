@@ -264,6 +264,16 @@ def test_privacy_policy_matching_all_fields():
     assert policy.is_excluded("wxid_other", tags=["team", "vip"]) is True
     assert policy.is_excluded("wxid_other", tags="personal, medical") is True
 
+    # Precomputed Msg_<md5> exclusion even without session.db/contact.db metadata
+    assert policy.is_excluded(md5_table("wxid_alice")) is True
+    assert policy.is_excluded(md5_table("secret_ops@chatroom")) is True
+    assert policy.is_excluded(md5_table("wxid_clean")) is False
+
+    # None entries in excluded lists are ignored cleanly
+    p_none = PrivacyPolicy(excluded_contacts=[None, "wxid_alice"])  # type: ignore[list-item]
+    assert p_none.excluded_contacts == ("wxid_alice",)
+    assert p_none.is_excluded("wxid_other", display_name="None") is False
+
     # Group matches by group ID or group display name
     assert policy.is_excluded("SECRET_OPS@chatroom") is True
     assert policy.is_excluded("grp1@chatroom", display_name="confidential room") is True
@@ -324,6 +334,7 @@ def test_privacy_policy_filter_sessions_and_messages():
         {"session": "wxid_alice", "content": "hidden dm"},
         {"session": "wxid_bob", "content": "tagged hidden"},
         {"session": "grp1@chatroom", "content": "hidden group"},
+        {"table": md5_table("wxid_alice"), "content": "search_messages table leak"},
         {"session": "team@chatroom", "content": "visible group"},
     ]
     kept_msgs = policy.filter_messages(msgs, session_meta_map=meta_map)
@@ -416,6 +427,27 @@ def test_redact_text_clean_prose_untouched():
     assert counts == {}
 
 
+def test_redact_text_trailing_email_0086_and_scalars():
+    out1, c1 = redact_text("Email bob@example.com. Backup: alice@sub.example.com. UK: ops@example.co.uk.")
+    assert out1 == "Email [REDACTED_EMAIL]. Backup: [REDACTED_EMAIL]. UK: [REDACTED_EMAIL]."
+    assert c1 == {"email": 3}
+
+    out2, c2 = redact_text("Call 008613812345678 ASAP")
+    assert out2 == "Call [REDACTED_PHONE] ASAP"
+    assert c2 == {"phone": 1}
+
+    assert redact_text(None) == ("", {})
+    assert redact_text("") == ("", {})
+    assert redact_text(0) == ("0", {})
+    assert redact_text(False) == ("False", {})
+
+    # Linear-time PEM scanning under repeated unclosed headers
+    unclosed = ("-----BEGIN " + "RSA PRIVATE" + " KEY-----\n" + "A" * 128 + "\n") * 50
+    out_unclosed, c_unclosed = redact_text(unclosed)
+    assert out_unclosed == unclosed
+    assert c_unclosed == {}
+
+
 def test_redact_message_does_not_mutate_input():
     orig = {
         "session": "wxid_alice",
@@ -476,13 +508,21 @@ def test_timeline_pagination_desc_and_asc_zero_dups_zero_skips(timeline_db_dir: 
         "sessions_scanned": 2,
         "sessions_excluded": 2,
         "sessions_included": 2,
+        "sessions_errored": 0,
+        "sessions_skipped": 0,
     }
+    assert desc_pages[0]["meta"]["excluded_count"] == 2
+    assert desc_pages[0]["meta"]["shards_queried"] == 2
     assert desc_pages[0]["meta"]["source"] == "local_decrypted_shards"
     assert desc_pages[0]["meta"]["order"] == "desc"
     assert desc_pages[0]["meta"]["redacted"] is False
     assert desc_pages[0]["meta"]["truncated"] is True
     assert desc_pages[-1]["meta"]["truncated"] is False
-    assert isinstance(desc_pages[0]["meta"]["freshness"], int)
+    expected_snapshot_at = max(
+        int((timeline_db_dir / "message" / f"message_{i}.db").stat().st_mtime) for i in (0, 1)
+    )
+    assert desc_pages[0]["meta"]["snapshot_at"] == expected_snapshot_at
+    assert desc_pages[0]["meta"]["freshness"] == expected_snapshot_at
 
     # Verify opaque base64 cursor structure
     raw_cur = desc_pages[0]["next_cursor"]
@@ -544,7 +584,14 @@ def test_timeline_filters_include_hidden_and_redaction(timeline_db_dir: Path):
         "sessions_scanned": 4,
         "sessions_excluded": 0,
         "sessions_included": 4,
+        "sessions_errored": 0,
+        "sessions_skipped": 0,
     }
+
+    # Negative since clamps to 0 before comparing with until
+    neg_res = tl.query_timeline(since=-10, until=-5)
+    assert neg_res["count"] == 0
+    assert neg_res["meta"]["truncated"] is False
 
     # since / until bounded window
     win_res = tl.query_timeline(since=1780000250, until=1780000450, include_hidden=False)
@@ -588,7 +635,78 @@ def test_timeline_empty_shards_dir(tmp_path: Path):
     assert res["count"] == 0
     assert res["has_more"] is False
     assert res["next_cursor"] is None
+    assert res["meta"]["snapshot_at"] is None
+    assert res["meta"]["freshness"] is None
+    assert res["meta"]["shards_queried"] == 0
+    assert res["meta"]["truncated"] is False
     assert res["meta"]["source"] == "local_decrypted_shards"
+
+
+def test_timeline_shard_error_marks_truncated_and_multishard_tie_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Build 2 shards where wxid_alice has identical (create_time, local_id) in main and shard_1
+    msg_dir = tmp_path / "message"
+    session_dir = tmp_path / "session"
+    msg_dir.mkdir()
+    session_dir.mkdir()
+
+    with sqlite3.connect(session_dir / "session.db") as db:
+        db.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);")
+        db.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'hi', 1780000100, 'wxid_alice');")
+        db.commit()
+
+    t_alice = md5_table("wxid_alice")
+    for idx, text in ((0, "from main shard"), (1, "from shard 1")):
+        with sqlite3.connect(msg_dir / f"message_{idx}.db") as db:
+            db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+            db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
+            db.execute(
+                f'CREATE TABLE "{t_alice}"('
+                "local_id INTEGER PRIMARY KEY, server_id INT, local_type INT, sort_seq INT, "
+                "real_sender_id INT, create_time INT, status INT, source TEXT, "
+                "message_content TEXT, compress_content BLOB, WCDB_CT_message_content INT);"
+            )
+            db.execute(
+                f'INSERT INTO "{t_alice}" VALUES(77, ?, 1, 77, 1, 1780000100, 2, "", ?, NULL, 0);',
+                (100 + idx, text),
+            )
+            db.commit()
+
+    reader = HistoryReader(tmp_path)
+    tl = TimelineReader(reader)
+
+    desc_msgs, desc_pages = _collect_all_pages(tl, limit=1, order="desc")
+    assert len(desc_msgs) == 2
+    assert len(desc_pages) == 2
+    assert [(m["shard"], m["content"]) for m in desc_msgs] == [
+        ("shard_1", "from shard 1"),
+        ("main", "from main shard"),
+    ]
+
+    asc_msgs, asc_pages = _collect_all_pages(tl, limit=1, order="asc")
+    assert len(asc_msgs) == 2
+    assert [(m["shard"], m["content"]) for m in asc_msgs] == [
+        ("main", "from main shard"),
+        ("shard_1", "from shard 1"),
+    ]
+
+    # Shard slice sqlite3.Error must NOT increment sessions_scanned and MUST mark truncated=True
+    def _boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("simulated shard failure")
+
+    monkeypatch.setattr(tl, "_fetch_session_slice", _boom)
+    err_res = tl.query_timeline()
+    assert err_res["meta"]["truncated"] is True
+    assert err_res["meta"]["coverage"]["sessions_scanned"] == 0
+    assert err_res["meta"]["coverage"]["sessions_errored"] == 1
+
+    # Missing shards when sessions exist in session.db must mark truncated=True
+    monkeypatch.setattr(reader.shards, "discover_shards", lambda: [])
+    missing_res = tl.query_timeline()
+    assert missing_res["meta"]["truncated"] is True
+    assert missing_res["meta"]["snapshot_at"] is None
+    assert missing_res["meta"]["coverage"]["sessions_errored"] == 1
+
+    reader.shards.close()
 
 
 def test_timeline_missing_session_db_fallback_and_sender_pagination(timeline_db_dir: Path):
@@ -638,7 +756,7 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
     db_file.write_bytes(b"SQLCipher-stub-v1")
     wal_file = msg_dir / "message_0.db-wal"
 
-    open_calls: List[str] = []
+    open_calls: List[tuple[str, bool]] = []
     closed_ids: List[int] = []
     executed_sql: List[str] = []
 
@@ -663,8 +781,12 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
         def close(self):
             closed_ids.append(self.cid)
 
-    def fake_connect(uri_or_path: str, **_kwargs):
-        open_calls.append(uri_or_path)
+    def fake_connect(uri_or_path: str, **kwargs):
+        assert kwargs.get("uri") is True
+        assert uri_or_path.startswith("file:") and uri_or_path.endswith("?mode=ro")
+        # Must open staged snapshot, never the live db_dir path
+        assert str(tmp_path.resolve()) not in uri_or_path
+        open_calls.append((uri_or_path, bool(kwargs.get("uri"))))
         return FakeConn(len(open_calls))
 
     fake_mod = SimpleNamespace(connect=fake_connect)
@@ -675,12 +797,17 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
     )
 
     key_hex = _sample_key_hex()
+    # Short 32-hex / non-64-hex keys must be rejected strictly
+    for bad_key in ("0123456789abcdef" * 2, "0123456789abcdef" * 3, "zzzz" * 16):
+        with pytest.raises(ValueError):
+            LiveSQLCipherPool(tmp_path, {"message/message_0.db": bad_key})
+
     pool = LiveSQLCipherPool(tmp_path, {"message/message_0.db": key_hex})
     assert pool.is_available() is True
     assert pool.status()["backend"] == "sqlcipher3"
     assert key_hex not in json.dumps(pool.status())
 
-    # 1. Unchanged .db and -wal reuse the same open connection
+    # 1. Unchanged .db and -wal reuse the same open connection & staged snapshot
     fp1 = pool.fingerprint("message/message_0.db")
     assert fp1 is not None
     r1 = pool.query("message/message_0.db", "SELECT local_id, delete_flag FROM contact WHERE id = ?", (7,))
@@ -690,28 +817,36 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
     assert r2 == [{"conn_id": 1, "param_count": 0}]
     assert any("PRAGMA query_only = ON" in s for s in executed_sql)
     assert any("PRAGMA key" in s for s in executed_sql)
+    first_stage = pool._stage_dirs["message/message_0.db"]
+    assert first_stage.is_dir()
 
-    # 2. Mutating SQLite .db file triggers automatic reopen
+    # 2. Mutating SQLite .db file triggers automatic snapshot refresh & reopen
     db_file.write_bytes(b"SQLCipher-stub-v2-changed-size")
     st_db = db_file.stat()
     os.utime(db_file, ns=(st_db.st_atime_ns, st_db.st_mtime_ns + 1_000_000))
-    r3 = pool.query("message/message_0.db", "EXPLAIN QUERY PLAN SELECT 1")
+    r3 = pool.query("message/message_0.db", "\n  SELECT 1 AS ok WHERE 1 = ?;\n", (1,))
     assert len(open_calls) == 2
     assert closed_ids == [1]
     assert r3[0]["conn_id"] == 2
+    assert not first_stage.exists()
 
-    # 3. Creating or growing -wal file triggers automatic reopen
+    # 3. Creating or growing -wal file triggers automatic snapshot refresh & copies -wal/-shm
     wal_file.write_bytes(b"wal-frame-1")
+    shm_file = msg_dir / "message_0.db-shm"
+    shm_file.write_bytes(b"shm-1")
     r4 = pool.query("message/message_0.db", "SELECT replace('abc', 'a', 'x') AS cleaned")
     assert len(open_calls) == 3
     assert closed_ids == [1, 2]
     assert r4[0]["conn_id"] == 3
+    stage_3 = pool._stage_dirs["message/message_0.db"]
+    assert (stage_3 / "message_0.db-wal").read_bytes() == b"wal-frame-1"
+    assert (stage_3 / "message_0.db-shm").read_bytes() == b"shm-1"
 
     # String literals containing mutating words are allowed
     r5 = pool.query("message/message_0.db", "SELECT 1 WHERE 'DELETE DROP' != ''")
     assert r5[0]["conn_id"] == 3
 
-    # Read-only SQL guard rejects all mutating/unsafe queries
+    # Read-only SQL guard rejects mutating keywords, EXPLAIN, @/$ params, and dangerous functions
     for bad_sql in (
         "INSERT INTO contact VALUES (1, 'x')",
         "DELETE FROM contact WHERE id = 1",
@@ -726,6 +861,21 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
         "WITH d AS (DELETE FROM contact RETURNING *) SELECT * FROM d",
         "REPLACE INTO contact VALUES (1)",
         "VACUUM",
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "EXPLAIN SELECT 1",
+        "SELECT writefile('/tmp/pwn.txt', 'data')",
+        "SELECT \"writefile\"('/tmp/pwn.txt', 'data')",
+        "SELECT readfile('/etc/passwd')",
+        "SELECT edit('abc')",
+        "SELECT zipfile('/tmp/z.zip', 'a')",
+        "SELECT zipfile_cds('/tmp/z.zip')",
+        "SELECT fts3_tokenizer('simple')",
+        "SELECT sqlcipher_export('plain')",
+        "SELECT load_extension('/tmp/ext.so')",
+        "SELECT sqlite_compileoption_get(0)",
+        "SELECT sqlite_source_id()",
+        "SELECT * FROM contact WHERE id = @id",
+        "SELECT * FROM contact WHERE id = $id",
     ):
         with pytest.raises(ValueError):
             pool.query("message/message_0.db", bad_sql)
@@ -739,15 +889,79 @@ def test_live_sqlcipher_native_mock_reuse_invalidation_and_guards(
         pool2 = LiveSQLCipherPool(tmp_path, {"message/missing.db": key_hex})
         pool2.query("message/missing.db", "SELECT 1")
 
-    pool.close_all()
+    pool.close()
     assert closed_ids == [1, 2, 3]
     assert pool.status()["open_connections"] == 0
+    assert pool.status()["staged_snapshots"] == 0
+    assert not stage_3.exists()
+
+
+def test_live_sqlcipher_fails_closed_when_uri_mode_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir()
+    (msg_dir / "message_0.db").write_bytes(b"enc")
+
+    rw_called = {"count": 0}
+
+    def strict_no_uri_connect(target: str, **kwargs):
+        if "uri" in kwargs:
+            raise TypeError("uri keyword unsupported")
+        rw_called["count"] += 1
+        return SimpleNamespace(execute=lambda *_a, **_k: None, close=lambda: None)
+
+    monkeypatch.setattr(
+        LiveSQLCipherPool,
+        "_try_import_driver",
+        staticmethod(lambda name: SimpleNamespace(connect=strict_no_uri_connect) if name == "sqlcipher3" else None),
+    )
+
+    pool = LiveSQLCipherPool(tmp_path, {"message/message_0.db": _sample_key_hex()})
+    with pytest.raises(RuntimeError, match="uri=True"):
+        pool.query("message/message_0.db", "SELECT 1")
+    # Never fell back to non-URI RW connect, and cleaned up fingerprint & stage dir on failure
+    assert rw_called["count"] == 0
+    assert pool._fingerprints == {}
+    assert pool._stage_dirs == {}
+
+
+def test_live_sqlcipher_uri_escapes_special_chars_in_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir()
+    rel = "message/msg #1?2%3.db"
+    (tmp_path / rel).write_bytes(b"enc")
+
+    seen_uris: List[str] = []
+
+    def fake_connect(database: str, **_kwargs):
+        seen_uris.append(database)
+        return SimpleNamespace(
+            execute=lambda sql, *_a: SimpleNamespace(fetchall=lambda: [], description=None),
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(
+        LiveSQLCipherPool,
+        "_try_import_driver",
+        staticmethod(lambda name: SimpleNamespace(connect=fake_connect) if name == "sqlcipher3" else None),
+    )
+
+    pool = LiveSQLCipherPool(tmp_path, {rel: _sample_key_hex()})
+    pool.query(rel, "SELECT 1")
+    assert len(seen_uris) == 1
+    assert "%231%3F2%253.db?mode=ro" in seen_uris[0]
+    pool.close_all()
 
 
 def test_live_sqlcipher_cli_fallback_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     msg_dir = tmp_path / "message"
     msg_dir.mkdir()
-    (msg_dir / "message_0.db").write_bytes(b"enc")
+    db_file = msg_dir / "message_0.db"
+    db_file.write_bytes(b"enc")
+    (msg_dir / "message_0.db-wal").write_bytes(b"wal")
 
     monkeypatch.setattr(LiveSQLCipherPool, "_try_import_driver", staticmethod(lambda _name: None))
     monkeypatch.setattr(shutil, "which", lambda cmd: "/opt/homebrew/bin/sqlcipher" if cmd == "sqlcipher" else None)
@@ -769,20 +983,24 @@ def test_live_sqlcipher_cli_fallback_mocked(tmp_path: Path, monkeypatch: pytest.
     assert pool.is_available() is True
     assert pool.status()["backend"] == "sqlcipher_cli"
 
+    # Multiline indented SQL with leading whitespace & trailing semicolon must bind exact offsets
     rows = pool.query(
         "message/message_0.db",
-        "SELECT local_id, content FROM Msg_abc WHERE content = ? AND local_id = ?",
+        "\n    SELECT local_id, content\n    FROM Msg_abc\n    WHERE content = ? AND local_id = ?;\n",
         ("O'Reilly", 42),
     )
     assert rows == [{"local_id": 42, "content": "hello"}]
     assert "-readonly" in captured["argv"]
     assert "-json" in captured["argv"]
+    # CLI runs against staged snapshot, not live db_file
+    assert captured["argv"][-1] != str(db_file)
     assert "PRAGMA query_only = ON;" in captured["input"]
-    assert "O''Reilly" in captured["input"]
+    assert "WHERE content = 'O''Reilly' AND local_id = 42;" in captured["input"]
 
     # Reject NUL byte injection in CLI params
     with pytest.raises(ValueError):
         pool.query("message/message_0.db", "SELECT * FROM t WHERE x = ?", ("bad\x00val",))
+    pool.close_all()
 
 
 @pytest.mark.skipif(not shutil.which("sqlcipher"), reason="sqlcipher CLI not installed")
@@ -807,10 +1025,20 @@ def test_live_sqlcipher_real_cli_execution(tmp_path: Path, monkeypatch: pytest.M
 
     pool = LiveSQLCipherPool(tmp_path, {"message/message_0.db": key_hex})
     assert pool.status()["backend"] == "sqlcipher_cli"
-    rows = pool.query("message/message_0.db", "SELECT id, label FROM items WHERE id = ?", (2,))
+    rows = pool.query(
+        "message/message_0.db",
+        "\n  SELECT id, label FROM items WHERE id = ? AND label = ?;\n",
+        (2, "beta"),
+    )
     assert rows == [{"id": 2, "label": "beta"}]
     empty_rows = pool.query("message/message_0.db", "SELECT id, label FROM items WHERE id = ?", (999,))
     assert empty_rows == []
+    with pytest.raises(ValueError):
+        pool.query("message/message_0.db", "SELECT writefile('/tmp/nope.txt', 'x')")
+    with pytest.raises(ValueError):
+        pool.query("message/message_0.db", "SELECT readfile('/etc/hosts')")
+    with pytest.raises(ValueError):
+        pool.query("message/message_0.db", "SELECT sqlcipher_export('out')")
     pool.close_all()
 
 
@@ -851,6 +1079,8 @@ def test_official_agent_skill_frontmatter_and_coverage():
         "report",
         "--redact",
         "WECHAT_EXCLUDED_CONTACTS",
+        "decrypted/message/message_0.db",
+        "v0.4.0",
         "references/workflows.md",
     ):
         assert required_term in combined, f"Skill missing required workflow coverage: {required_term}"

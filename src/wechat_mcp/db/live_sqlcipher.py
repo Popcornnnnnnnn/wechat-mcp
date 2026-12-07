@@ -13,22 +13,25 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Read-only live SQLCipher query pool with mtime/WAL fingerprint invalidation."""
+"""Read-only live SQLCipher query pool with staged WAL snapshots and mtime invalidation."""
 from __future__ import annotations
 
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
+import tempfile
 import threading
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 Fingerprint = Tuple[Tuple[int, int], Tuple[int, int]]
 
-_ALLOWED_START_KEYWORDS = frozenset({"SELECT", "WITH", "EXPLAIN"})
+_ALLOWED_START_KEYWORDS = frozenset({"SELECT", "WITH"})
 _FORBIDDEN_SQL_KEYWORDS = frozenset({
     "INSERT",
     "UPDATE",
@@ -51,19 +54,41 @@ _FORBIDDEN_SQL_KEYWORDS = frozenset({
     "RETURNING",
     "LOAD_EXTENSION",
     "UPSERT",
+    "EXPLAIN",
 })
-_KEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
+_FORBIDDEN_SQL_FUNCTIONS = frozenset({
+    "WRITEFILE",
+    "READFILE",
+    "EDIT",
+    "ZIPFILE",
+    "ZIPFILE_CDS",
+    "FTS3_TOKENIZER",
+    "FTS5_SOURCE_ID",
+    "SQLCIPHER_EXPORT",
+    "LOAD_EXTENSION",
+    "SQLITE_COMPILEOPTION_GET",
+    "SQLITE_COMPILEOPTION_USED",
+    "SQLITE_SOURCE_ID",
+    "EVAL",
+})
+_KEY_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_READONLY_AUTH_ACTIONS = frozenset({
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_FUNCTION,
+    getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+})
 
 
 def _normalize_key_hex(raw_val: Any) -> str:
     raw = raw_val.get("enc_key") if isinstance(raw_val, Mapping) else raw_val
     if not isinstance(raw, str):
-        raise ValueError("Encryption key must be a hex string")
+        raise ValueError("Encryption key must be a 64-character hex string")
     cleaned = raw.strip()
     if (cleaned.startswith("x'") or cleaned.startswith("X'")) and cleaned.endswith("'"):
         cleaned = cleaned[2:-1]
-    if not _KEY_HEX_RE.fullmatch(cleaned) or len(cleaned) % 2 != 0:
-        raise ValueError("Invalid SQLCipher hex key format")
+    if not _KEY_HEX_RE.fullmatch(cleaned):
+        raise ValueError("Invalid SQLCipher key: expected 64 hex characters (32 bytes)")
     return cleaned.lower()
 
 
@@ -89,7 +114,7 @@ def _format_sql_literal(value: Any) -> str:
 
 
 def _scan_and_validate_readonly_sql(sql: str) -> Tuple[str, List[Tuple[int, int, str]]]:
-    """Validate SQL is a single read-only SELECT/WITH/EXPLAIN statement.
+    """Validate SQL is a single read-only SELECT/WITH statement without side-effecting functions.
 
     Returns ``(clean_sql_without_trailing_semicolon, placeholder_spans)``.
     """
@@ -98,29 +123,31 @@ def _scan_and_validate_readonly_sql(sql: str) -> Tuple[str, List[Tuple[int, int,
     if "\x00" in sql:
         raise ValueError("NUL bytes are not permitted in SQL queries")
 
-    n = len(sql)
+    # Strip leading/trailing whitespace BEFORE scanning so placeholder spans index clean_sql directly.
+    sql_src = sql.strip()
+    n = len(sql_src)
     i = 0
-    word_tokens: List[str] = []
+    tokens: List[Tuple[str, str]] = []
     placeholders: List[Tuple[int, int, str]] = []
     semicolon_positions: List[int] = []
     trailing_content_after_semi = False
 
     while i < n:
-        ch = sql[i]
+        ch = sql_src[i]
 
         if ch.isspace():
             i += 1
             continue
 
         # Line comment: -- ...
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            end = sql.find("\n", i + 2)
+        if ch == "-" and i + 1 < n and sql_src[i + 1] == "-":
+            end = sql_src.find("\n", i + 2)
             i = n if end == -1 else end + 1
             continue
 
         # Block comment: /* ... */
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
+        if ch == "/" and i + 1 < n and sql_src[i + 1] == "*":
+            end = sql_src.find("*/", i + 2)
             if end == -1:
                 raise ValueError("Unclosed block comment in SQL query")
             i = end + 2
@@ -133,8 +160,8 @@ def _scan_and_validate_readonly_sql(sql: str) -> Tuple[str, List[Tuple[int, int,
         if ch == "'":
             i += 1
             while i < n:
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
+                if sql_src[i] == "'":
+                    if i + 1 < n and sql_src[i + 1] == "'":
                         i += 2
                         continue
                     i += 1
@@ -142,30 +169,37 @@ def _scan_and_validate_readonly_sql(sql: str) -> Tuple[str, List[Tuple[int, int,
                 i += 1
             else:
                 raise ValueError("Unclosed string literal in SQL query")
+            tokens.append(("STR", ""))
             continue
 
         # Double-quoted or backtick-quoted identifier
         if ch in ('"', "`"):
             quote = ch
             i += 1
+            ident_chars: List[str] = []
             while i < n:
-                if sql[i] == quote:
-                    if i + 1 < n and sql[i + 1] == quote:
+                if sql_src[i] == quote:
+                    if i + 1 < n and sql_src[i + 1] == quote:
+                        ident_chars.append(quote)
                         i += 2
                         continue
                     i += 1
                     break
+                ident_chars.append(sql_src[i])
                 i += 1
             else:
                 raise ValueError("Unclosed quoted identifier in SQL query")
+            tokens.append(("IDENT", "".join(ident_chars).upper()))
             continue
 
         # Bracketed identifier: [...]
         if ch == "[":
-            end = sql.find("]", i + 1)
+            end = sql_src.find("]", i + 1)
             if end == -1:
                 raise ValueError("Unclosed bracket identifier in SQL query")
+            ident = sql_src[i + 1 : end].upper()
             i = end + 1
+            tokens.append(("IDENT", ident))
             continue
 
         if ch == ";":
@@ -175,52 +209,57 @@ def _scan_and_validate_readonly_sql(sql: str) -> Tuple[str, List[Tuple[int, int,
 
         if ch == "?":
             placeholders.append((i, i + 1, "?"))
+            tokens.append(("PARAM", "?"))
             i += 1
             continue
 
-        if ch in (":", "@", "$") and i + 1 < n and (sql[i + 1].isalpha() or sql[i + 1] == "_"):
+        if ch == ":" and i + 1 < n and (sql_src[i + 1].isalpha() or sql_src[i + 1] == "_"):
             start = i
             i += 2
-            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+            while i < n and (sql_src[i].isalnum() or sql_src[i] == "_"):
                 i += 1
-            placeholders.append((start, i, sql[start:i]))
+            name = sql_src[start:i]
+            placeholders.append((start, i, name))
+            tokens.append(("PARAM", name))
             continue
+
+        if ch in ("@", "$") and i + 1 < n and (sql_src[i + 1].isalpha() or sql_src[i + 1] == "_"):
+            raise ValueError("Only '?' and ':name' SQL placeholders are supported")
 
         if ch.isalpha() or ch == "_":
             start = i
             i += 1
-            while i < n and (sql[i].isalnum() or sql[i] == "_"):
+            while i < n and (sql_src[i].isalnum() or sql_src[i] == "_"):
                 i += 1
-            word_tokens.append(sql[start:i].upper())
+            tokens.append(("WORD", sql_src[start:i].upper()))
             continue
 
+        tokens.append(("PUNCT", ch))
         i += 1
 
     if len(semicolon_positions) > 1 or trailing_content_after_semi:
         raise ValueError("Multiple SQL statements are not allowed")
 
-    if not word_tokens or word_tokens[0] not in _ALLOWED_START_KEYWORDS:
-        raise ValueError("Only read-only SELECT, WITH, or EXPLAIN queries are permitted")
+    word_tokens = [val for kind, val in tokens if kind == "WORD"]
+    if not word_tokens or tokens[0][0] != "WORD" or tokens[0][1] not in _ALLOWED_START_KEYWORDS:
+        raise ValueError("Only read-only SELECT or WITH queries are permitted")
 
-    if word_tokens[0] == "EXPLAIN":
-        idx = 1
-        if len(word_tokens) >= 4 and word_tokens[1:3] == ["QUERY", "PLAN"]:
-            idx = 3
-        if idx >= len(word_tokens) or word_tokens[idx] not in ("SELECT", "WITH"):
-            raise ValueError("EXPLAIN queries must wrap SELECT or WITH")
-
-    for pos, tok in enumerate(word_tokens):
-        if tok in _FORBIDDEN_SQL_KEYWORDS:
-            raise ValueError(f"Mutating or restricted SQL keyword rejected: {tok}")
-        if tok == "REPLACE" and pos + 1 < len(word_tokens) and word_tokens[pos + 1] == "INTO":
-            raise ValueError("Mutating SQL statement rejected: REPLACE INTO")
+    for pos, (kind, tok) in enumerate(tokens):
+        if kind == "WORD":
+            if tok in _FORBIDDEN_SQL_KEYWORDS:
+                raise ValueError(f"Mutating or restricted SQL keyword rejected: {tok}")
+            if tok == "REPLACE" and pos + 1 < len(tokens) and tokens[pos + 1] == ("WORD", "INTO"):
+                raise ValueError("Mutating SQL statement rejected: REPLACE INTO")
+        if kind in ("WORD", "IDENT"):
+            if tok in _FORBIDDEN_SQL_FUNCTIONS and pos + 1 < len(tokens) and tokens[pos + 1] == ("PUNCT", "("):
+                raise ValueError(f"Restricted SQL function rejected: {tok}")
 
     if semicolon_positions:
         semi_idx = semicolon_positions[0]
-        clean_sql = sql[:semi_idx].strip()
+        clean_sql = sql_src[:semi_idx].rstrip()
         placeholders = [p for p in placeholders if p[1] <= semi_idx]
     else:
-        clean_sql = sql.strip()
+        clean_sql = sql_src
 
     return clean_sql, placeholders
 
@@ -302,8 +341,23 @@ def _parse_cli_json_rows(stdout: str) -> List[Dict[str, Any]]:
     return []
 
 
+def _readonly_authorizer(
+    action: int,
+    _arg1: Optional[str],
+    arg2: Optional[str],
+    _dbname: Optional[str],
+    _source: Optional[str],
+) -> int:
+    if action not in _READONLY_AUTH_ACTIONS:
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_FUNCTION and arg2:
+        if str(arg2).strip().upper() in _FORBIDDEN_SQL_FUNCTIONS:
+            return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 class LiveSQLCipherPool:
-    """Read-only live SQLCipher query pool supporting native drivers and CLI fallback."""
+    """Read-only live SQLCipher query pool using isolated private snapshots."""
 
     def __init__(
         self,
@@ -323,6 +377,7 @@ class LiveSQLCipherPool:
         self._cli_path: Optional[Path] = None
         self._backend_name: str = "none"
         self._connections: Dict[str, Tuple[Any, Fingerprint]] = {}
+        self._stage_dirs: Dict[str, Path] = {}
         self._fingerprints: Dict[str, Fingerprint] = {}
 
         self._detect_backend()
@@ -374,19 +429,20 @@ class LiveSQLCipherPool:
             raise ValueError(f"Path escapes db_dir: {rel_path}") from exc
         return norm_rel, resolved
 
+    @staticmethod
+    def _stat_pair(path: Path) -> Tuple[int, int]:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+
     def fingerprint(self, rel_path: str) -> Optional[Fingerprint]:
         """Return ``((db_mtime_ns, db_size), (wal_mtime_ns, wal_size))`` or None if missing."""
         _, db_path = self._resolve_rel_path(rel_path)
         if not db_path.is_file():
             return None
-        db_st = db_path.stat()
+        db_fp = self._stat_pair(db_path)
         wal_path = Path(str(db_path) + "-wal")
-        if wal_path.is_file():
-            wal_st = wal_path.stat()
-            wal_fp = (wal_st.st_mtime_ns, wal_st.st_size)
-        else:
-            wal_fp = (0, 0)
-        return ((db_st.st_mtime_ns, db_st.st_size), wal_fp)
+        wal_fp = self._stat_pair(wal_path) if wal_path.is_file() else (0, 0)
+        return (db_fp, wal_fp)
 
     def status(self) -> Dict[str, Any]:
         """Return non-secret pool status and cached shard metadata."""
@@ -399,21 +455,87 @@ class LiveSQLCipherPool:
                 "db_dir": str(self.db_dir),
                 "configured_keys": len(self._keys_map),
                 "open_connections": len(self._connections),
+                "staged_snapshots": len(self._stage_dirs),
                 "cached_shards": sorted(self._fingerprints.keys()),
                 "read_only": True,
             }
 
-    def _open_native_connection(self, db_path: Path, key_hex: str) -> Any:
+    def _evict_shard(self, norm_rel: str) -> None:
+        cached = self._connections.pop(norm_rel, None)
+        if cached is not None:
+            conn, _ = cached
+            try:
+                conn.close()
+            except Exception:
+                pass
+        stage_dir = self._stage_dirs.pop(norm_rel, None)
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        self._fingerprints.pop(norm_rel, None)
+
+    def _copy_snapshot_files(self, db_path: Path, stage_dir: Path) -> Path:
+        snap_db = stage_dir / db_path.name
+        shutil.copy2(db_path, snap_db)
+        os.chmod(snap_db, 0o600)
+
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.is_file():
+                snap_sidecar = stage_dir / (db_path.name + suffix)
+                shutil.copy2(sidecar, snap_sidecar)
+                os.chmod(snap_sidecar, 0o600)
+        return snap_db
+
+    def _ensure_snapshot(self, norm_rel: str, db_path: Path, current_fp: Fingerprint) -> Tuple[Path, Fingerprint]:
+        cached_stage = self._stage_dirs.get(norm_rel)
+        cached_fp = self._fingerprints.get(norm_rel)
+        if cached_stage is not None and cached_fp == current_fp:
+            snap_db = cached_stage / db_path.name
+            if snap_db.is_file():
+                return snap_db, current_fp
+
+        self._evict_shard(norm_rel)
+
+        stage_dir = Path(tempfile.mkdtemp(prefix="wxmcp_live_"))
+        os.chmod(stage_dir, 0o700)
+        try:
+            fp_before = current_fp
+            snap_db = self._copy_snapshot_files(db_path, stage_dir)
+            fp_after = self.fingerprint(norm_rel)
+            if fp_after is not None and fp_after != fp_before:
+                # One retry if the live DB/WAL moved while staging
+                for p in stage_dir.iterdir():
+                    p.unlink(missing_ok=True)
+                fp_before = fp_after
+                snap_db = self._copy_snapshot_files(db_path, stage_dir)
+                fp_after = self.fingerprint(norm_rel) or fp_before
+
+            self._stage_dirs[norm_rel] = stage_dir
+            self._fingerprints[norm_rel] = fp_after or fp_before
+            return snap_db, (fp_after or fp_before)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            self._fingerprints.pop(norm_rel, None)
+            raise
+
+    def _open_native_connection(self, snap_db: Path, key_hex: str) -> Any:
         assert self._driver_mod is not None
-        uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+        uri = f"{snap_db.resolve().as_uri()}?mode=ro"
         try:
             conn = self._driver_mod.connect(uri, uri=True, check_same_thread=False)
         except TypeError:
-            conn = self._driver_mod.connect(str(db_path))
+            try:
+                conn = self._driver_mod.connect(uri, uri=True)
+            except TypeError as exc:
+                raise RuntimeError(
+                    "SQLCipher driver does not support read-only URI mode (uri=True)"
+                ) from exc
 
         try:
             conn.execute(f"PRAGMA key = \"x'{key_hex}'\";")
             conn.execute("PRAGMA query_only = ON;")
+            if hasattr(conn, "set_authorizer"):
+                conn.set_authorizer(_readonly_authorizer)
         except Exception:
             try:
                 conn.close()
@@ -422,21 +544,23 @@ class LiveSQLCipherPool:
             raise
         return conn
 
-    def _get_native_connection(self, norm_rel: str, db_path: Path, key_hex: str, fp: Fingerprint) -> Any:
+    def _get_native_connection(
+        self, norm_rel: str, db_path: Path, key_hex: str, fp: Fingerprint
+    ) -> Any:
         cached = self._connections.get(norm_rel)
         if cached is not None:
             conn, cached_fp = cached
-            if cached_fp == fp:
+            if cached_fp == fp and norm_rel in self._stage_dirs:
                 return conn
-            try:
-                conn.close()
-            except Exception:
-                pass
-            self._connections.pop(norm_rel, None)
 
-        conn = self._open_native_connection(db_path, key_hex)
-        self._connections[norm_rel] = (conn, fp)
-        self._fingerprints[norm_rel] = fp
+        snap_db, active_fp = self._ensure_snapshot(norm_rel, db_path, fp)
+        try:
+            conn = self._open_native_connection(snap_db, key_hex)
+        except Exception:
+            self._evict_shard(norm_rel)
+            raise
+        self._connections[norm_rel] = (conn, active_fp)
+        self._fingerprints[norm_rel] = active_fp
         return conn
 
     def _query_native(
@@ -455,7 +579,7 @@ class LiveSQLCipherPool:
             rows = cur.fetchall()
             desc = getattr(cur, "description", None)
         except Exception:
-            self._evict_connection(norm_rel)
+            self._evict_shard(norm_rel)
             raise
 
         if not rows:
@@ -489,34 +613,36 @@ class LiveSQLCipherPool:
         params: Union[Sequence[Any], Mapping[str, Any]],
     ) -> List[Dict[str, Any]]:
         assert self._cli_path is not None
+        snap_db, _ = self._ensure_snapshot(norm_rel, db_path, fp)
         final_sql = _bind_sql_for_cli(clean_sql, placeholders, params)
         script = (
             f"PRAGMA key = \"x'{key_hex}'\";\n"
             "PRAGMA query_only = ON;\n"
             f"{final_sql};\n"
         )
-        res = subprocess.run(
-            [str(self._cli_path), "-readonly", "-batch", "-bail", "-noinit", "-json", str(db_path)],
-            input=script,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
-            raise RuntimeError(f"SQLCipher CLI query failed for {norm_rel}: {err}")
-
-        self._fingerprints[norm_rel] = fp
-        return _parse_cli_json_rows(res.stdout)
-
-    def _evict_connection(self, norm_rel: str) -> None:
-        cached = self._connections.pop(norm_rel, None)
-        if cached is not None:
-            conn, _ = cached
-            try:
-                conn.close()
-            except Exception:
-                pass
+        try:
+            res = subprocess.run(
+                [
+                    str(self._cli_path),
+                    "-readonly",
+                    "-batch",
+                    "-bail",
+                    "-noinit",
+                    "-json",
+                    str(snap_db),
+                ],
+                input=script,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip() or f"exit code {res.returncode}"
+                raise RuntimeError(f"SQLCipher CLI query failed for {norm_rel}: {err}")
+            return _parse_cli_json_rows(res.stdout)
+        except Exception:
+            self._evict_shard(norm_rel)
+            raise
 
     def query(
         self,
@@ -524,7 +650,7 @@ class LiveSQLCipherPool:
         sql: str,
         params: Union[Sequence[Any], Mapping[str, Any]] = (),
     ) -> List[Dict[str, Any]]:
-        """Execute a strictly read-only SQL query against an encrypted shard."""
+        """Execute a strictly read-only SQL query against an isolated snapshot of an encrypted shard."""
         clean_sql, placeholders = _scan_and_validate_readonly_sql(sql)
 
         with self._lock:
@@ -547,14 +673,26 @@ class LiveSQLCipherPool:
             return self._query_cli(norm_rel, db_path, key_hex, fp, clean_sql, placeholders, params)
 
     def close_all(self) -> None:
-        """Close all cached SQLCipher connections and clear fingerprint cache."""
+        """Close all cached SQLCipher connections, remove staged snapshots, and clear caches."""
         with self._lock:
-            for norm_rel in list(self._connections.keys()):
-                self._evict_connection(norm_rel)
-            self._fingerprints.clear()
+            all_keys = set(self._connections.keys()) | set(self._stage_dirs.keys()) | set(
+                self._fingerprints.keys()
+            )
+            for norm_rel in list(all_keys):
+                self._evict_shard(norm_rel)
+
+    def close(self) -> None:
+        """Alias for close_all()."""
+        self.close_all()
 
     def __enter__(self) -> LiveSQLCipherPool:
         return self
 
     def __exit__(self, *_args: Any) -> None:
         self.close_all()
+
+    def __del__(self) -> None:
+        try:
+            self.close_all()
+        except Exception:
+            pass

@@ -8,7 +8,9 @@ description: Operate macOS WeChat 4.x local history, timelines, pre-meeting doss
 Local-first macOS WeChat (4.0 / 4.1 / 4.2) history intelligence, SQLCipher decryption, and MCP workflow guide.
 Install this skill via `npx skills add Popcornnnnnnnn/wechat-mcp`.
 
-## 1. Cold-Start Verification
+> **Version availability:** `doctor`, `demo`, `setup`, `info`, `keys --image-keys-only`, `keys --method auto|lldb|vm`, `sync`, `mcp`, `api`, `serve`, `dossier`, `favorites`, `index`, `find`, and `recall` are active CLI/MCP commands in v0.2.3/v0.3.0. `TimelineReader`, `PrivacyPolicy` (`redact_text`, `redact_message`), and `LiveSQLCipherPool` are available now as Python library APIs; their CLI/config entrypoints (`wechat-mcp timeline`, `import-zip`, `report`, `keys --shadow-bootstrap`, `keys --import`, and automatic `WECHAT_EXCLUDED_*` / `--redact` CLI wiring) are scheduled for **v0.4.0** (verify with `wechat-mcp --help` on the installed build).
+
+## 1. Cold-Start Verification (Active CLI)
 
 Run read-only diagnostics before accessing any live WeChat storage:
 
@@ -31,24 +33,21 @@ wechat-mcp setup --client claude-desktop --demo --write
 
 Choose the safest key acquisition path supported by the host:
 
-- **Offline V2 image keys (no SIP change required):**
+- **Offline V2 image keys (active CLI, no SIP change required):**
   ```bash
   wechat-mcp keys --image-keys-only
   ```
-- **No-SIP shadow WeChat bootstrap (stock SIP intact):**
-  ```bash
-  wechat-mcp keys --shadow-bootstrap
-  ```
-- **BYOK / existing key import:**
-  ```bash
-  wechat-mcp keys --import ~/.config/wechat-mcp/imported-keys.json
-  ```
-- **Standard live extraction (when SIP debugging restrictions are relaxed):**
+- **Standard live extraction (active CLI when SIP debugging restrictions are relaxed):**
   ```bash
   wechat-mcp keys --method auto --output ~/.config/wechat-mcp/keys.json
   ```
+- **No-SIP shadow WeChat bootstrap & BYOK import (CLI wiring in v0.4.0):**
+  ```bash
+  wechat-mcp keys --shadow-bootstrap
+  wechat-mcp keys --import ~/.config/wechat-mcp/imported-keys.json
+  ```
 
-Decrypt and checkpoint WAL updates into local snapshots:
+Decrypt and checkpoint WAL updates into local snapshots (`~/.local/share/wechat-mcp/decrypted/message/message_0.db`, `contact/contact.db`, `session/session.db`):
 
 ```bash
 wechat-mcp sync
@@ -57,33 +56,40 @@ wechat-mcp sync --refresh   # also triggers Moments refresh when needed
 
 ## 3. Core Workflows
 
+### Active in v0.2.3/v0.3.0 (CLI & MCP)
+
 | Workflow | Command | Purpose |
 |---|---|---|
-| **Timeline** | `wechat-mcp timeline --limit 50 --order desc --redact` | Cross-session chronological feed (`all` \| `dm` \| `group`) with cursor pagination |
 | **Dossier** | `wechat-mcp dossier "Alice" --days 90` | Offline pre-meeting brief (DMs, shared groups, Moments, media, recalls, Favorites, open loops) |
 | **Favorites** | `wechat-mcp favorites -q "roadmap" --tag work` | Query parsed `favorite.db` entries with CDN/auth query tokens stripped |
 | **Unified Find** | `wechat-mcp find "invoice"` | Search across chats, Favorites, Apple Vision OCR (`index --images`), and voice STT (`index --voice`) |
-| **ZIP Import** | `wechat-mcp import-zip ./export.zip` | Ingest exported WeChat backup ZIP archives into isolated local storage |
-| **Report** | `wechat-mcp report --redact` | Build structured evidence/summary reports with privacy filtering and redaction |
 
-See [references/workflows.md](references/workflows.md) for full flag combinations, cursor pagination, MCP client configuration, and troubleshooting.
+### Library Modules Now / CLI Entrypoints Wired in v0.4.0
+
+| Workflow | Python Library API (Available Now) | Planned v0.4.0 CLI Entrypoint |
+|---|---|---|
+| **Timeline** | `wechat_mcp.db.timeline.TimelineReader(reader, privacy_policy=...)` | `wechat-mcp timeline --limit 50 --order desc --redact` |
+| **ZIP Import** | — (v0.4.0 feature branch) | `wechat-mcp import-zip ./export.zip` |
+| **Report** | — (v0.4.0 feature branch) | `wechat-mcp report --redact` |
+| **Live SQLCipher** | `wechat_mcp.db.live_sqlcipher.LiveSQLCipherPool(db_dir, keys_map)` | Staged read-only snapshot queries over live shards |
+
+See [references/workflows.md](references/workflows.md) for Python library snippets, full flag combinations, cursor pagination, MCP client setup, and troubleshooting.
 
 ## 4. Privacy Hide-List & `--redact`
 
-Protect sensitive conversations before surfacing history to an agent or report:
+`wechat_mcp.privacy.PrivacyPolicy` (`from_env_and_config`), `redact_text`, and `redact_message` are implemented in the Python library now; automatic CLI/MCP `config.json` and `--redact` flag wiring lands in **v0.4.0**:
 
-- **Hide-list configuration** in `~/.config/wechat-mcp/config.json` (`excluded_contacts`, `excluded_groups`, `excluded_tags`) or environment variables:
-  - `WECHAT_EXCLUDED_CONTACTS` (comma-separated usernames, remarks, or nicknames)
-  - `WECHAT_EXCLUDED_GROUPS` (comma-separated group IDs or display names)
-  - `WECHAT_EXCLUDED_TAGS` (comma-separated tags)
-- Matching is case-insensitive and whitespace-normalized across username, remark, nickname, and tags.
-- Excluded sessions are skipped by default; pass `--include-hidden` only when the user explicitly requests hidden items.
-- Pass `--redact` before sharing outputs or sending text to external LLMs. Redaction masks CN mobile and international phone numbers, emails, 18-digit CN IDs, 13–19 digit card/account runs (while sparing timestamps and UUIDs), API keys/tokens (`sk-`, `ghp_`, `gho_`, `AIza`, `AKIA`, `xoxb-`, `Bearer`), PEM private key blocks, SQLCipher hex key pragmas, and optionally URLs.
+- **Hide-list inputs** (`PrivacyPolicy.from_env_and_config`, and v0.4.0 `config.json` / env wiring):
+  - Config keys: `excluded_contacts`, `excluded_groups`, `excluded_tags`
+  - Environment variables (comma-separated): `WECHAT_EXCLUDED_CONTACTS`, `WECHAT_EXCLUDED_GROUPS`, `WECHAT_EXCLUDED_TAGS`
+- Matching is case-insensitive and whitespace-normalized across username, remark, nickname, alias, tags, and `Msg_<md5>` table hashes.
+- Excluded sessions are skipped by default (`include_hidden=False` in `TimelineReader`; `--include-hidden` in v0.4.0 CLI only when explicitly requested).
+- Redaction (`redact_text` / `redact_message`, and `--redact` in v0.4.0 CLI) masks CN mobile and international phone numbers, emails, 18-digit CN IDs, 13–19 digit card/account runs (while sparing timestamps and UUIDs), API keys/tokens (`sk-`, `ghp_`, `gho_`, `AIza`, `AKIA`, `xoxb-`, `Bearer`), PEM private key blocks, SQLCipher hex key pragmas, and optionally URLs.
 
 ## 5. Strict Key-Hygiene & Safety Rules
 
 1. **Never inspect or echo raw secrets:** Never print, quote, log, or paste `keys.json` contents, SQLCipher 64-hex keys, `x'<hex>'` pragmas, `WECHAT_IMAGE_AES_KEY`, or `api-token` into chat, markdown reports, or Git commits.
 2. **Enforce owner-only permissions:** Keep `keys.json`, `api-token`, and decrypted `.db` files at `0600` inside `0700` directories; never relocate decrypted databases into repo workspaces or shared folders.
-3. **Prefer non-invasive paths first:** Default to `doctor`, `--demo`, `--image-keys-only`, `--shadow-bootstrap`, or `--import` rather than instructing users to disable macOS SIP.
+3. **Prefer non-invasive paths first:** Default to `doctor`, `--demo`, `--image-keys-only`, or v0.4.0 `--shadow-bootstrap` / `--import` rather than instructing users to disable macOS SIP.
 4. **Preserve outbound read-only defaults:** Never bypass `SendSafetyPolicy`, allowlists, or `send-queue` approvals; outbound sending requires explicit user authorization and adapter configuration.
-5. **Verify before reporting:** Treat missing decrypted shards or unverified media caches explicitly rather than guessing or claiming unrun checks passed.
+5. **Verify before reporting:** Treat missing decrypted shards, un-wired CLI flags, or unverified media caches explicitly rather than guessing or claiming unrun checks passed.

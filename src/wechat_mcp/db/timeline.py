@@ -21,9 +21,9 @@ import contextlib
 import json
 import logging
 from pathlib import Path
+import re
 import sqlite3
-import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 
 from wechat_mcp.db.decompress import decompress_content
@@ -36,6 +36,7 @@ logger = logging.getLogger("wechat_mcp.db.timeline")
 _VALID_ORDERS = ("desc", "asc")
 _VALID_SESSION_TYPES = ("all", "dm", "group")
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
+_MSG_TABLE_NAME_RE = re.compile(r"^Msg_[0-9a-fA-F]{32}$")
 _MAX_SESSION_SCAN_BATCHES = 20
 
 
@@ -46,11 +47,27 @@ def _norm(value: Any) -> str:
     return " ".join(text.strip().split()).casefold()
 
 
+def _compute_snapshot_at(shard_paths: Sequence[Path]) -> Optional[int]:
+    """Return latest mtime (epoch seconds) across decrypted shard files and WALs, or None."""
+    latest: Optional[int] = None
+    for shard_path in shard_paths:
+        for candidate in (shard_path, Path(str(shard_path) + "-wal")):
+            try:
+                if candidate.is_file():
+                    mtime = int(candidate.stat().st_mtime)
+                    if latest is None or mtime > latest:
+                        latest = mtime
+            except OSError:
+                continue
+    return latest
+
+
 def _encode_cursor(
     *,
     ts: int,
     session: str,
     local_id: int,
+    shard: str,
     order: str,
 ) -> str:
     payload = {
@@ -58,17 +75,17 @@ def _encode_cursor(
         "ts": int(ts),
         "session": str(session),
         "local_id": int(local_id),
+        "shard": str(shard),
         "order": order,
     }
     raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii")
 
 
-def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int]:
+def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, str]:
     if not isinstance(cursor, str) or not cursor.strip():
         raise ValueError("Invalid timeline cursor")
     token = cursor.strip()
-    # Accept unpadded or padded urlsafe base64
     pad = "=" * (-len(token) % 4)
     try:
         decoded = base64.urlsafe_b64decode(token + pad)
@@ -85,6 +102,7 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int]:
     ts = payload.get("ts")
     session = payload.get("session")
     local_id = payload.get("local_id")
+    shard = payload.get("shard", "")
     if (
         isinstance(ts, bool)
         or not isinstance(ts, int)
@@ -92,9 +110,10 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int]:
         or not session
         or isinstance(local_id, bool)
         or not isinstance(local_id, int)
+        or not isinstance(shard, str)
     ):
         raise ValueError("Invalid timeline cursor payload")
-    return ts, session, local_id
+    return ts, session, local_id, shard
 
 
 class TimelineReader:
@@ -252,7 +271,7 @@ class TimelineReader:
     ) -> Dict[str, Any]:
         keys = set(row.keys())
         raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
-        shard_tag = raw_shard or "main"
+        shard_tag = str(raw_shard or "main")
         real_sender = row["real_sender_id"] or 0
         sender_wxid, sender_name = self.reader.sender.resolve(shard_tag, real_sender)
 
@@ -295,12 +314,15 @@ class TimelineReader:
         since: int,
         until: Optional[int],
         order: str,
-        cursor_key: Optional[Tuple[int, str, int]],
+        cursor_key: Optional[Tuple[int, str, int, str]],
         need_count: int,
         sender_norm: Optional[str],
         contact_cache: Mapping[str, Mapping[str, str]],
     ) -> Tuple[List[Dict[str, Any]], bool]:
-        """Fetch bounded slice of matching rows for one session using keyset seek."""
+        """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
+        if not _MSG_TABLE_NAME_RE.fullmatch(tname):
+            raise ValueError(f"Invalid message table identifier: {tname!r}")
+
         base_clauses: List[str] = []
         base_params: List[Any] = []
         if since > 0:
@@ -311,14 +333,21 @@ class TimelineReader:
             base_params.append(until)
 
         if cursor_key is not None:
-            c_ts, c_sess, c_lid = cursor_key
+            c_ts, c_sess, c_lid, c_shard = cursor_key
             if order == "desc":
                 if session > c_sess:
                     base_clauses.append("create_time < ?")
                     base_params.append(c_ts)
                 elif session == c_sess:
-                    base_clauses.append("(create_time < ? OR (create_time = ? AND local_id < ?))")
-                    base_params.extend([c_ts, c_ts, c_lid])
+                    if c_shard:
+                        base_clauses.append(
+                            "(create_time < ? OR (create_time = ? AND local_id < ?) "
+                            "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') < ?))"
+                        )
+                        base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
+                    else:
+                        base_clauses.append("(create_time < ? OR (create_time = ? AND local_id < ?))")
+                        base_params.extend([c_ts, c_ts, c_lid])
                 else:
                     base_clauses.append("create_time <= ?")
                     base_params.append(c_ts)
@@ -327,14 +356,23 @@ class TimelineReader:
                     base_clauses.append("create_time > ?")
                     base_params.append(c_ts)
                 elif session == c_sess:
-                    base_clauses.append("(create_time > ? OR (create_time = ? AND local_id > ?))")
-                    base_params.extend([c_ts, c_ts, c_lid])
+                    if c_shard:
+                        base_clauses.append(
+                            "(create_time > ? OR (create_time = ? AND local_id > ?) "
+                            "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') > ?))"
+                        )
+                        base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
+                    else:
+                        base_clauses.append("(create_time > ? OR (create_time = ? AND local_id > ?))")
+                        base_params.extend([c_ts, c_ts, c_lid])
                 else:
                     base_clauses.append("create_time >= ?")
                     base_params.append(c_ts)
 
         dir_sql = "DESC" if order == "desc" else "ASC"
-        order_sql = f"ORDER BY create_time {dir_sql}, local_id {dir_sql}"
+        order_sql = (
+            f"ORDER BY create_time {dir_sql}, local_id {dir_sql}, COALESCE(_shard, 'main') {dir_sql}"
+        )
         cols_sql = (
             "local_id, server_id, local_type, sort_seq, real_sender_id, "
             "create_time, status, source, message_content, compress_content, "
@@ -346,7 +384,9 @@ class TimelineReader:
             sql = f'SELECT {cols_sql} FROM "v_{tname}" {where_sql} {order_sql} LIMIT ?;'
             try:
                 return conn.execute(sql, (*params, row_limit)).fetchall()
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if "WCDB_CT_message_content" not in str(exc):
+                    raise
                 fallback_cols = (
                     "local_id, server_id, local_type, sort_seq, real_sender_id, "
                     "create_time, status, source, message_content, compress_content, _shard"
@@ -374,17 +414,20 @@ class TimelineReader:
         batch_size = max(need_count * 4, 200)
         max_scan = max(need_count * 50, 5000)
         scanned_rows = 0
-        inner_cursor: Optional[Tuple[int, int]] = None
+        inner_cursor: Optional[Tuple[int, int, str]] = None
         scan_capped = False
 
         while len(matched) < need_count and scanned_rows < max_scan:
             clauses = list(base_clauses)
             params = list(base_params)
             if inner_cursor is not None:
-                i_ts, i_lid = inner_cursor
+                i_ts, i_lid, i_shard = inner_cursor
                 op = "<" if order == "desc" else ">"
-                clauses.append(f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?))")
-                params.extend([i_ts, i_ts, i_lid])
+                clauses.append(
+                    f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?) "
+                    f"OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') {op} ?))"
+                )
+                params.extend([i_ts, i_ts, i_lid, i_ts, i_lid, i_shard])
 
             rows = _run_select(clauses, params, min(batch_size, max_scan - scanned_rows))
             if not rows:
@@ -409,7 +452,16 @@ class TimelineReader:
                         break
 
             last_row = rows[-1]
-            inner_cursor = (int(last_row["create_time"] or 0), int(last_row["local_id"]))
+            last_shard = str(
+                last_row["_shard"]
+                if ("_shard" in last_row.keys() and last_row["_shard"])
+                else "main"
+            )
+            inner_cursor = (
+                int(last_row["create_time"] or 0),
+                int(last_row["local_id"]),
+                last_shard,
+            )
             if len(rows) < batch_size:
                 break
 
@@ -444,7 +496,7 @@ class TimelineReader:
             )
 
         clamped_limit = max(1, min(int(limit), 1000))
-        since_val = int(since or 0)
+        since_val = max(0, int(since or 0))
         until_val = int(until) if until is not None else None
         cursor_key = (
             _decode_cursor(cursor, expected_order=norm_order)
@@ -483,8 +535,16 @@ class TimelineReader:
 
         sessions_included = len(included_sessions)
         sessions_scanned = 0
+        sessions_errored = 0
+        sessions_skipped = 0
+        shards_queried = 0
         scan_capped = False
+        had_error = False
         collected: List[Dict[str, Any]] = []
+
+        shards = getattr(self.reader, "shards", None)
+        discovered_shards = shards.discover_shards() if shards is not None else []
+        snapshot_at = _compute_snapshot_at(discovered_shards)
 
         if until_val is not None and since_val > until_val:
             return {
@@ -494,11 +554,16 @@ class TimelineReader:
                 "has_more": False,
                 "next_cursor": None,
                 "meta": {
-                    "freshness": int(time.time()),
+                    "freshness": snapshot_at,
+                    "snapshot_at": snapshot_at,
+                    "excluded_count": sessions_excluded,
+                    "shards_queried": 0,
                     "coverage": {
                         "sessions_scanned": 0,
                         "sessions_excluded": sessions_excluded,
                         "sessions_included": sessions_included,
+                        "sessions_errored": 0,
+                        "sessions_skipped": 0,
                     },
                     "truncated": False,
                     "redacted": bool(redact),
@@ -507,55 +572,77 @@ class TimelineReader:
                 },
             }
 
-        shards = getattr(self.reader, "shards", None)
-        if shards is not None and included_sessions:
-            with shards._lock:
-                discovered = shards.discover_shards()
-                if discovered:
-                    try:
-                        conn = shards.get_connection()
-                    except Exception as exc:
-                        logger.debug("Unable to open shards connection: %s", exc)
-                        conn = None
+        if included_sessions:
+            if shards is None or not discovered_shards:
+                had_error = True
+                sessions_errored = sessions_included
+            else:
+                with shards._lock:
+                    discovered_shards = shards.discover_shards()
+                    snapshot_at = _compute_snapshot_at(discovered_shards)
+                    if not discovered_shards:
+                        had_error = True
+                        sessions_errored = sessions_included
+                    else:
+                        try:
+                            conn = shards.get_connection()
+                        except Exception as exc:
+                            logger.debug("Unable to open shards connection: %s", exc)
+                            conn = None
+                            had_error = True
+                            sessions_errored = sessions_included
 
-                    if conn is not None:
-                        sender = getattr(self.reader, "sender", None)
-                        contact_cache = (
-                            dict(getattr(sender, "_contact_cache", {}) or {})
-                            if sender is not None
-                            else {}
-                        )
-                        need_count = clamped_limit + 1
-                        for sess in included_sessions:
-                            uname = sess["username"]
-                            tname = uname if uname.startswith("Msg_") else md5_table(uname)
-                            if not shards.table_exists(tname):
-                                continue
-                            sessions_scanned += 1
-                            try:
-                                slice_msgs, capped = self._fetch_session_slice(
-                                    conn,
-                                    tname=tname,
-                                    session=uname,
-                                    session_display_name=sess["display_name"],
-                                    is_group=sess["is_group"],
-                                    since=since_val,
-                                    until=until_val,
-                                    order=norm_order,
-                                    cursor_key=cursor_key,
-                                    need_count=need_count,
-                                    sender_norm=sender_norm,
-                                    contact_cache=contact_cache,
-                                )
+                        if conn is not None:
+                            shards_queried = len(discovered_shards)
+                            sender = getattr(self.reader, "sender", None)
+                            contact_cache = (
+                                dict(getattr(sender, "_contact_cache", {}) or {})
+                                if sender is not None
+                                else {}
+                            )
+                            need_count = clamped_limit + 1
+                            for sess in included_sessions:
+                                uname = sess["username"]
+                                tname = uname if uname.startswith("Msg_") else md5_table(uname)
+                                if not _MSG_TABLE_NAME_RE.fullmatch(tname):
+                                    sessions_errored += 1
+                                    had_error = True
+                                    continue
+                                if not shards.table_exists(tname):
+                                    sessions_skipped += 1
+                                    continue
+                                try:
+                                    slice_msgs, capped = self._fetch_session_slice(
+                                        conn,
+                                        tname=tname,
+                                        session=uname,
+                                        session_display_name=sess["display_name"],
+                                        is_group=sess["is_group"],
+                                        since=since_val,
+                                        until=until_val,
+                                        order=norm_order,
+                                        cursor_key=cursor_key,
+                                        need_count=need_count,
+                                        sender_norm=sender_norm,
+                                        contact_cache=contact_cache,
+                                    )
+                                except (sqlite3.Error, ValueError) as exc:
+                                    logger.debug("Timeline slice query failed for %s: %s", uname, exc)
+                                    sessions_errored += 1
+                                    had_error = True
+                                    continue
+                                sessions_scanned += 1
                                 collected.extend(slice_msgs)
                                 if capped:
                                     scan_capped = True
-                            except sqlite3.Error as exc:
-                                logger.debug("Timeline slice query failed for %s: %s", uname, exc)
-                                continue
 
         collected.sort(
-            key=lambda m: (int(m["create_time"]), str(m["session"]), int(m["local_id"])),
+            key=lambda m: (
+                int(m["create_time"]),
+                str(m["session"]),
+                int(m["local_id"]),
+                str(m["shard"]),
+            ),
             reverse=(norm_order == "desc"),
         )
 
@@ -568,6 +655,7 @@ class TimelineReader:
                 ts=int(tail["create_time"]),
                 session=str(tail["session"]),
                 local_id=int(tail["local_id"]),
+                shard=str(tail["shard"]),
                 order=norm_order,
             )
 
@@ -581,13 +669,18 @@ class TimelineReader:
             "has_more": has_more,
             "next_cursor": next_cursor,
             "meta": {
-                "freshness": int(time.time()),
+                "freshness": snapshot_at,
+                "snapshot_at": snapshot_at,
+                "excluded_count": sessions_excluded,
+                "shards_queried": shards_queried,
                 "coverage": {
                     "sessions_scanned": sessions_scanned,
                     "sessions_excluded": sessions_excluded,
                     "sessions_included": sessions_included,
+                    "sessions_errored": sessions_errored,
+                    "sessions_skipped": sessions_skipped,
                 },
-                "truncated": bool(has_more or scan_capped),
+                "truncated": bool(has_more or scan_capped or had_error),
                 "redacted": bool(redact),
                 "order": norm_order,
                 "source": "local_decrypted_shards",
