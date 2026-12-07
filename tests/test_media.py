@@ -461,6 +461,7 @@ def test_mcp_image_and_audio_derive_on_demand_ocr_and_transcribe(
         {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "1", "ocr": True},
     )
     assert ocr_unavail["ocr_available"] is False and ocr_unavail["ocr_text"] == ""
+    assert "No local OCR backend" in ocr_unavail["ocr_reason"]
     stt_unavail = server.call_tool_sync(
         "wechat_core_audio_derive",
         {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "2", "transcribe": True},

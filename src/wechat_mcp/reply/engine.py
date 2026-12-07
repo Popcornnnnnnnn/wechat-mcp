@@ -146,6 +146,16 @@ class ReplyEngine:
         if result.state == DeliveryState.SENT:
             self.ledger.mark_sent(req.idempotency_key)
             stats["sent"] += 1
+        elif result.state == DeliveryState.STAGED:
+            self.ledger.mark_staged(req.idempotency_key)
+            stats["staged"] = stats.get("staged", 0) + 1
+        elif result.state == DeliveryState.AWAITING_APPROVAL:
+            self.ledger.mark_awaiting_approval(
+                req.idempotency_key,
+                result.detail,
+                metadata_update={"bridge_approval_required": True},
+            )
+            stats["awaiting_approval"] = stats.get("awaiting_approval", 0) + 1
         elif result.state == DeliveryState.UNWIRED:
             self.ledger.mark_unwired(req.idempotency_key, result.detail)
             stats["unwired"] += 1

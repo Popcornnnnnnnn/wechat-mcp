@@ -1349,3 +1349,23 @@ def test_doctor_json_send_field_vs_env_timeout_failures(
         assert by_id_to["outbound_send"]["status"] == "fail"
         assert "WECHAT_SEND_TIMEOUT" in by_id_to["outbound_send"]["summary"]
         assert "config_file" not in by_id_to
+
+
+def test_send_queue_status_json_without_ledger_includes_staged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """CLI `send-queue status --json` includes staged=0 even before any ledger file exists."""
+    from click.testing import CliRunner
+
+    from wechat_mcp.cli import main
+
+    missing_ledger = tmp_path / "does_not_exist.sqlite"
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(missing_ledger))
+    monkeypatch.setattr(
+        "wechat_mcp.cli._load_cli_config_strict",
+        lambda *_a, **_kw: (None, None),
+    )
+    res = CliRunner().invoke(main, ["send-queue", "status", "--json"])
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["exists"] is False
+    assert data["counts"]["staged"] == 0
+    assert data["counts"] == OutboundLedger(tmp_path / "fresh.sqlite").counts()

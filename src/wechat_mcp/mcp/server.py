@@ -2894,6 +2894,7 @@ def create_mcp_server(
             else:
                 out_res["ocr_available"] = False
                 out_res["ocr_text"] = ""
+                out_res["ocr_reason"] = "No local OCR backend available (Apple Vision or Tesseract)"
             return out_res
         return safe(_impl)
 
@@ -2957,7 +2958,7 @@ def create_mcp_server(
                 "idempotency_key": idempotency_key,
                 "target": rec["target"],
                 "attempts": rec["attempts"],
-                "last_error": rec["last_error"],
+                "last_error": redact_sensitive(rec["last_error"]) if rec["last_error"] else None,
                 "created_at": rec["created_at"],
                 "updated_at": rec["updated_at"],
                 "retry_unknown": False,

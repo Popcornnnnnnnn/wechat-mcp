@@ -163,6 +163,12 @@ def create_reference_fastapi_app(db_dir: Path) -> FastAPI:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent an exported WECHAT_MCP_CORE_ONLY env var from altering test defaults."""
+    monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
+
+
 @pytest.fixture
 def synthetic_wechat_environment() -> Generator[Path, None, None]:
     """Yields root path of a decrypted synthetic multi-shard WeChat directory."""

@@ -385,3 +385,41 @@ def test_command_transport_rejects_empty_or_stateless_output():
 
     stateless = CommandTransport([sys.executable, "-c", "print('{\"detail\":\"ok\"}')"])
     assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.FAILED
+
+
+def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path):
+    """ReplyEngine._deliver_one persists STAGED and AWAITING_APPROVAL without tripping circuit breaker."""
+    led = OutboundLedger(tmp_path / "q.sqlite")
+    rs = RuleSet([ReplyRule("r", "hi", match="any")])
+
+    # 1. STAGED transport result marks staged cleanly
+    eng_stage = ReplyEngine(
+        led,
+        rs,
+        self_wxid="me",
+        transport=RecordingTransport(DeliveryState.STAGED),
+    )
+    eng_stage.ingest([_msg(msg_id=201)])
+    st_stats = eng_stage.flush()
+    assert st_stats["staged"] == 1
+    assert st_stats["failed"] == 0
+    row_staged = led.get("reply:wxid_alice:201")
+    assert row_staged is not None and row_staged["state"] == "staged"
+    assert row_staged["last_error"] is None
+
+    # 2. AWAITING_APPROVAL transport result marks bridge_approval_required without counting failure
+    led2 = OutboundLedger(tmp_path / "q2.sqlite")
+    eng_ap = ReplyEngine(
+        led2,
+        rs,
+        self_wxid="me",
+        transport=RecordingTransport(DeliveryState.AWAITING_APPROVAL),
+    )
+    eng_ap.ingest([_msg(msg_id=202)])
+    ap_stats = eng_ap.flush()
+    assert ap_stats["awaiting_approval"] == 1
+    assert ap_stats["failed"] == 0
+    assert led2.queue_state()["consecutive_failures"] == 0
+    row_ap = led2.get("reply:wxid_alice:202")
+    assert row_ap is not None and row_ap["state"] == "awaiting_approval"
+    assert led2.approve("reply:wxid_alice:202")["status"] == "bridge_approval_required"

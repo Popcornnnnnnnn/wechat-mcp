@@ -165,6 +165,7 @@ class HttpSendTransport:
 
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                http_status = getattr(response, "status", None)
                 raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace") if error.fp else str(error)
@@ -183,14 +184,29 @@ class HttpSendTransport:
         if not isinstance(data, dict):
             return SendResult(DeliveryState.FAILED, f"unexpected response payload: {stripped[:200]}")
 
-        status_ok = str(data.get("status", "")).lower() == "ok"
+        status_str = str(data.get("status", "")).strip().lower()
+        if status_str == "approval_required" or (
+            http_status == 202 and (data.get("approval_id") or status_str != "ok")
+        ):
+            approval_id = str(data.get("approval_id") or "").strip()
+            detail = (
+                f"bridge_approval_required:{approval_id}"
+                if approval_id
+                else "bridge_approval_required"
+            )
+            return SendResult(DeliveryState.AWAITING_APPROVAL, detail[:500])
+
+        status_ok = status_str == "ok"
         retcode_ok = "retcode" not in data or data.get("retcode") == 0
-        state_val = str(data.get("state", "")).lower()
+        raw_state = data.get("state")
+        state_present = raw_state is not None and str(raw_state).strip() != ""
+        state_val = str(raw_state or "").strip().lower()
 
         if draft_only:
-            if status_ok and retcode_ok and (
-                state_val == "staged" or data.get("draft_only") is True
-            ):
+            confirmed_staged = (
+                state_val == "staged" if state_present else data.get("draft_only") is True
+            )
+            if status_ok and retcode_ok and confirmed_staged:
                 return SendResult(DeliveryState.STAGED, stripped[:500])
             return SendResult(
                 DeliveryState.FAILED,

@@ -58,10 +58,55 @@ def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
     return {}
 
 
+def _check_existing_claim(
+    existing: Dict[str, Any],
+    *,
+    target: str,
+    body: str,
+    is_draft: bool,
+    now_ts: float,
+    lease: float,
+    check_approval: bool = False,
+    bypass_approval: bool = False,
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Validate an existing ledger row before claiming or re-claiming a key."""
+    if existing["target"] != target or existing["body"] != body:
+        return "conflict", existing
+    if existing["state"] == DeliveryState.SENT.value:
+        return "sent", existing
+
+    existing_meta = _parse_metadata_dict(existing.get("metadata"))
+    mode_mismatch = bool(existing_meta.get("draft_only")) != is_draft
+
+    if existing["state"] == DeliveryState.STAGED.value:
+        return ("staged", existing) if is_draft else ("staged_conflict", existing)
+    if (
+        existing["state"] == DeliveryState.SENDING.value
+        and (now_ts - float(existing.get("updated_at") or 0.0)) < lease
+    ):
+        return ("staged_conflict", existing) if mode_mismatch else ("in_flight", existing)
+    if check_approval and existing["state"] == DeliveryState.REJECTED.value:
+        return "rejected", existing
+    if existing["state"] == DeliveryState.AWAITING_APPROVAL.value:
+        if mode_mismatch:
+            return "staged_conflict", existing
+        if check_approval and existing_meta.get("bridge_approval_required"):
+            if bypass_approval:
+                return "bridge_approval_required", existing
+            existing["deduplicated"] = True
+            return "awaiting_approval", existing
+        if not bypass_approval:
+            existing["deduplicated"] = True
+            return "awaiting_approval", existing
+    elif mode_mismatch:
+        return "staged_conflict", existing
+    return None
+
+
 class OutboundLedger:
     """SQLite-backed outbound queue keyed by an idempotency key.
 
-    States: pending -> sending -> sent | unwired | failed | awaiting_approval | rejected.
+    States: pending -> sending -> sent | staged | unwired | failed | awaiting_approval | rejected.
     ``unwired`` means the reply was validated and queued but no real transport exists
     yet; a later ``flush`` with a configured transport will deliver it.
     """
@@ -340,23 +385,17 @@ class OutboundLedger:
                     return "claimed", created
 
                 existing = dict(row)
-                if existing["target"] != req.target or existing["body"] != req.body:
+                existing_outcome = _check_existing_claim(
+                    existing,
+                    target=req.target,
+                    body=req.body,
+                    is_draft=is_draft,
+                    now_ts=now,
+                    lease=lease,
+                )
+                if existing_outcome is not None:
                     conn.execute("ROLLBACK;")
-                    return "conflict", existing
-                if existing["state"] == DeliveryState.SENT.value:
-                    conn.execute("ROLLBACK;")
-                    return "sent", existing
-                if existing["state"] == DeliveryState.STAGED.value:
-                    conn.execute("ROLLBACK;")
-                    if is_draft:
-                        return "staged", existing
-                    return "conflict", existing
-                if (
-                    existing["state"] == DeliveryState.SENDING.value
-                    and (now - float(existing.get("updated_at") or 0.0)) < lease
-                ):
-                    conn.execute("ROLLBACK;")
-                    return "in_flight", existing
+                    return existing_outcome
 
                 conn.execute(
                     "UPDATE outbound_ledger SET state = ?, body_hash = ?, updated_at = ? "
@@ -580,33 +619,19 @@ class OutboundLedger:
                 ).fetchone()
                 existing: Optional[Dict[str, Any]] = dict(row) if row is not None else None
                 if existing is not None:
-                    if existing["target"] != target or existing["body"] != req.body:
+                    existing_outcome = _check_existing_claim(
+                        existing,
+                        target=target,
+                        body=req.body,
+                        is_draft=is_draft,
+                        now_ts=now_ts,
+                        lease=lease,
+                        check_approval=True,
+                        bypass_approval=bypass_approval,
+                    )
+                    if existing_outcome is not None:
                         conn.execute("ROLLBACK;")
-                        return "conflict", existing
-                    if existing["state"] == DeliveryState.SENT.value:
-                        conn.execute("ROLLBACK;")
-                        return "sent", existing
-                    if existing["state"] == DeliveryState.STAGED.value:
-                        conn.execute("ROLLBACK;")
-                        if is_draft:
-                            return "staged", existing
-                        return "conflict", existing
-                    if (
-                        existing["state"] == DeliveryState.SENDING.value
-                        and (now_ts - float(existing.get("updated_at") or 0.0)) < lease
-                    ):
-                        conn.execute("ROLLBACK;")
-                        return "in_flight", existing
-                    if existing["state"] == DeliveryState.REJECTED.value:
-                        conn.execute("ROLLBACK;")
-                        return "rejected", existing
-                    if (
-                        existing["state"] == DeliveryState.AWAITING_APPROVAL.value
-                        and not bypass_approval
-                    ):
-                        conn.execute("ROLLBACK;")
-                        existing["deduplicated"] = True
-                        return "awaiting_approval", existing
+                        return existing_outcome
 
                 # 2. Check queue_state.paused
                 q_row = conn.execute(
@@ -866,7 +891,6 @@ class OutboundLedger:
     def mark_staged(
         self,
         key: str,
-        detail: Optional[str] = None,
         *,
         now: Optional[float] = None,
     ) -> None:
@@ -877,9 +901,54 @@ class OutboundLedger:
             try:
                 conn.execute(
                     "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
-                    "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
-                    (DeliveryState.STAGED.value, detail, now_ts, key),
+                    "last_error = NULL, updated_at = ? WHERE idempotency_key = ?;",
+                    (DeliveryState.STAGED.value, now_ts, key),
                 )
+                conn.execute(
+                    "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def mark_awaiting_approval(
+        self,
+        key: str,
+        detail: Optional[str] = None,
+        *,
+        metadata_update: Optional[Dict[str, Any]] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Record an external-approval pause without counting a transport failure."""
+        now_ts = float(now if now is not None else time.time())
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if metadata_update:
+                    row = conn.execute(
+                        "SELECT metadata FROM outbound_ledger WHERE idempotency_key = ?;",
+                        (key,),
+                    ).fetchone()
+                    existing_meta = _parse_metadata_dict(
+                        row["metadata"] if row is not None else None
+                    )
+                    existing_meta.update(metadata_update)
+                    meta_json = json.dumps(existing_meta, ensure_ascii=False)
+                    conn.execute(
+                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                        "last_error = ?, metadata = ?, updated_at = ? WHERE idempotency_key = ?;",
+                        (DeliveryState.AWAITING_APPROVAL.value, detail, meta_json, now_ts, key),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                        "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
+                        (DeliveryState.AWAITING_APPROVAL.value, detail, now_ts, key),
+                    )
                 conn.execute(
                     "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
                 )
@@ -1070,6 +1139,14 @@ class OutboundLedger:
                         "record": existing,
                     }
                 meta = _parse_metadata_dict(existing.get("metadata"))
+                if meta.get("bridge_approval_required"):
+                    conn.execute("ROLLBACK;")
+                    return {
+                        "status": "bridge_approval_required",
+                        "idempotency_key": key,
+                        "updated": False,
+                        "record": existing,
+                    }
                 meta["approved"] = True
                 meta["approved_at"] = now_ts
                 conn.execute(

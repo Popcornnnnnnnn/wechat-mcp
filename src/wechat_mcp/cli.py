@@ -818,6 +818,7 @@ def send_queue_status(
             "counts": {
                 "pending": 0,
                 "sending": 0,
+                "staged": 0,
                 "unwired": 0,
                 "sent": 0,
                 "failed": 0,

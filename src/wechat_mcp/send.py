@@ -38,6 +38,7 @@ from wechat_mcp.reply.models import DeliveryState, OutboundRequest
 from wechat_mcp.reply.transport import HttpSendTransport
 from wechat_mcp.send_policy import (
     SendSafetyPolicy,
+    is_group_target,
     parse_non_negative_float,
     parse_targets,
 )
@@ -199,6 +200,18 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
         raise IdempotencyConflictError(
             "idempotency_key already exists for a different target or body"
         )
+    if status == "staged_conflict":
+        if detail.get("state") == DeliveryState.STAGED.value:
+            raise IdempotencyConflictError(
+                "idempotency_key is already staged as a draft; use a new idempotency_key to send for real"
+            )
+        raise IdempotencyConflictError(
+            "idempotency_key is already reserved for a different draft_only mode; use a new idempotency_key"
+        )
+    if status == "bridge_approval_required":
+        raise SendApprovalRequiredError(
+            "Outbound request is awaiting approval in the external send bridge; approve or reject it there instead of resending."
+        )
     if status == "paused":
         raise QueuePausedError(reason or "Outbound send queue is paused")
     if status in ("target_blocked", "group_disabled", "not_allowlisted"):
@@ -306,7 +319,7 @@ def send_text(
         resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
     )
 
-    meta: Dict[str, Any] = {}
+    meta: Dict[str, Any] = {"is_group": is_group_target(clean_target)}
     if draft_only:
         meta["draft_only"] = True
     clean_display = (
@@ -344,7 +357,7 @@ def send_text(
             "target": clean_target,
             "idempotency_key": key,
             "deduplicated": True,
-            "result": (existing or {}).get("last_error") or "",
+            "result": (existing or {}).get("last_error") or "staged",
         }
     if claim_status == "in_flight":
         return {
@@ -356,14 +369,17 @@ def send_text(
             "result": "delivery in progress",
         }
     if claim_status == "awaiting_approval":
-        return {
+        out_await: Dict[str, Any] = {
             "schema": "wechat.core.v1",
             "status": "awaiting_approval",
             "target": clean_target,
             "idempotency_key": key,
             "deduplicated": bool((existing or {}).get("deduplicated", False)),
-            "result": "awaiting human approval",
+            "result": (existing or {}).get("last_error") or "awaiting human approval",
         }
+        if draft_only:
+            out_await["draft_only"] = True
+        return out_await
     if claim_status != "claimed":
         _raise_policy_error(claim_status, existing, clean_target)
 
@@ -381,8 +397,15 @@ def send_text(
         active_ledger.mark_sent(key)
         status = "ok"
     elif outcome.state == DeliveryState.STAGED:
-        active_ledger.mark_staged(key, outcome.detail)
+        active_ledger.mark_staged(key)
         status = "staged"
+    elif outcome.state == DeliveryState.AWAITING_APPROVAL:
+        active_ledger.mark_awaiting_approval(
+            key,
+            outcome.detail,
+            metadata_update={"bridge_approval_required": True},
+        )
+        status = "awaiting_approval"
     else:
         active_ledger.mark_failed(
             key,
@@ -427,17 +450,26 @@ def approve_and_send(
         raise ValueError(f"Outbound request '{key}' not found")
 
     state = row.get("state")
+    parsed_meta: Dict[str, Any] = {}
+    raw_meta = row.get("metadata")
+    if isinstance(raw_meta, dict):
+        parsed_meta = raw_meta
+    elif isinstance(raw_meta, str) and raw_meta.strip():
+        try:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, dict):
+                parsed_meta = parsed
+        except json.JSONDecodeError:
+            pass
+
+    if parsed_meta.get("bridge_approval_required"):
+        raise SendApprovalRequiredError(
+            "Outbound request is awaiting approval in the external send bridge; approve or reject it there instead of resending."
+        )
+
     is_preapproved = False
     if state in (DeliveryState.PENDING.value, DeliveryState.FAILED.value):
-        raw_meta = row.get("metadata")
-        if isinstance(raw_meta, str) and raw_meta.strip():
-            try:
-                parsed = json.loads(raw_meta)
-                is_preapproved = bool(
-                    isinstance(parsed, dict) and parsed.get("approved")
-                )
-            except json.JSONDecodeError:
-                pass
+        is_preapproved = bool(parsed_meta.get("approved"))
 
     if state != DeliveryState.AWAITING_APPROVAL.value and not is_preapproved:
         raise SendApprovalRequiredError(
