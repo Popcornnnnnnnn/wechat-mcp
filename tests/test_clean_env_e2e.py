@@ -30,12 +30,15 @@ from wechat_mcp.db import media_crypto
 
 
 def _resolve_wechat_mcp_bin() -> str:
-    sibling = Path(sys.executable).parent / "wechat-mcp"
-    if sibling.is_file() and os.access(sibling, os.X_OK):
-        return str(sibling)
-    found = shutil.which("wechat-mcp")
-    assert found, "wechat-mcp console script not found"
-    return found
+    for name in ("wechat-mcp", "popcornnn-wechat-mcp"):
+        sibling = Path(sys.executable).parent / name
+        if sibling.is_file() and os.access(sibling, os.X_OK):
+            return str(sibling)
+    for name in ("wechat-mcp", "popcornnn-wechat-mcp"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise AssertionError("wechat-mcp console script not found")
 
 
 def _read_json_line(out_q: "queue.Queue[str]", timeout: float = 10.0) -> dict:
