@@ -1,25 +1,30 @@
 # FastMCP & REST API Reference
 
-Full catalog of the 43 FastMCP tools, resource push protocol, and HTTP REST endpoints exposed by `wechat-mcp`.
+Full catalog of the 48 FastMCP tools, resource push protocol, and HTTP REST endpoints exposed by `wechat-mcp`.
 
-## Core FastMCP Tools (33 Tools)
+## Core FastMCP Tools (38 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
 
 | Tool Name | Parameters | Description | Output Schema |
 |---|---|---|---|
 | `wechat_core_health` | None | Reports live DB availability, active capabilities, send adapter scope, and outbound queue counts. | `wechat.core.v1` health dictionary |
-| `wechat_core_sessions` | `limit: int = 100`, `offset: int = 0`, `refresh: bool = False` | Lists conversation sessions with message counts, last timestamp, and freshness. | `sessions: list[dict]`, `total`, `has_more` |
+| `wechat_core_sessions` | `limit: int = 100`, `offset: int = 0`, `refresh: bool = False`, `query: str = ""`, `is_group: bool?`, `unread_only: bool = False`, `since: int?` | Lists conversation sessions with optional text/group/unread/recency filters, message counts, and freshness. | `sessions: list[dict]`, `total`, `has_more` |
 | `wechat_core_stats` | `refresh: bool = False` | Counts total chats, messages, contacts, shard count, and time bounds. | `chats`, `messages`, `contacts`, `shard_count` |
 | `wechat_core_sync_history` | None | Refreshes snapshot reader without advancing event cursors. | `status: "synced"`, `refresh_performed: True` |
 | `wechat_core_contacts` | `query: str = ""`, `limit: int = 50`, `refresh: bool = False`, `offset: int = 0` | Searches local contact directory by nickname, remark, or alias. | `contacts: list[dict]`, `total`, `has_more` |
 | `wechat_core_group_members` | `group: str` (req), `limit: int = 100`, `offset: int = 0`, `refresh: bool = False` | Reads stored group member rows from `contact.db` (`chat_room` + `chatroom_member`). | `group`, `owner`, `members: list[dict]`, `total`, `unresolved_count` |
-| `wechat_core_messages` | `session: str` (req), `since: int = 0`, `until: int?` (reserved), `limit: int = 50`, `cursor: str?`, `refresh: bool = False`, `offset: int = 0` | Retrieves paged conversation messages with snapshot cursor (`cursor_<offset>`) or `offset` pagination (enforces `PrivacyPolicy`). | `messages: list[dict]`, `count`, `next_cursor` |
+| `wechat_core_resolve_session` | `query: str` (req), `limit: int = 10`, `refresh: bool = False` | Resolves a fuzzy name, remark, alias, or wxid into ranked session candidates with ambiguity detection (enforces `PrivacyPolicy`). | `found`, `ambiguous`, `session`, `display_name`, `candidates: list[dict]` |
+| `wechat_core_messages` | `session: str` (req), `since: int = 0`, `until: int?`, `limit: int = 50`, `cursor: str?`, `refresh: bool = False`, `offset: int = 0`, `order: str = "asc"`, `latest: bool = False`, `compact: bool = False`, `sender: str?`, `max_chars: int?` | Retrieves paged conversation messages (supports `latest=True`, `compact=True` XML summaries, sender filter, time bounds, and `max_chars` budget; enforces `PrivacyPolicy`). | `messages: list[dict]`, `count`, `has_more`, `next_cursor` |
+| `wechat_core_context` | `session: str` (req), `server_id: int?`, `around_time: int?`, `before: int = 10`, `after: int = 10`, `compact: bool = True`, `refresh: bool = False` | Fetches chronological messages immediately before and after a `server_id` or timestamp anchor (enforces `PrivacyPolicy`). | `found`, `messages: list[dict]`, `count`, `anchor_index`, `before_count`, `after_count` |
+| `wechat_core_unread` | `limit: int = 20`, `preview_messages: int = 3`, `compact: bool = True`, `include_groups: bool = True`, `refresh: bool = False` | Summarizes unread sessions with optional compact previews of the latest messages in one call (enforces `PrivacyPolicy`). | `unread_sessions: list[dict]`, `total_unread_sessions`, `total_unread_messages`, `has_more` |
+| `wechat_core_dossier` | `contact: str` (req), `days: int = 90`, `max_messages: int = 100`, `format: str = "markdown"`, `refresh: bool = False` | Compiles an offline pre-meeting contact dossier across DMs, shared groups, Moments, recalls, and Favorites (enforces `PrivacyPolicy`). | `found`, `contact`, `format`, `markdown` or structured dossier dict |
+| `wechat_core_favorites` | `query: str?`, `fav_type: str?`, `tag: str?`, `limit: int = 20`, `offset: int = 0`, `refresh: bool = False` | Lists or searches parsed WeChat Favorites with CDN/auth keys stripped and `PrivacyPolicy` filtering. | `available`, `favorites: list[dict]`, `total`, `has_more` |
 | `wechat_core_timeline` | `session_type: str = "all"`, `since: int?`, `until: int?`, `query: str?`, `limit: int = 50`, `order: str = "desc"`, `cursor: str?`, `redact: bool = False`, `refresh: bool = False` | Cross-session chronological timeline across DMs/groups with opaque cursor pagination, `PrivacyPolicy` filtering, and optional PII/secret redaction. | `messages: list[dict]`, `count`, `has_more`, `next_cursor`, `meta` |
-| `wechat_core_recalls` | `session: str?`, `since: int?`, `limit: int = 50`, `offset: int = 0`, `refresh: bool = True` | Lists withdrawn messages preserved by the anti-recall archive. | `recalls: list[dict]`, `total`, `freshness` |
+| `wechat_core_recalls` | `session: str?`, `since: int?`, `limit: int = 50`, `offset: int = 0`, `refresh: bool = True`, `compact: bool = False` | Lists withdrawn messages preserved by the anti-recall archive (`compact=True` summarizes XML & strips internal CDN URLs). | `recalls: list[dict]`, `total`, `freshness` |
 | `wechat_core_recall_stats` | None | Summarizes recall coverage, indexed messages, tip vs diff counts. | `total`, `indexed_messages`, `tip`, `diff` |
-| `wechat_core_search` | `query: str` (req), `session: str` (req), `since: int = 0` (reserved), `until: int?` (reserved), `limit: int = 20`, `refresh: bool = False`, `cursor: str?` (reserved) | Searches decoded messages within a specific session. | `messages: list[dict]`, `results: list[dict]`, `matches`, `has_more` |
-| `wechat_core_search_all` | `query: str` (req), `since: int = 0` (reserved), `until: int?` (reserved), `limit: int = 20`, `cursor: str?` (reserved), `refresh: bool = False`, `include_index: bool = False` | Searches decoded messages across all authorized chat history, and optionally Favorites + multimodal FTS5 index (`include_index=True`). | `results: list[dict]`, `scanned`, `matches`, optional `index_results`, `index_matches`, `favorite_results`, `favorite_matches` |
+| `wechat_core_search` | `query: str` (req), `session: str` (req), `since: int = 0`, `until: int?`, `limit: int = 20`, `refresh: bool = False`, `cursor: str?`, `offset: int = 0`, `type_: int?`, `sender: str?`, `compact: bool = False` | Searches decoded messages within a specific session with time/type/sender filters, compact snippets, and offset/cursor pagination. | `results: list[dict]`, `matches`, `offset`, `has_more`, `next_cursor` (plus `messages` when `compact=False`) |
+| `wechat_core_search_all` | `query: str` (req), `since: int = 0`, `until: int?`, `limit: int = 20`, `cursor: str?`, `refresh: bool = False`, `include_index: bool = False`, `offset: int = 0`, `type_: int?`, `sender: str?`, `compact: bool = False` | Searches decoded messages across all authorized chat history (ordered by session recency), and optionally Favorites + multimodal FTS5 index (`include_index=True`). | `results: list[dict]`, `scanned`, `matches`, `offset`, `has_more`, `next_cursor`, optional index/favorite hits |
 | `wechat_core_import_zip` | `zip_path: str` (req), `session_name: str?` | Imports a WeChat 4.1.13+ merge-forward ZIP archive safely into the configured private SQLite archive (`imported_archive_path` or `<runtime_dir>/imported/imported.sqlite`). | `status`, `archive_db_path`, `media_dir`, `sessions`, `imported`, `deduplicated`, `attachments_extracted` |
 | `wechat_core_imported_search` | `query: str` (req), `session: str?`, `limit: int = 50`, `redact: bool = False` | Searches imported forward-ZIP archives (read-only) with `PrivacyPolicy` filtering and optional PII/secret redaction. | `results: list[dict]`, `count`, `total`, `archive_present`, `redacted` |
 | `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads paged Moments posts from decrypted snapshot. | `posts: list[dict]`, `total`, `has_more` |
@@ -42,9 +47,9 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 | `wechat_core_reconcile` | `idempotency_key: str` (req), `refresh: bool = False`, `confirm: bool = False` | Reconciles ledger record and optionally checks local chat history for matching delivered messages. | `idempotency_key`, `status`, `state_confirmed_from_local_proof` |
 | `wechat_core_queue_control` | `paused: bool` (req) | Persists paused/resumed state in the outbound SQLite ledger. | `paused: bool`, `counts` |
 
-> **Reserved Parameters:** Parameters marked `(reserved)` (`until` on `wechat_core_messages`; `since`, `until`, `cursor` on `wechat_core_search` and `wechat_core_search_all`) are accepted for forward schema compatibility and currently ignored. In `wechat_core_messages`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both.
+> **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
-Pass `--core-only` to `wechat-mcp mcp` to advertise only the 33 `wechat_core_*` tools without legacy aliases.
+Pass `--core-only` to `wechat-mcp mcp` to advertise only the 38 `wechat_core_*` tools without legacy aliases.
 
 ## Legacy Alias Tools (10 Tools)
 
@@ -74,10 +79,12 @@ from `api-token` in the [runtime directory](CONFIG.md#rest-authentication-and-pr
 Missing or invalid credentials return HTTP 401.
 
 - `GET /api/stats` — Total chats, messages, and contact statistics.
-- `GET /api/chats?limit=100&offset=0` — Paged chat session list with preview.
-- `GET /api/chats/{username}/messages?limit=100&offset=0&since_id=0` — Conversation messages (also accepts optional `type` and `since_time` query params).
+- `GET /api/chats?limit=100&offset=0&q=&is_group=&unread_only=false&since_time=` — Paged chat session list with optional text/group/unread/recency filters.
+- `GET /api/sessions/resolve?q=<query>&limit=10` — Resolve fuzzy name, remark, alias, or wxid into ranked session candidates with ambiguity detection.
+- `GET /api/chats/{username}/messages?limit=100&offset=0&since_id=0&order=asc&latest=false&compact=false` — Conversation messages (also accepts `type`, `since_time`, `until_time`, and `sender`).
+- `GET /api/chats/{username}/context?server_id=&around_time=&before=10&after=10&compact=true` — Chronological context window around a `server_id` or timestamp anchor.
 - `GET /api/contacts?q=&limit=50` — Local contacts directory search.
-- `GET /api/search?q=<query>&limit=50` — Full-text message search across all shards (`q` is required, `min_length=1`; default `limit=50`).
+- `GET /api/search?q=<query>&limit=50` — Full-text message search (accepts `session`, `since_time`, `until_time`, `offset`, `type`, `sender`, and `compact`).
 - `GET /api/dossier/{contact}?days=90&max_messages=100` — Offline pre-meeting person dossier (DMs, shared groups, Moments, shared media/files, recalls, Favorites, open loops).
 - `GET /api/favorites?q=&type=&tag=&limit=20&offset=0` — List or search parsed WeChat Favorites (`favorite.db`, secrets/CDN keys stripped).
 - `GET /api/index/stats` — Private FTS5 trigram index counts and freshness.
@@ -86,7 +93,7 @@ Missing or invalid credentials return HTTP 401.
 
 ## MCP Resources & Prompts (Offline Capabilities)
 
-To preserve a compact **43-tool** schema (or **33** with `--core-only`), offline dossier, Favorites, and multimodal index views are exposed as native MCP Resources and Prompts (plus optional `include_index=True` on `wechat_core_search_all`):
+To preserve a compact **48-tool** schema (or **38** with `--core-only`), multimodal index views and prompts remain exposed as native MCP Resources and Prompts (plus direct `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, and `wechat_core_favorites` tools):
 
 - **Resources / Templates**:
   - `wechat-core://health`
@@ -108,12 +115,12 @@ To preserve a compact **43-tool** schema (or **33** with `--core-only`), offline
   - `wechat-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c/--config FILE] [--json]` — safely validate and import WeChat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
   - `wechat-mcp report daily|favorites|portrait|style [--db-dir DIR] [-c/--config FILE] [--session ID] [--days N] [--limit N] [-o/--output FILE] [--redact] [--include-hidden] [--claims-file FILE] [--validate-evidence] [--json]` — generate zero-dependency interactive HTML or JSON reports with `PrivacyPolicy` filtering and optional `EvidenceValidator` checks.
   - `wechat-mcp export obsidian|html|csv|jsonl [--db-dir DIR] [-c/--config FILE] [--session ID] [--days N] [--since TS] [--until TS] [--limit N] -o/--output PATH [--redact] [--include-hidden] [--json]` — export `PrivacyPolicy`-filtered messages privately (`0600`/`0700`) to Obsidian Markdown, offline chat-bubble HTML, formula-safe CSV, or JSONL.
-  - `wechat-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [--json]`, `wechat-mcp favorites [-q/--query TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `wechat-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `wechat-mcp find <query> [--kind favorite|chat|image_ocr|voice] [--session ID] [--index-only] [--limit 20] [--db-dir DIR] [--json]`.
+  - `wechat-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [--json]`, `wechat-mcp favorites [-q/--query TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `wechat-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `wechat-mcp resolve <query> [--limit 10] [--db-dir DIR] [--json]`, `wechat-mcp context <session> [--server-id ID | --around-time TS] [--before 10] [--after 10] [--raw] [--db-dir DIR] [--json]`, `wechat-mcp find <query> [--kind favorite|chat|image_ocr|voice] [--session ID] [--since TS] [--until TS] [--sender NAME] [--compact] [--index-only] [--limit 20] [--db-dir DIR] [--json]`.
     (All CLI commands are exposed via both `wechat-mcp` and `popcornnn-wechat-mcp`.)
   - `wechat-mcp info [-c/--config FILE] [--db-dir DIR] [--wxid WXID]` — show resolved config, active account, and discovered storage paths.
   - `wechat-mcp sync [-f/--force] [--refresh] [--db-dir DIR] [-k/--keys FILE] [-o/--output DIR] [-c/--config FILE]` — checkpoint WAL and decrypt database shards (`--refresh` triggers a WeChat Moments timeline fetch).
   - `wechat-mcp decrypt DB_PATH OUTPUT_PATH -k/--key KEY` — decrypt a single SQLCipher 4 database file.
-  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`43` tools, or `33` with `--core-only`).
+  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`48` tools, or `38` with `--core-only`).
   - `wechat-mcp api [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE]` — run the loopback FastAPI REST service (default `127.0.0.1:8300`).
   - `wechat-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mode all|mcp|api] [--db-dir DIR] [-c/--config FILE]` — unified service runner (`--mode all` runs REST on `:8300` and FastMCP SSE on `:8301`).
   - `wechat-mcp recall [-i/--interval 2.0] [-a/--archive-dir DIR] [--db-dir DIR] [-s/--session ID] [--once] [-c/--config FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).

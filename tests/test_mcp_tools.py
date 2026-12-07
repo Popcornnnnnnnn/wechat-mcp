@@ -102,21 +102,26 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     return HistoryReader(db_storage)
 
 
-def test_all_43_tools_registered(test_reader: HistoryReader):
-    """Test FastMCP server advertises exactly 43 tools (33 Core + 10 legacy aliases)."""
+def test_all_48_tools_registered(test_reader: HistoryReader):
+    """Test FastMCP server advertises exactly 48 tools (38 Core + 10 legacy aliases)."""
     server = create_mcp_server(reader=test_reader)
     tools = asyncio.run(server.list_tools())
-    assert len(tools) == 43
+    assert len(tools) == 48
 
     tool_names = set(t.name for t in tools)
-    assert len(tool_names) == 43
+    assert len(tool_names) == 48
     assert tool_names == set(TOOL_REQUIRED.keys())
 
     # Check key core tools
     assert "wechat_core_health" in tool_names
     assert "wechat_core_sessions" in tool_names
+    assert "wechat_core_resolve_session" in tool_names
     assert "wechat_core_stats" in tool_names
     assert "wechat_core_messages" in tool_names
+    assert "wechat_core_context" in tool_names
+    assert "wechat_core_unread" in tool_names
+    assert "wechat_core_dossier" in tool_names
+    assert "wechat_core_favorites" in tool_names
     assert "wechat_core_timeline" in tool_names
     assert "wechat_core_search" in tool_names
     assert "wechat_core_search_all" in tool_names
@@ -352,15 +357,18 @@ async def test_stdio_reads_synced_messages_without_rest_token(
             assert (await call("wechat_messages", {"username": "wxid_alice111111"}))["count"] > 0
             assert (await call("wechat_search", {"q": "Hello"}))["matches"] > 0
 
+            assert not (decrypted / "recall-archive.sqlite").exists()
+            await call("wechat_core_recalls", {"session": "wxid_alice111111", "refresh": True})
+
     assert not (runtime / "api-token").exists()
     assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
 
 
-def test_core_only_registers_33_tools(test_reader: HistoryReader):
-    """create_mcp_server(core_only=True) exposes only the 33 wechat_core_* tools."""
+def test_core_only_registers_38_tools(test_reader: HistoryReader):
+    """create_mcp_server(core_only=True) exposes only the 38 wechat_core_* tools."""
     server = create_mcp_server(reader=test_reader, core_only=True)
     tools = asyncio.run(server.list_tools())
-    assert len(tools) == 33
+    assert len(tools) == 38
     assert all(t.name.startswith("wechat_core_") for t in tools)
 
 
@@ -648,8 +656,8 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     assert rec["status"] == "failed"
 
 
-def test_mcp_resources_prompts_and_include_index_preserve_43_tools(tmp_path: Path):
-    """MCP Resources, Prompts, and search include_index work while preserving exact 43 tools."""
+def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Path):
+    """MCP Resources, Prompts, and search include_index work while preserving exact 48 tools."""
     import time
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import INDEX_FILENAME, MultimodalIndex
@@ -743,7 +751,7 @@ def test_mcp_resources_prompts_and_include_index_preserve_43_tools(tmp_path: Pat
         }
 
     out = asyncio.run(_inspect())
-    assert out["tools"] == 43
+    assert out["tools"] == 48
     assert "wechat-core://health" in out["resources"]
     assert "wechat-core://favorites" in out["resources"]
     assert "wechat-core://index/stats" in out["resources"]

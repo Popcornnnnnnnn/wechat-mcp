@@ -36,11 +36,13 @@ from wechat_mcp.crypto.decrypt import (
     derive_mac_key,
     encrypt_page,
 )
+from wechat_mcp.crypto import lldb_keys
 from wechat_mcp.crypto.lldb_keys import (
     _capture_lldb_keys,
     get_mode_key_registers,
     get_pbkdf_passphrase_registers,
     grab_mode_key_from_frame,
+    run_lldb_extraction,
 )
 from wechat_mcp.crypto.passphrase_keys import (
     SHADOW_SKIP_DIRS,
@@ -977,16 +979,107 @@ def test_lldb_mode_and_pbkdf_register_extractors(synthetic_passphrase_storage):
     mod_stem, script_text = captured_lldb_script[0]
     assert "--batch" in cmd
     assert "--no-lldbinit" in cmd
+    assert "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false" in cmd
+    assert "breakpoint set -n CCKeyDerivationPBKDF" in cmd
+    assert f"breakpoint command add -F {mod_stem}.bp_pbkdf_callback" in cmd
     assert "breakpoint set -n CCCrypt" in cmd
     assert f"breakpoint command add -F {mod_stem}.bp_callback" in cmd
     assert "breakpoint set -n CCCryptorCreate" in cmd
     assert "breakpoint set -n CCCryptorCreateWithMode" in cmd
     assert f"breakpoint command add -F {mod_stem}.bp_mode_callback" in cmd
+    assert f"script {mod_stem}.run_until(10.0)" in cmd
+    assert "process detach" in cmd
     assert "bp_mode_callback" in script_text
+    assert "bp_pbkdf_callback" in script_text
+
+    # 6. Executing compiled _capture_lldb_keys script derives ALL shards from CCKeyDerivationPBKDF
+    salt_contact = _salts["contact/contact.db"]
+    staged_multi = _account_dir / "staged_multi.json"
+    all_targets = lldb_keys.collect_target_databases(db_dir)
+    # Create a plaintext SQLite DB & -journal in db_dir to verify collect_target_databases skips both
+    (db_dir / "plain.db").write_bytes(b"SQLite format 3\x00" + b"\x00" * (PAGE_SZ - 16))
+    (db_dir / "contact" / "contact.db-journal").write_bytes(b"\x00" * PAGE_SZ)
+    all_targets_filtered = lldb_keys.collect_target_databases(db_dir)
+    assert all_targets_filtered == all_targets
+    assert "plain.db" not in all_targets_filtered
+
+    captured_scripts_2 = []
+
+    def capture_script_only(cmd, **_kwargs):
+        import_arg = next(a for a in cmd if a.startswith("command script import "))
+        script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
+        captured_scripts_2.append(script_path.read_text(encoding="utf-8"))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=capture_script_only):
+        _capture_lldb_keys(1234, db_dir, all_targets, staged_multi, 10)
+
+    # Execute generated LLDB hook script in isolated namespace against mock lldb
+    ns: dict[str, object] = {}
+    mock_lldb_mod = MagicMock()
+    mock_lldb_mod.SBError.return_value.Success.return_value = True
+    with patch.dict(sys.modules, {"lldb": mock_lldb_mod}):
+        exec(compile(captured_scripts_2[0], "lldb_hook.py", "exec"), ns)
+
+    # Test 6a: mac_salt path records direct enc_key cleanly
+    mac_salt_contact = bytes(b ^ 0x3A for b in salt_contact)
+    direct_frame = MagicMock()
+    d_regs = {
+        "x1": _make_reg(0x60001000),
+        "x2": _make_reg(32),
+        "x3": _make_reg(0x60002000),
+        "x4": _make_reg(16),
+    }
+    direct_frame.FindRegister.side_effect = lambda n: d_regs.get(n)
+    direct_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.side_effect = [
+        contact_key,
+        mac_salt_contact,
+    ]
+    assert ns["bp_pbkdf_callback"](direct_frame, None, None) is False  # only 1 of N shards matched
+    assert "contact/contact.db" in ns["discovered"]
+
+    # Test 6b: master passphrase on CCKeyDerivationPBKDF derives ALL remaining shards offline & marks complete
+    ns2: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": mock_lldb_mod}):
+        exec(compile(captured_scripts_2[0], "lldb_hook2.py", "exec"), ns2)
+    pp_frame = MagicMock()
+    pp_regs = {
+        "x1": _make_reg(0x70001000),
+        "x2": _make_reg(32),
+        "x3": _make_reg(0x70002000),
+        "x4": _make_reg(16),
+    }
+    pp_frame.FindRegister.side_effect = lambda n: pp_regs.get(n)
+    pp_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.side_effect = [
+        passphrase,
+        salt_contact,
+    ]
+    assert ns2["bp_pbkdf_callback"](pp_frame, None, None) is True
+    assert ns2["complete"] is True
+    written_staged = json.loads(staged_multi.read_text(encoding="utf-8"))
+    assert set(written_staged.keys()) == set(expected_keys.keys())
+    for rel, key_b in expected_keys.items():
+        assert written_staged[rel]["enc_key"] == key_b.hex()
+    assert staged_multi.stat().st_mode & 0o777 == 0o600
+
+
+def test_lldb_attach_failure_logs_redacted_diagnostic(tmp_path: Path, synthetic_passphrase_storage, caplog):
+    """Attach failure logs actionable warning without leaking keys or raising out of run_lldb_extraction."""
+    _account_dir, db_dir, _passphrase, _expected_keys, _salts = synthetic_passphrase_storage
+    caplog.set_level("WARNING", logger="wechat_mcp.crypto.lldb_keys")
+    fake_proc = MagicMock(
+        returncode=1,
+        stdout="",
+        stderr="error: attach failed ((os/kern) invalid argument) not allowed to attach to pid 42",
+    )
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", return_value=fake_proc):
+        res = run_lldb_extraction(db_dir, tmp_path / "keys.json", pid=42, timeout_seconds=5)
+    assert res == {}
+    assert any("shadow-bootstrap" in rec.message for rec in caplog.records)
 
 
 def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
-    """Verify generated LLDB breakpoint command syntax directly against /usr/bin/lldb."""
+    """Verify generated LLDB breakpoint, signal, and async script syntax directly against /usr/bin/lldb."""
     lldb_bin = Path("/usr/bin/lldb")
     true_bin = Path("/usr/bin/true")
     if not lldb_bin.is_file() or not true_bin.is_file():
@@ -994,9 +1087,29 @@ def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
 
     hook_py = tmp_path / "lldb_shadow_hook.py"
     hook_py.write_text(
+        "import lldb, time\n"
+        "complete = False\n"
         "def bp_pbkdf_callback(frame, bp_loc, dict_):\n    return False\n"
         "def bp_crypt_callback(frame, bp_loc, dict_):\n    return False\n"
-        "def bp_mode_callback(frame, bp_loc, dict_):\n    return False\n",
+        "def bp_mode_callback(frame, bp_loc, dict_):\n    return False\n"
+        "def run_until(timeout_s, kill_on_exit=False):\n"
+        "    dbg = lldb.debugger\n"
+        "    tgt = dbg.GetSelectedTarget()\n"
+        "    proc = tgt.GetProcess()\n"
+        "    dbg.SetAsync(True)\n"
+        "    try:\n"
+        "        proc.Continue()\n"
+        "        deadline = time.monotonic() + float(timeout_s)\n"
+        "        while time.monotonic() < deadline:\n"
+        "            if proc.GetState() in (lldb.eStateExited, lldb.eStateDetached):\n"
+        "                break\n"
+        "            time.sleep(0.05)\n"
+        "        if proc.GetState() not in (lldb.eStateExited, lldb.eStateDetached):\n"
+        "            proc.Stop()\n"
+        "            if kill_on_exit:\n"
+        "                proc.Kill()\n"
+        "    finally:\n"
+        "        dbg.SetAsync(False)\n",
         encoding="utf-8",
     )
     hook_py.chmod(0o600)
@@ -1009,6 +1122,8 @@ def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
         f"target create {json.dumps(str(true_bin))}",
         "-o",
         f"command script import {json.dumps(str(hook_py))}",
+        "-o",
+        "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false",
         "-o",
         "breakpoint set -n CCKeyDerivationPBKDF",
         "-o",
@@ -1026,6 +1141,10 @@ def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
         "-o",
         f"breakpoint command add -F {hook_py.stem}.bp_mode_callback",
         "-o",
+        "process launch --stop-at-entry",
+        "-o",
+        f"script {hook_py.stem}.run_until(2.0, kill_on_exit=True)",
+        "-o",
         "quit",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -1033,3 +1152,44 @@ def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
     combined = (res.stdout or "") + (res.stderr or "")
     assert "invalid combination of options" not in combined.lower()
     assert "error:" not in (res.stderr or "").lower()
+
+
+def test_shadow_lldb_cmd_includes_signal_handle_and_run_until(synthetic_passphrase_storage, tmp_path: Path):
+    """ShadowWeChatBootstrap._capture_shadow_lldb sets signal handling, stop-at-entry launch, and run_until."""
+    account_dir, db_dir, _passphrase, _expected_keys, _salts = synthetic_passphrase_storage
+    shadow_app = tmp_path / "WeChat.app"
+    macos = shadow_app / "Contents" / "MacOS"
+    macos.mkdir(parents=True)
+    fake_bin = macos / "WeChat"
+    fake_bin.write_bytes(b"#!/bin/sh\n")
+    fake_bin.chmod(0o755)
+    (shadow_app / "Contents" / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<plist version="1.0"><dict>'
+        '<key>CFBundleIdentifier</key><string>com.tencent.xinWeChat</string>'
+        '<key>CFBundleExecutable</key><string>WeChat</string>'
+        "</dict></plist>",
+        encoding="utf-8",
+    )
+    shadow_home = tmp_path / "shadow-home"
+    shadow_home.mkdir()
+    bootstrap = ShadowWeChatBootstrap(work_root=tmp_path / "work")
+    seen_cmds = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=fake_run):
+        bootstrap._capture_shadow_lldb(
+            shadow_app,
+            shadow_home,
+            db_dir,
+            lldb_keys.collect_target_databases(db_dir),
+            timeout_seconds=12,
+            pid=None,
+        )
+    cmd = seen_cmds[0]
+    assert "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false" in cmd
+    assert "process launch --stop-at-entry" in cmd
+    assert any(c.startswith("script ") and "run_until(12.0, kill_on_exit=True)" in c for c in cmd)

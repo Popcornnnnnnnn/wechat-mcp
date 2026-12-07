@@ -472,5 +472,296 @@ def test_p2_redaction_and_edge_cases(tmp_path: Path):
     assert bob_p2["messages"][0]["server_id"] == 103
     nobody = multi_reader.get_messages("room1@chatroom", sender="NoSuchPerson")
     assert nobody["total"] == 0 and nobody["messages"] == []
+    multi_reader.shards.close()
+
+
+def test_phase_b_mcp_agent_ux_tools_and_privacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase B MCP wiring: upgraded existing tools, 5 new tools, zero-write startup, and PrivacyPolicy."""
+    import json
+    from wechat_mcp.config import Config
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    reader = _setup_multi_shard_db(tmp_path)
+    dec_dir = reader.db_dir
+    fav_dir = dec_dir / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT PRIMARY KEY, server_id INT, type INT, update_time INT, "
+            "content TEXT, source_id TEXT, fromusr TEXT, realchatname TEXT, star INT);"
+        )
+        fdb.executemany(
+            "INSERT INTO fav_db_item VALUES (?, ?, 5, ?, ?, ?, ?, ?, 0);",
+            [
+                (
+                    1,
+                    901,
+                    1900,
+                    "<favitem><title>Architecture RFC</title><link>https://example.com/rfc?token=SECRET</link>"
+                    "<fromusr>wxid_alice01</fromusr><taglist><tag>arch</tag></taglist></favitem>",
+                    "f1",
+                    "wxid_alice01",
+                    "",
+                ),
+                (
+                    2,
+                    902,
+                    1950,
+                    "<favitem><title>Bob Private Fav</title><link>https://example.com/bob</link>"
+                    "<fromusr>wxid_bob0002</fromusr><taglist><tag>arch</tag></taglist></favitem>",
+                    "f2",
+                    "wxid_bob0002",
+                    "",
+                ),
+            ],
+        )
+        fdb.commit()
+
+    # Clear env privacy vars first so baseline behavior is deterministic
+    for var in ("WECHAT_EXCLUDED_CONTACTS", "WECHAT_EXCLUDED_GROUPS", "WECHAT_EXCLUDED_TAGS"):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self_mock",
+    )
+    server = create_mcp_server(config=cfg, reader=reader, core_only=True)
+
+    # 1. Zero-write cold start + recalls compact mode
+    assert not (dec_dir / "recall-archive.sqlite").exists()
+    empty_rec = server.call_tool_sync("wechat_core_recalls", {"refresh": False, "compact": True})
+    assert empty_rec["total"] == 0
+    assert not (dec_dir / "recall-archive.sqlite").exists()
+
+    # 2. wechat_core_sessions filters
+    unread_only = server.call_tool_sync("wechat_core_sessions", {"unread_only": True})
+    assert [s["username"] for s in unread_only["sessions"]] == ["room1@chatroom", "wxid_bob0002"]
+    group_q = server.call_tool_sync("wechat_core_sessions", {"query": "Core Eng", "is_group": True, "since": 1600})
+    assert [s["username"] for s in group_q["sessions"]] == ["room1@chatroom"]
+
+    # 3. wechat_core_messages: latest=True, compact=True, until, sender, max_chars, exact-multiple cursor
+    latest_compact = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "limit": 2, "latest": True, "compact": True, "sender": "Bob Eng"},
+    )
+    assert latest_compact["count"] == 2
+    assert latest_compact["next_cursor"] is None
+    assert [m["server_id"] for m in latest_compact["messages"]] == [103, 105]
+    assert "[文件] architecture-spec.pdf" in latest_compact["messages"][1]["content"]
+    assert "aeskey" not in json.dumps(latest_compact)
+
+    # Exact multiple pagination (2 messages with limit=2 => has_more=False)
+    exact_page = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "sender": "Bob Eng", "limit": 2, "offset": 0},
+    )
+    assert exact_page["count"] == 2
+    assert exact_page["has_more"] is False
+    assert exact_page["next_cursor"] is None
+
+    # max_chars budget enforcement
+    budgeted = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "limit": 10, "latest": True, "compact": True, "max_chars": 250},
+    )
+    assert budgeted["truncated"] is True
+    assert budgeted["omitted_count"] >= 4
+    assert budgeted["count"] == 1
+
+    # 4. wechat_core_search & wechat_core_search_all: filters, compact dedup, multi-page cursor
+    s_compact = server.call_tool_sync(
+        "wechat_core_search",
+        {"query": "deploy", "session": "room1@chatroom", "compact": True, "since": 1500, "until": 2500},
+    )
+    assert "messages" not in s_compact
+    assert s_compact["matches"] == 1
+    assert s_compact["results"][0]["server_id"] == 106
+    assert "snippet" in s_compact["results"][0]
+
+    s_raw = server.call_tool_sync(
+        "wechat_core_search",
+        {"query": "deploy", "session": "room1@chatroom", "compact": False},
+    )
+    assert s_raw["messages"] == s_raw["results"]
+
+    sa_p1 = server.call_tool_sync("wechat_core_search_all", {"query": "Deploy", "limit": 1, "compact": True})
+    assert sa_p1["matches"] == 1
+    assert sa_p1["has_more"] is True
+    assert sa_p1["next_cursor"] == "cursor_1"
+    sa_p2 = server.call_tool_sync(
+        "wechat_core_search_all", {"query": "Deploy", "limit": 2, "cursor": sa_p1["next_cursor"], "compact": True}
+    )
+    assert sa_p2["offset"] == 1
+    assert sa_p2["matches"] == 2
+    assert sa_p2["has_more"] is False
+
+    # 5. 5 new Core tools (unfiltered)
+    amb = server.call_tool_sync("wechat_core_resolve_session", {"query": "Alice"})
+    assert amb["found"] is True and amb["ambiguous"] is True
+    assert len(amb["candidates"]) == 2
+
+    ctx_sid = server.call_tool_sync(
+        "wechat_core_context", {"session": "room1@chatroom", "server_id": 103, "before": 1, "after": 1}
+    )
+    assert ctx_sid["found"] is True
+    assert ctx_sid["anchor_index"] == 1
+    assert ctx_sid["count"] == 3
+    assert [m["server_id"] for m in ctx_sid["messages"]] == [102, 103, 104]
+    ctx_ts = server.call_tool_sync(
+        "wechat_core_context", {"session": "room1@chatroom", "around_time": 1025, "before": 1, "after": 1}
+    )
+    assert ctx_ts["found"] is True
+    ctx_err = server.call_tool_sync("wechat_core_context", {"session": "room1@chatroom"})
+    assert ctx_err["schema"] == ERROR_SCHEMA
+
+    unread = server.call_tool_sync("wechat_core_unread", {"preview_messages": 2, "compact": True})
+    assert unread["total_unread_sessions"] == 2
+    assert unread["total_unread_messages"] == 7
+    assert unread["unread_sessions"][0]["username"] == "room1@chatroom"
+    assert len(unread["unread_sessions"][0]["recent_messages"]) == 2
+
+    dos_md = server.call_tool_sync("wechat_core_dossier", {"contact": "wxid_alice01", "days": 0, "format": "markdown"})
+    assert dos_md["found"] is True
+    assert "Person Dossier" in dos_md["markdown"]
+    dos_json = server.call_tool_sync("wechat_core_dossier", {"contact": "wxid_alice01", "days": 0, "format": "json"})
+    assert dos_json["found"] is True and dos_json["format"] == "json"
+    dos_err = server.call_tool_sync("wechat_core_dossier", {"contact": "wxid_alice01", "format": "xml"})
+    assert dos_err["schema"] == ERROR_SCHEMA
+
+    favs = server.call_tool_sync("wechat_core_favorites", {"query": "RFC", "tag": "arch"})
+    assert favs["available"] is True and favs["total"] == 1
+    assert "SECRET" not in favs["favorites"][0]["url"]
+
+    # 6. PrivacyPolicy enforcement across upgraded + new MCP tools
+    priv_cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self_mock",
+        excluded_contacts=["wxid_bob0002", "Alice Design"],
+    )
+    priv_server = create_mcp_server(config=priv_cfg, reader=reader, core_only=True)
+
+    # wxid_alice02 excluded -> "Alice" becomes unambiguously wxid_alice01!
+    priv_res = priv_server.call_tool_sync("wechat_core_resolve_session", {"query": "Alice"})
+    assert priv_res["found"] is True and priv_res["ambiguous"] is False
+    assert priv_res["session"] == "wxid_alice01"
+
+    # Excluded sender in group filtered out & anchor_index recomputed
+    priv_ctx = priv_server.call_tool_sync(
+        "wechat_core_context", {"session": "room1@chatroom", "server_id": 103, "before": 2, "after": 2}
+    )
+    assert priv_ctx["found"] is False
+    assert priv_ctx["anchor_index"] is None
+    assert all(m["sender_wxid"] != "wxid_bob0002" for m in priv_ctx["messages"])
+
+    priv_ctx2 = priv_server.call_tool_sync(
+        "wechat_core_context", {"session": "room1@chatroom", "server_id": 102, "before": 1, "after": 2}
+    )
+    assert priv_ctx2["found"] is True
+    assert priv_ctx2["anchor_index"] == 1
+    assert [m["server_id"] for m in priv_ctx2["messages"]] == [101, 102, 104]
+
+    # Excluded session hidden from unread, dossier, favorites
+    priv_unread = priv_server.call_tool_sync("wechat_core_unread", {"preview_messages": 2})
+    assert [s["username"] for s in priv_unread["unread_sessions"]] == ["room1@chatroom"]
+    assert all(m["sender_wxid"] != "wxid_bob0002" for m in priv_unread["unread_sessions"][0]["recent_messages"])
+
+    priv_dos = priv_server.call_tool_sync("wechat_core_dossier", {"contact": "wxid_bob0002"})
+    assert priv_dos["excluded"] is True and priv_dos["found"] is False
+
+    priv_favs = priv_server.call_tool_sync("wechat_core_favorites", {})
+    assert priv_favs["total"] == 1 and priv_favs["favorites"][0]["local_id"] == 1
+
+    # Mock compact recalls compatibility
+    class _CompactRecallStub:
+        def scan(self, _sess):
+            return []
+
+        def list_recalls(self, limit=50, chatroom=None, since=None, offset=0, compact=False):
+            return [{"server_id": 9, "content": "[图片]" if compact else "<msg><img /></msg>"}]
+
+    recall_srv = create_mcp_server(config=cfg, reader=reader, recall_archive=_CompactRecallStub(), core_only=True)
+    assert recall_srv.call_tool_sync("wechat_core_recalls", {"refresh": False, "compact": True})["recalls"][0]["content"] == "[图片]"
+    assert recall_srv.call_tool_sync("wechat_core_recalls", {"refresh": False, "compact": False})["recalls"][0]["content"] == "<msg><img /></msg>"
+
+    reader.shards.close()
+
+
+def test_phase_b_rest_api_and_cli_agent_ux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase B REST API & CLI endpoints expose filters, resolve, and context with PrivacyPolicy."""
+    import json
+    from click.testing import CliRunner
+    from fastapi.testclient import TestClient
+    from wechat_mcp.api.server import create_api_app
+    from wechat_mcp.cli import main
+
+    reader = _setup_multi_shard_db(tmp_path)
+    dec_dir = reader.db_dir
+    for var in ("WECHAT_EXCLUDED_CONTACTS", "WECHAT_EXCLUDED_GROUPS", "WECHAT_EXCLUDED_TAGS"):
+        monkeypatch.delenv(var, raising=False)
+
+    # REST API checks
+    token = "A" * 43
+    app = create_api_app(reader=reader, api_token=token)
+    client = TestClient(app)
+    hdrs = {"Authorization": f"Bearer {token}"}
+
+    chats = client.get("/api/chats?q=Core&is_group=true&unread_only=true&since_time=1500", headers=hdrs)
+    assert chats.status_code == 200
+    assert [c["username"] for c in chats.json()] == ["room1@chatroom"]
+
+    res_ep = client.get("/api/sessions/resolve?q=Alice&limit=5", headers=hdrs)
+    assert res_ep.status_code == 200
+    assert res_ep.json()["ambiguous"] is True
+
+    msgs_ep = client.get("/api/chats/room1@chatroom/messages?limit=2&latest=true&compact=true&sender=Bob%20Eng", headers=hdrs)
+    assert msgs_ep.status_code == 200
+    assert [m["server_id"] for m in msgs_ep.json()["messages"]] == [103, 105]
+
+    ctx_ep = client.get("/api/chats/room1@chatroom/context?server_id=103&before=1&after=1", headers=hdrs)
+    assert ctx_ep.status_code == 200
+    assert [m["server_id"] for m in ctx_ep.json()["messages"]] == [102, 103, 104]
+
+    ctx_422 = client.get("/api/chats/room1@chatroom/context", headers=hdrs)
+    assert ctx_422.status_code == 422
+
+    srch_ep = client.get("/api/search?q=deploy&session=room1@chatroom&since_time=1500&compact=true", headers=hdrs)
+    assert srch_ep.status_code == 200
+    assert len(srch_ep.json()) == 1 and srch_ep.json()[0]["server_id"] == 106
+
+    # CLI checks
+    runner = CliRunner()
+    r_find = runner.invoke(
+        main,
+        ["find", "Deploy", "--db-dir", str(dec_dir), "--since", "1000", "--sender", "Alice PM", "--compact", "--json"],
+    )
+    assert r_find.exit_code == 0, r_find.output
+    find_data = json.loads(r_find.output)
+    assert len(find_data["chats"]) >= 2
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_alice02")
+    r_res = runner.invoke(main, ["resolve", "Alice", "--db-dir", str(dec_dir), "--json"])
+    assert r_res.exit_code == 0, r_res.output
+    res_data = json.loads(r_res.output)
+    assert res_data["found"] is True and res_data["ambiguous"] is False
+    assert res_data["session"] == "wxid_alice01"
+
+    r_ctx = runner.invoke(
+        main, ["context", "room1@chatroom", "--db-dir", str(dec_dir), "--server-id", "103", "--before", "1", "--after", "1", "--json"]
+    )
+    assert r_ctx.exit_code == 0, r_ctx.output
+    ctx_data = json.loads(r_ctx.output)
+    assert ctx_data["found"] is True and ctx_data["anchor_index"] == 1
+
+    reader.shards.close()
 
 
