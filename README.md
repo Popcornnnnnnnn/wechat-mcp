@@ -1,3 +1,4 @@
+<!-- mcp-name: io.github.popcornnnnnnnn/wechat-mcp -->
 # wechat-mcp
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
@@ -33,9 +34,10 @@ flowchart LR
 - **Pure-Python decryption:** AES-256-CBC + PBKDF2-HMAC-SHA512 with zero native C dependencies; non-blocking 3-tier WAL snapshots.
 - **Multi-shard queries & media:** Cross-shard `ATTACH` / `TEMP VIEW` queries, `Name2Id` mapping, WCDB zstd/zlib decompression, SILK→WAV and XOR DAT→JPEG decoding.
 - **40 FastMCP tools + REST API:** 30 structured `wechat_core_*` tools (`wechat.core.v1` + PII redaction), 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300`.
-- **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and lazy local FTS5 trigram indexing (`index` / `find`) using Apple Vision OCR and optional Whisper/custom STT.
+- **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and incremental local FTS5 trigram indexing (`index --chats --images --voice` / `find`) using Apple Vision OCR and optional Whisper/custom STT.
 - **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `search_multimodal_recall`, and `group_digest` prompts alongside `include_index` on `wechat_core_search_all`.
 - **Anti-recall & link summaries:** Dual-signal (`sysmsg` + vanished-body diff) recall archive plus a 4-stage group-link editorial pipeline.
+- **Open-source send companion:** Guarded outbound sending (`send` / `reply` / `send-queue`) pairs with [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) for UI-verified delivery (`wxsend`).
 
 ### Feature Compatibility & Caveats (macOS WeChat 4.0 / 4.1 / 4.2)
 
@@ -47,7 +49,7 @@ flowchart LR
 | **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Auto (`V2` via `kvcomm`) | Auto (`V2` via `kvcomm`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images now derive AES/XOR keys offline from local `kvcomm` metadata (`wechat-mcp keys --image-keys-only`), with `WECHAT_IMAGE_AES_KEY` as manual override. |
 | **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK→WAV requires optional `wechat-mcp[media]` (`pilk`, bundled in Homebrew bottles from `v0.2.1+`). Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
 | **Chat videos (`media_export`)** | Supported | Supported | Supported | Exports playable local `.mp4` files from `msg/video/` unchanged (`0600`). Videos must already be downloaded/opened in WeChat; `wechat-mcp index` does not auto-index video frames/audio yet. |
-| **Outbound send & auto-reply (`send` / `reply` / `send-queue`)** | External adapter | External adapter | External adapter | **Read-only by default; guarded when enabled.** Sending requires an explicitly configured external adapter and defaults to allowlist-only (`filehelper` + `WECHAT_SEND_ALLOWED_TARGETS`), groups blocked, XML blocked, ≤500 chars, atomic rate/quota limits (`10s`/target, `3s` global, `3/min`, `25/hr`, `120/day`), duplicate/broadcast dedupe, optional quiet hours & human approval queue (`send-queue`), and a 2-failure auto-pause circuit breaker. These safeguards reduce accidental spam/loops rather than guaranteeing account immunity; see [docs/REPLY.md](docs/REPLY.md). |
+| **Outbound send & auto-reply (`send` / `reply` / `send-queue`)** | External adapter | External adapter | External adapter | **Read-only by default; guarded when enabled.** Sending requires an explicitly configured external adapter (e.g. [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)) and defaults to allowlist-only (`filehelper` + `WECHAT_SEND_ALLOWED_TARGETS`), groups blocked, XML blocked, ≤500 chars, atomic rate/quota limits (`10s`/target, `3s` global, `3/min`, `25/hr`, `120/day`), duplicate/broadcast dedupe, optional quiet hours & human approval queue (`send-queue`), and a 2-failure auto-pause circuit breaker. These safeguards reduce accidental spam/loops rather than guaranteeing account immunity; see [docs/REPLY.md](docs/REPLY.md). |
 
 <details>
 <summary><strong>Manual setup, CLI commands &amp; MCP client config (for agents or manual install)</strong></summary>
@@ -69,14 +71,16 @@ flowchart LR
    ```bash
    wechat-mcp upgrade
    ```
-   Or install with `uv` from the GitHub Release wheel (or from source):
+   Or install with `uv` from the GitHub Release wheel, PyPI distribution `popcornnn-wechat-mcp` (once enabled), or from source:
    ```bash
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.2.3/wechat_mcp-0.2.3-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.3.0/popcornnn_wechat_mcp-0.3.0-py3-none-any.whl
+   # once PyPI publishing is enabled (`uv tool install popcornnn-wechat-mcp` / `uvx popcornnn-wechat-mcp`):
+   # pip install popcornnn-wechat-mcp
    # or from source:
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # or: uv pip install -e ".[dev]"
    ```
-   Interactive CLI commands check GitHub Releases at most once every 24 hours (never during `mcp`/`serve` stdio or non-TTY runs); set `WECHAT_MCP_NO_UPDATE_CHECK=1` to disable.
+   Both `wechat-mcp` and `popcornnn-wechat-mcp` CLI entrypoints are installed. Interactive CLI commands check GitHub Releases at most once every 24 hours (never during `mcp`/`serve` stdio or non-TTY runs); set `WECHAT_MCP_NO_UPDATE_CHECK=1` to disable.
 
 ## Quick Start
 
@@ -93,8 +97,9 @@ wechat-mcp api                                           # REST API on http://12
 wechat-mcp recall --interval 2.0                         # real-time anti-recall watcher
 wechat-mcp dossier "Alice"                               # offline pre-meeting contact dossier
 wechat-mcp favorites -q "roadmap"                        # search parsed WeChat Favorites
-wechat-mcp index --images                                # build FTS5 index (Favorites + Apple Vision OCR)
+wechat-mcp index --chats --images                        # build FTS5 index (Chats, Favorites & Apple Vision OCR)
 wechat-mcp find "invoice"                                # unified search across chats, Favorites & index
+wechat-mcp find "budget" --kind chat --index-only        # filter FTS5 index to indexed chat history
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # REST (:8300) + FastMCP SSE (:8301)
 ```
 

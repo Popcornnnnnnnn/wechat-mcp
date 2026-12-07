@@ -33,9 +33,10 @@ flowchart LR
 - **纯 Python 解密**：内置 AES-256-CBC + PBKDF2-HMAC-SHA512，无需原生 C 扩展；三级 WAL 快照不锁死微信主进程。
 - **多分片查询与媒体解码**：跨分片 `ATTACH`/`TEMP VIEW` 联合查询、`Name2Id` 映射、WCDB zstd/zlib 解压、SILK→WAV 音频与 DAT→JPEG 图片导出。
 - **40 个 FastMCP 工具与 REST API**：30 个标准化核心工具（`wechat_core_*`，含 PII 脱敏）、10 个兼容别名、`wechat-core://events/{group}` 资源推送及 `:8300` HTTP 接口。
-- **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持 Apple Vision 图片 OCR 与 Whisper/自定义本地语音转写索引（`index` / `find`）。
+- **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持聊天增量全文索引、Apple Vision 图片 OCR 与 Whisper/自定义本地语音转写索引（`index --chats --images --voice` / `find`）。
 - **原生 MCP 资源与提示词模板**：保持 40 工具精简 Schema 不变，新增 `wechat-core://dossier/{contact}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源、`wechat_core_search_all` 的 `include_index` 选项，以及 `pre_meeting_brief` 等 3 个提示词模板。
 - **双信号防撤回与链接摘要**：结合 `sysmsg` 与消息消失对比留存撤回内容，并提供群聊链接 4 阶段摘要管线。
+- **开源发送配套桥接**：受控外发（`send` / `reply` / `send-queue`）可搭配独立开源发送桥 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) 实现会话标题 OCR 校验与串行投递。
 
 ### 功能兼容性与使用前提（macOS 微信 4.0 / 4.1 / 4.2）
 
@@ -47,7 +48,7 @@ flowchart LR
 | **聊天图片（`image_derive` 与 Apple Vision OCR）** | 自动（`V1` 固定密钥） | 自动（`V2` 离线推导） | 自动（`V2` 离线推导） | 仅处理本地已缓存文件（不从腾讯服务器拉取）。明文 / V1 / XOR 自动解码；4.1/4.2 **V2 `.dat`** 可直接依据本地 `kvcomm` 元数据离线推导并校验 AES/XOR 密钥（`wechat-mcp keys --image-keys-only`），也支持通过 `WECHAT_IMAGE_AES_KEY` 手动覆盖。 |
 | **聊天语音（`audio_derive` 与本地转文字）** | 支持 | 支持 | 支持 | SILK→WAV 解码依赖可选扩展 `wechat-mcp[media]`（`pilk`，**自 `v0.2.1` 起已随 Homebrew Bottle 内置**）；语音索引需配置本地 Whisper `ggml-*.bin` 模型（`WECHAT_WHISPER_MODEL`）或自定义 `WECHAT_TRANSCRIBE_CMD`。 |
 | **聊天视频（`media_export`）** | 支持 | 支持 | 支持 | 将本地 `msg/video/` 中已下载的 `.mp4` 原样导出为私有文件（`0600`）供 Agent 读取。需先在微信中打开/缓存视频；`wechat-mcp index` 暂不自动抽取视频帧或音轨建索引。 |
-| **发消息与自动回复（`send` / `reply` / `send-queue`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读；启用后默认开启发送护栏。** 外发必须显式配置外部适配器，并默认启用白名单限制（仅允许 `filehelper` 与显式配置的 `WECHAT_SEND_ALLOWED_TARGETS`）、禁止群聊与 XML 载荷、正文 ≤500 字、SQLite 原子限流配额（单会话 `10s`、全局 `3s`、`3/分钟`、`25/小时`、`120/天`）、重复/群发去重、可选静默时段与人工审批队列（`send-queue`）及连续 2 次失败自动熔断暂停。护栏旨在降低误发、突发流量与失控循环风险，**并不承诺完全规避平台风控**；详见 [docs/REPLY.md](docs/REPLY.md)。 |
+| **发消息与自动回复（`send` / `reply` / `send-queue`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读；启用后默认开启发送护栏。** 外发必须显式配置外部适配器（可配合开源发送桥 [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)），并默认启用白名单限制（仅允许 `filehelper` 与显式配置的 `WECHAT_SEND_ALLOWED_TARGETS`）、禁止群聊与 XML 载荷、正文 ≤500 字、SQLite 原子限流配额（单会话 `10s`、全局 `3s`、`3/分钟`、`25/小时`、`120/天`）、重复/群发去重、可选静默时段与人工审批队列（`send-queue`）及连续 2 次失败自动熔断暂停。护栏旨在降低误发、突发流量与失控循环风险，**并不承诺完全规避平台风控**；详见 [docs/REPLY.md](docs/REPLY.md)。 |
 
 <details>
 <summary><strong>手动安装步骤、CLI 命令与 MCP 客户端配置（供 Agent 或手动排查参考）</strong></summary>
@@ -69,14 +70,16 @@ flowchart LR
    ```bash
    wechat-mcp upgrade
    ```
-   或使用 `uv` 从 GitHub Release wheel 安装（或从源码安装）：
+   或使用 `uv` 从 GitHub Release wheel、PyPI 包名 `popcornnn-wechat-mcp`（启用 OIDC 发布后）或从源码安装：
    ```bash
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.2.3/wechat_mcp-0.2.3-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.3.0/popcornnn_wechat_mcp-0.3.0-py3-none-any.whl
+   # 启用 PyPI Trusted Publishing 后亦可使用：
+   # pip install popcornnn-wechat-mcp   # 或 uvx popcornnn-wechat-mcp mcp --demo
    # 或源码安装：
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # 或使用 uv: uv pip install -e ".[dev]"
    ```
-   交互式 CLI 命令每 24 小时最多在后台检查一次更新（不会向 `mcp`/`serve` stdio 或非 TTY 输出任何提示）；设置 `WECHAT_MCP_NO_UPDATE_CHECK=1` 可关闭。
+   安装包同时提供 `wechat-mcp` 与 `popcornnn-wechat-mcp` 两个命令入口。交互式 CLI 命令每 24 小时最多在后台检查一次更新（不会向 `mcp`/`serve` stdio 或非 TTY 输出任何提示）；设置 `WECHAT_MCP_NO_UPDATE_CHECK=1` 可关闭。
 
 ## 快速开始
 
@@ -93,8 +96,9 @@ wechat-mcp api                                           # 启动 REST API (127.
 wechat-mcp recall --interval 2.0                         # 持续防撤回监控
 wechat-mcp dossier "Alice"                               # 生成离线会前联系人简报
 wechat-mcp favorites -q "路线图"                         # 检索已解析的微信收藏
-wechat-mcp index --images                                # 构建 FTS5 多模态索引（收藏 + Apple Vision OCR）
+wechat-mcp index --chats --images                        # 构建 FTS5 多模态索引（聊天 + 收藏 + Apple Vision OCR）
 wechat-mcp find "发票"                                   # 联合检索聊天记录、收藏与多模态索引
+wechat-mcp find "预算" --kind chat --index-only          # 仅筛选 FTS5 中已建索引的聊天记录
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # 同时启动 REST (:8300) 与 SSE (:8301)
 ```
 

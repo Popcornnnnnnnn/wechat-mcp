@@ -5,6 +5,27 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- Incremental FTS5 chat indexing CLI flag (`wechat-mcp index --chats [--session ID] [--limit N]`) and `--kind chat` filtering on `wechat-mcp find`, integrated with `wechat_core_search_all(include_index=True)` and `wechat-core://index/stats`.
+- Lazy `ShardManager` `TEMP VIEW` creation (only materializing views on demand) and overflow attachment support beyond SQLite's 10-`ATTACH` cap for full multi-shard accounts (`list_all_chat_tables()`).
+- Full-history fallback pagination in `search_messages` past the initial 500-row scan window across sharded tables.
+- Incremental WAL frame replay in `decrypt_database` for faster re-sync on large databases, plus batched/cached Apple Vision OCR extraction.
+- PyPI package rename to unclaimed `popcornnn-wechat-mcp` while preserving dual CLI scripts (`wechat-mcp` and `popcornnn-wechat-mcp`), MCP Registry manifest (`server.json`), and OIDC Trusted Publishing support in `.github/workflows/release.yml`.
+- 4-Python (`3.10`–`3.13`) macOS CI matrix, Ruff lint gate, standalone sanitization verification, `CONTRIBUTING.md`, `SECURITY.md`, and issue/PR templates.
+
+### Security
+- SSRF and redirect validation (DNS/literal IP checks, private/loopback/link-local blocking) for Moments/Summary outbound HTTP fetches.
+- Multi-frame `zstd` and `zlib`/`gzip` bounded streaming decompression to prevent memory-exhaustion bombs.
+- Strict path, symlink, and NUL-byte traversal guards in `MediaManager`, safer `sudo` `keys.json` ownership handling, Mach VM alignment/deallocation hardening, and deterministic resource cleanup in `RecallArchive`, `EventJournal`, `kqueue` watchers, and FastAPI lifecycle.
+
+## [0.2.3] - 2026-12-07
+
+### Added
+- Defense-in-depth outbound send guardrails (`SendSafetyPolicy` + atomic SQLite `OutboundLedger` claims in `BEGIN IMMEDIATE`): allowlist-first target enforcement, group & XML blocks, rate limits, sliding-window quotas, duplicate/broadcast dedupe, optional quiet hours with `ReplyEngine` jitter, auto-pause circuit breaker, and human approval queue (`wechat-mcp send-queue`).
+- Companion open-source macOS UI bridge reference ([Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)) with Vision OCR header verification and `flock` serialization.
+
 ## [0.2.2] - 2026-12-07
 
 ### Added
@@ -65,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
+[0.3.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.3...v0.3.0
+[0.2.3]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.1.3...v0.2.0

@@ -759,11 +759,25 @@ def test_mcp_resources_prompts_and_include_index_preserve_40_tools(tmp_path: Pat
     assert "Group Digest Context" in out["group_text"]
     assert not (db_storage / INDEX_FILENAME).exists()
 
-    # Build index and verify search_all(include_index=True) returns index hits
+    # Build index (Favorites + Chats) and verify search_all(include_index=True) and index/stats resource include both
+    chat_reader = HistoryReader(db_storage)
     idx = MultimodalIndex(db_storage)
     idx.index_favorites(FavoritesReader(db_storage))
+    chat_idx_res = idx.index_chats(chat_reader)
+    assert chat_idx_res["indexed"] == 1
+
+    async def _post_index_stats() -> dict:
+        res = await server.read_resource("wechat-core://index/stats")
+        return json.loads(res[0].content)
+
+    post_stats = asyncio.run(_post_index_stats())
+    assert post_stats["exists"] is True
+    assert post_stats["by_kind"].get("favorite") == 1
+    assert post_stats["by_kind"].get("chat") == 1
+
     combined = server.call_tool_sync("wechat_core_search_all", {"query": "Design", "include_index": True})
     assert combined["matches"] == 1
-    assert combined["index_matches"] == 1
+    assert combined["index_matches"] == 2
+    assert {r["source_kind"] for r in combined["index_results"]} == {"favorite", "chat"}
     assert combined["favorite_matches"] == 1
 

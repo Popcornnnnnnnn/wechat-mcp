@@ -509,7 +509,7 @@ def create_mcp_server(
         refresh: bool = False,
         include_index: bool = False,
     ) -> dict:
-        """Search decoded text/XML across authorized history; optionally include Favorites & OCR/Voice index."""
+        """Search decoded text/XML across authorized history; optionally include Favorites, indexed Chats & OCR/Voice."""
         def _impl() -> dict:
             if not query or not query.strip():
                 return {
@@ -1104,7 +1104,7 @@ def create_mcp_server(
     @server.resource(
         "wechat-core://index/stats",
         name="wechat_multimodal_index_stats",
-        description="Counts and status of the private FTS5 multimodal index (Favorites, OCR, Voice)",
+        description="Counts and status of the private FTS5 multimodal index (Favorites, Chats, OCR, Voice)",
         mime_type="application/json",
     )
     def resource_index_stats() -> str:

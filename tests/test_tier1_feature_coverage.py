@@ -846,11 +846,13 @@ def test_f9_02_cli_subcommand_dispatch():
 
 
 def test_f9_03_pyproject_toml_metadata_and_dependencies():
-    """F9-3: pyproject.toml defines name 'wechat-mcp', license 'GPL-3.0-or-later', dependencies."""
+    """F9-3: pyproject.toml defines PyPI distribution name, CLI entrypoints, GPL-3.0-or-later, and deps."""
     pyproject_path = PROJECT_ROOT / "pyproject.toml"
     assert pyproject_path.exists()
     content = pyproject_path.read_text(encoding="utf-8")
-    assert 'name = "wechat-mcp"' in content
+    assert 'name = "popcornnn-wechat-mcp"' in content
+    assert 'wechat-mcp = "wechat_mcp.cli:main"' in content
+    assert 'popcornnn-wechat-mcp = "wechat_mcp.cli:main"' in content
     assert "GPL-3.0-or-later" in content
     assert "pycryptodome" in content or "cryptography" in content
 
