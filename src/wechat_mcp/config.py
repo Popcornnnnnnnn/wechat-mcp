@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from wechat_mcp.privacy import _parse_entries
 from wechat_mcp.send_policy import (
     parse_approval_mode,
     parse_bool_flag,
@@ -112,6 +113,11 @@ class Config:
     send_approval_mode: str = "off"
     send_reply_jitter_min_seconds: float = 2.0
     send_reply_jitter_max_seconds: float = 6.0
+    # Privacy hide-list & optional live SQLCipher settings
+    excluded_contacts: List[str] = field(default_factory=list)
+    excluded_groups: List[str] = field(default_factory=list)
+    excluded_tags: List[str] = field(default_factory=list)
+    live_sqlcipher_enabled: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -166,6 +172,10 @@ class Config:
             "send_approval_mode": self.send_approval_mode,
             "send_reply_jitter_min_seconds": self.send_reply_jitter_min_seconds,
             "send_reply_jitter_max_seconds": self.send_reply_jitter_max_seconds,
+            "excluded_contacts": list(self.excluded_contacts),
+            "excluded_groups": list(self.excluded_groups),
+            "excluded_tags": list(self.excluded_tags),
+            "live_sqlcipher_enabled": self.live_sqlcipher_enabled,
         }
 
     @classmethod
@@ -359,6 +369,52 @@ def _read_config_file_strict(
             f"Invalid config field type for {', '.join(bad_fields)} (expected string)"
         )
     return path, data
+
+
+def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
+    """Parse excluded_contacts/groups/tags from list/tuple or comma-separated string."""
+    if raw is None:
+        return []
+    if isinstance(raw, bool) or not isinstance(raw, (str, list, tuple, set)):
+        raise WeChatConfigError(
+            f"Invalid {field_name} configuration: expected list or comma-separated string"
+        )
+    return list(_parse_entries(raw))
+
+
+def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse privacy hide-lists and live SQLCipher toggle from env + config JSON."""
+    nested_privacy = json_cfg.get("privacy")
+    privacy_section = nested_privacy if isinstance(nested_privacy, dict) else {}
+
+    def _pick_list(env_name: str, cfg_key: str) -> List[str]:
+        raw_env = os.environ.get(env_name)
+        if raw_env is not None:
+            return _parse_privacy_list(raw_env, field_name=env_name)
+        raw_cfg = json_cfg[cfg_key] if cfg_key in json_cfg else privacy_section.get(cfg_key)
+        return _parse_privacy_list(raw_cfg, field_name=cfg_key)
+
+    raw_live = os.environ.get("WECHAT_LIVE_SQLCIPHER")
+    if raw_live is not None and raw_live != "":
+        live_val: Any = raw_live
+        live_field = "WECHAT_LIVE_SQLCIPHER"
+    elif json_cfg.get("live_sqlcipher_enabled") is not None:
+        live_val = json_cfg["live_sqlcipher_enabled"]
+        live_field = "live_sqlcipher_enabled"
+    else:
+        live_val = False
+        live_field = "live_sqlcipher_enabled"
+    try:
+        live_sqlcipher_enabled = parse_bool_flag(live_val, name=live_field)
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+
+    return {
+        "excluded_contacts": _pick_list("WECHAT_EXCLUDED_CONTACTS", "excluded_contacts"),
+        "excluded_groups": _pick_list("WECHAT_EXCLUDED_GROUPS", "excluded_groups"),
+        "excluded_tags": _pick_list("WECHAT_EXCLUDED_TAGS", "excluded_tags"),
+        "live_sqlcipher_enabled": live_sqlcipher_enabled,
+    }
 
 
 def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -585,6 +641,7 @@ def load_send_config_fallback(
         require_explicit=require_explicit,
     )
     send_settings = _extract_send_settings(json_cfg)
+    privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
 
     env_dec = os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
     resolved_dec = Path(
@@ -635,6 +692,7 @@ def load_send_config_fallback(
         media_export_dir=resolved_media_export,
         audio_export_dir=resolved_audio_export,
         **send_settings,
+        **privacy_live_settings,
     )
 
 
@@ -830,6 +888,7 @@ def load_config(
     )
 
     send_settings = _extract_send_settings(json_cfg)
+    privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
 
     return Config(
         db_dir=resolved_db_dir,
@@ -862,4 +921,5 @@ def load_config(
         whisper_model_path=resolved_whisper_model,
         transcribe_cmd=resolved_transcribe_cmd,
         **send_settings,
+        **privacy_live_settings,
     )

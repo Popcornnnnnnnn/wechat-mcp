@@ -60,7 +60,11 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "send_circuit_breaker_threshold": 2,
   "send_approval_mode": "off",
   "send_reply_jitter_min_seconds": 2.0,
-  "send_reply_jitter_max_seconds": 6.0
+  "send_reply_jitter_max_seconds": 6.0,
+  "excluded_contacts": [],
+  "excluded_groups": [],
+  "excluded_tags": [],
+  "live_sqlcipher_enabled": false
 }
 ```
 
@@ -112,6 +116,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_SEND_APPROVAL_MODE` | `off` | Approval gating mode: `off`, `non_allowlist`, or `all` |
 | `WECHAT_REPLY_JITTER_MIN_SECONDS` | `2.0` | Minimum human-like delay in seconds between `ReplyEngine` deliveries |
 | `WECHAT_REPLY_JITTER_MAX_SECONDS` | `6.0` | Maximum human-like delay in seconds between `ReplyEngine` deliveries |
+| `WECHAT_EXCLUDED_CONTACTS` | Empty | Comma-separated contact wxids, remarks, nicknames, or aliases hidden by `PrivacyPolicy` |
+| `WECHAT_EXCLUDED_GROUPS` | Empty | Comma-separated `@chatroom` IDs or group display names hidden by `PrivacyPolicy` |
+| `WECHAT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
+| `WECHAT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
 
 ## REST authentication and private files
 

@@ -205,6 +205,20 @@ class PrivacyPolicy:
         """Return True when no contacts, groups, or tags are excluded."""
         return not (self.excluded_contacts or self.excluded_groups or self.excluded_tags)
 
+    def summary(self) -> Dict[str, Any]:
+        """Return rule counts only without exposing any excluded names or values."""
+        return {
+            "active": not self.is_empty,
+            "excluded_contacts_count": len(self.excluded_contacts),
+            "excluded_groups_count": len(self.excluded_groups),
+            "excluded_tags_count": len(self.excluded_tags),
+            "total_rules": (
+                len(self.excluded_contacts)
+                + len(self.excluded_groups)
+                + len(self.excluded_tags)
+            ),
+        }
+
     def is_excluded(
         self,
         session_id: str,

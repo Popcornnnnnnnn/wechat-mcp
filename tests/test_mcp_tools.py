@@ -102,14 +102,14 @@ def test_reader(tmp_path: Path) -> HistoryReader:
     return HistoryReader(db_storage)
 
 
-def test_all_40_tools_registered(test_reader: HistoryReader):
-    """Test FastMCP server advertises exactly 40 tools (30 Core + 10 legacy aliases)."""
+def test_all_41_tools_registered(test_reader: HistoryReader):
+    """Test FastMCP server advertises exactly 41 tools (31 Core + 10 legacy aliases)."""
     server = create_mcp_server(reader=test_reader)
     tools = asyncio.run(server.list_tools())
-    assert len(tools) == 40
+    assert len(tools) == 41
 
     tool_names = set(t.name for t in tools)
-    assert len(tool_names) == 40
+    assert len(tool_names) == 41
     assert tool_names == set(TOOL_REQUIRED.keys())
 
     # Check key core tools
@@ -117,6 +117,7 @@ def test_all_40_tools_registered(test_reader: HistoryReader):
     assert "wechat_core_sessions" in tool_names
     assert "wechat_core_stats" in tool_names
     assert "wechat_core_messages" in tool_names
+    assert "wechat_core_timeline" in tool_names
     assert "wechat_core_search" in tool_names
     assert "wechat_core_search_all" in tool_names
     assert "wechat_core_contacts" in tool_names
@@ -355,11 +356,11 @@ async def test_stdio_reads_synced_messages_without_rest_token(
     assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
 
 
-def test_core_only_registers_30_tools(test_reader: HistoryReader):
-    """create_mcp_server(core_only=True) exposes only the 30 wechat_core_* tools."""
+def test_core_only_registers_31_tools(test_reader: HistoryReader):
+    """create_mcp_server(core_only=True) exposes only the 31 wechat_core_* tools."""
     server = create_mcp_server(reader=test_reader, core_only=True)
     tools = asyncio.run(server.list_tools())
-    assert len(tools) == 30
+    assert len(tools) == 31
     assert all(t.name.startswith("wechat_core_") for t in tools)
 
 
@@ -647,8 +648,8 @@ def test_reconcile_does_not_confirm_when_self_wxid_is_empty(tmp_path: Path):
     assert rec["status"] == "failed"
 
 
-def test_mcp_resources_prompts_and_include_index_preserve_40_tools(tmp_path: Path):
-    """MCP Resources, Prompts, and search include_index work while preserving exact 40 tools."""
+def test_mcp_resources_prompts_and_include_index_preserve_41_tools(tmp_path: Path):
+    """MCP Resources, Prompts, and search include_index work while preserving exact 41 tools."""
     import time
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import INDEX_FILENAME, MultimodalIndex
@@ -742,7 +743,7 @@ def test_mcp_resources_prompts_and_include_index_preserve_40_tools(tmp_path: Pat
         }
 
     out = asyncio.run(_inspect())
-    assert out["tools"] == 40
+    assert out["tools"] == 41
     assert "wechat-core://health" in out["resources"]
     assert "wechat-core://favorites" in out["resources"]
     assert "wechat-core://index/stats" in out["resources"]

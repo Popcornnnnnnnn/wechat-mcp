@@ -66,6 +66,7 @@ packages = ["src/wechat_mcp"]
 include = [
     "/src/wechat_mcp",
     "/tests",
+    "/skills",
     "/README.md",
     "/README_CN.md",
     "/LICENSE",

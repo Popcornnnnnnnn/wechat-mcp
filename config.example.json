@@ -51,5 +51,9 @@
   "send_circuit_breaker_threshold": 2,
   "send_approval_mode": "off",
   "send_reply_jitter_min_seconds": 2.0,
-  "send_reply_jitter_max_seconds": 6.0
+  "send_reply_jitter_max_seconds": 6.0,
+  "excluded_contacts": [],
+  "excluded_groups": [],
+  "excluded_tags": [],
+  "live_sqlcipher_enabled": false
 }

@@ -116,6 +116,33 @@ def _decode_cursor(cursor: str, *, expected_order: str) -> Tuple[int, str, int, 
     return ts, session, local_id, shard
 
 
+def load_contact_tags(contact_db: Optional[Path]) -> Dict[str, List[str]]:
+    """Read optional contact tags/labels if contact.db exposes them."""
+    if not isinstance(contact_db, Path) or not contact_db.is_file():
+        return {}
+
+    tags_by_user: Dict[str, List[str]] = {}
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"file:{contact_db.resolve().as_posix()}?mode=ro", uri=True)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            cols = {r[1] for r in db.execute("PRAGMA table_info(contact);").fetchall()}
+            if "tags" in cols and "username" in cols:
+                for row in db.execute(
+                    "SELECT username, tags FROM contact WHERE tags IS NOT NULL AND tags != '';"
+                ).fetchall():
+                    uname = str(row["username"] or "").strip()
+                    raw_tags = str(row["tags"] or "").strip()
+                    if uname and raw_tags:
+                        tags_by_user[uname] = [
+                            t.strip() for t in raw_tags.split(",") if t.strip()
+                        ]
+    except sqlite3.Error as exc:
+        logger.debug("Optional contact tags lookup skipped: %s", exc)
+    return tags_by_user
+
+
 class TimelineReader:
     """Unified cross-session timeline query engine backed by HistoryReader."""
 
@@ -130,29 +157,7 @@ class TimelineReader:
     def _load_contact_tags(self) -> Dict[str, List[str]]:
         """Read optional contact tags/labels if contact.db exposes them."""
         contact_db = getattr(self.reader, "contact_db", None)
-        if not isinstance(contact_db, Path) or not contact_db.is_file():
-            return {}
-
-        tags_by_user: Dict[str, List[str]] = {}
-        try:
-            with contextlib.closing(
-                sqlite3.connect(f"file:{contact_db.resolve().as_posix()}?mode=ro", uri=True)
-            ) as db:
-                db.row_factory = sqlite3.Row
-                cols = {r[1] for r in db.execute("PRAGMA table_info(contact);").fetchall()}
-                if "tags" in cols and "username" in cols:
-                    for row in db.execute(
-                        "SELECT username, tags FROM contact WHERE tags IS NOT NULL AND tags != '';"
-                    ).fetchall():
-                        uname = str(row["username"] or "").strip()
-                        raw_tags = str(row["tags"] or "").strip()
-                        if uname and raw_tags:
-                            tags_by_user[uname] = [
-                                t.strip() for t in raw_tags.split(",") if t.strip()
-                            ]
-        except sqlite3.Error as exc:
-            logger.debug("Optional contact tags lookup skipped: %s", exc)
-        return tags_by_user
+        return load_contact_tags(contact_db if isinstance(contact_db, Path) else None)
 
     def _collect_session_metadata(self) -> List[Dict[str, Any]]:
         """Gather unique chat sessions enriched with contact remark/nick/alias/tags."""
@@ -318,6 +323,9 @@ class TimelineReader:
         need_count: int,
         sender_norm: Optional[str],
         contact_cache: Mapping[str, Mapping[str, str]],
+        query_norm: Optional[str] = None,
+        redact_for_query: bool = False,
+        redact_urls: bool = False,
     ) -> Tuple[List[Dict[str, Any]], bool]:
         """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
         if not _MSG_TABLE_NAME_RE.fullmatch(tname):
@@ -396,7 +404,7 @@ class TimelineReader:
                 )
                 return conn.execute(fallback_sql, (*params, row_limit)).fetchall()
 
-        if sender_norm is None:
+        if sender_norm is None and query_norm is None:
             rows = _run_select(base_clauses, base_params, need_count)
             msgs = [
                 self._row_to_message(
@@ -409,7 +417,7 @@ class TimelineReader:
             ]
             return msgs, False
 
-        # Sender-filtered bounded scan inside the session using intra-session keyset batches
+        # Sender/query-filtered bounded scan inside the session using intra-session keyset batches
         matched: List[Dict[str, Any]] = []
         batch_size = max(need_count * 4, 200)
         max_scan = max(need_count * 50, 5000)
@@ -441,15 +449,24 @@ class TimelineReader:
                     session_display_name=session_display_name,
                     is_group=is_group,
                 )
-                if self._matches_sender(
+                if sender_norm is not None and not self._matches_sender(
                     msg["sender_wxid"],
                     msg["sender"],
                     sender_norm,
                     contact_cache,
                 ):
-                    matched.append(msg)
-                    if len(matched) >= need_count:
-                        break
+                    continue
+                if query_norm is not None:
+                    haystack = (
+                        redact_message(msg, redact_urls=redact_urls)[0].get("content", "")
+                        if redact_for_query
+                        else msg.get("content", "")
+                    )
+                    if query_norm not in str(haystack or "").casefold():
+                        continue
+                matched.append(msg)
+                if len(matched) >= need_count:
+                    break
 
             last_row = rows[-1]
             last_shard = str(
@@ -480,6 +497,7 @@ class TimelineReader:
         order: str = "desc",
         session_type: str = "all",
         sender_only: Optional[str] = None,
+        query: Optional[str] = None,
         redact: bool = False,
         include_hidden: bool = False,
         redact_urls: bool = False,
@@ -504,6 +522,7 @@ class TimelineReader:
             else None
         )
         sender_norm = _norm(sender_only) if (sender_only and str(sender_only).strip()) else None
+        query_norm = str(query).strip().casefold() if (query is not None and str(query).strip()) else None
 
         all_sessions = self._collect_session_metadata()
         typed_sessions = [
@@ -625,6 +644,9 @@ class TimelineReader:
                                         need_count=need_count,
                                         sender_norm=sender_norm,
                                         contact_cache=contact_cache,
+                                        query_norm=query_norm,
+                                        redact_for_query=bool(redact),
+                                        redact_urls=bool(redact_urls),
                                     )
                                 except (sqlite3.Error, ValueError) as exc:
                                     logger.debug("Timeline slice query failed for %s: %s", uname, exc)

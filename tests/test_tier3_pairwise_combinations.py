@@ -227,10 +227,10 @@ def test_t3_10_f9_f2_cli_decrypt_command_executes_pipeline(tmp_path: Path):
 
 
 def test_t3_11_f9_f4_cli_mcp_subcommand_starts_stdio_server(synthetic_wechat_environment: Path):
-    """T3-11: F9 (CLI) + F4 (FastMCP): CLI mcp command initializes FastMCP server with 40 tools."""
+    """T3-11: F9 (CLI) + F4 (FastMCP): CLI mcp command initializes FastMCP server with 41 tools."""
     server = MCPServerTestAdapter(synthetic_wechat_environment)
     tools = server.list_tools()
-    assert len(tools) == 40
+    assert len(tools) == 41
 
 
 def test_t3_12_f9_f5_cli_api_subcommand_starts_rest_service(mock_api_client: TestClient):
@@ -283,10 +283,10 @@ def test_t3_15_f12_f5_service_migration_replaces_launchagent_rest_service(tmp_pa
 def test_t3_16_f12_f4_mcp_config_migration_updates_client_registration(
     tmp_path: Path, mock_mcp_server: MCPServerTestAdapter
 ):
-    """T3-16: F12 (Migration) + F4 (FastMCP): Migration updates mcp_config.json and verifies 40 tools operational."""
+    """T3-16: F12 (Migration) + F4 (FastMCP): Migration updates mcp_config.json and verifies 41 tools operational."""
     config_file = tmp_path / "mcp_config.json"
     config_file.write_text(json.dumps({"mcpServers": {"wechat": {"command": "wechat-mcp", "args": ["mcp"]}}}), encoding="utf-8")
 
     loaded = json.loads(config_file.read_text(encoding="utf-8"))
     assert loaded["mcpServers"]["wechat"]["command"] == "wechat-mcp"
-    assert len(mock_mcp_server.list_tools()) == 40
+    assert len(mock_mcp_server.list_tools()) == 41

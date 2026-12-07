@@ -8,7 +8,7 @@ description: Operate macOS WeChat 4.x local history, timelines, pre-meeting doss
 Local-first macOS WeChat (4.0 / 4.1 / 4.2) history intelligence, SQLCipher decryption, and MCP workflow guide.
 Install this skill via `npx skills add Popcornnnnnnnn/wechat-mcp`.
 
-> **Version availability:** `doctor`, `demo`, `setup`, `info`, `keys --image-keys-only`, `keys --method auto|lldb|vm`, `sync`, `mcp`, `api`, `serve`, `dossier`, `favorites`, `index`, `find`, and `recall` are active CLI/MCP commands in v0.2.3/v0.3.0. `TimelineReader`, `PrivacyPolicy` (`redact_text`, `redact_message`), and `LiveSQLCipherPool` are available now as Python library APIs; their CLI/config entrypoints (`wechat-mcp timeline`, `import-zip`, `report`, `keys --shadow-bootstrap`, `keys --import`, and automatic `WECHAT_EXCLUDED_*` / `--redact` CLI wiring) are scheduled for **v0.4.0** (verify with `wechat-mcp --help` on the installed build).
+> **Availability:** `doctor`, `demo`, `setup`, `info`, `keys` (including `--image-keys-only`, `--shadow-bootstrap`, `--passphrase-hex`, `--discover-external`, and `--import` / `--import-path`), `sync`, `timeline`, `mcp` (`31` core `wechat_core_*` / `41` total tools including `wechat_core_timeline`), `api`, `serve`, `dossier`, `favorites`, `index`, `find`, `recall`, `excluded_*` / `WECHAT_EXCLUDED_*` privacy hide-lists, and `live_sqlcipher_enabled` (`WECHAT_LIVE_SQLCIPHER`) are **active now**. Upcoming W2 / **v0.4.0** additions (`import-zip`, `report`, `export`, `wechat_core_import_zip`, `wechat_core_imported_search`) remain un-wired until W2 merges.
 
 ## 1. Cold-Start Verification (Active CLI)
 
@@ -19,7 +19,7 @@ wechat-mcp doctor --json
 wechat-mcp doctor --strict
 ```
 
-`doctor` checks macOS Full Disk Access, SIP/LLDB readiness, `keys.json` permissions (`0600`), decrypted snapshots, media decoders (`pilk`, Apple Vision OCR, Whisper/STT), and outbound send guardrails.
+`doctor` checks macOS Full Disk Access, SIP/LLDB readiness, `keys.json` permissions (`0600`), decrypted snapshots, media decoders (`pilk`, Apple Vision OCR, Whisper/STT), outbound send guardrails, external BYOK key source presence, active privacy rule counts, and `SKILL.md` availability.
 
 For a zero-risk, isolated synthetic workspace (no Full Disk Access, SIP changes, or personal data required):
 
@@ -37,14 +37,19 @@ Choose the safest key acquisition path supported by the host:
   ```bash
   wechat-mcp keys --image-keys-only
   ```
+- **Discover or import existing BYOK keys/passphrases (active CLI):**
+  ```bash
+  wechat-mcp keys --discover-external --json
+  wechat-mcp keys --import ~/.config/wechat-mcp/imported-keys.json --import-format auto
+  wechat-mcp keys --passphrase-hex <64-hex-passphrase>
+  ```
+- **No-SIP shadow WeChat bootstrap (active CLI):**
+  ```bash
+  wechat-mcp keys --shadow-bootstrap --output ~/.config/wechat-mcp/keys.json
+  ```
 - **Standard live extraction (active CLI when SIP debugging restrictions are relaxed):**
   ```bash
   wechat-mcp keys --method auto --output ~/.config/wechat-mcp/keys.json
-  ```
-- **No-SIP shadow WeChat bootstrap & BYOK import (CLI wiring in v0.4.0):**
-  ```bash
-  wechat-mcp keys --shadow-bootstrap
-  wechat-mcp keys --import ~/.config/wechat-mcp/imported-keys.json
   ```
 
 Decrypt and checkpoint WAL updates into local snapshots (`~/.local/share/wechat-mcp/decrypted/message/message_0.db`, `contact/contact.db`, `session/session.db`):
@@ -56,35 +61,35 @@ wechat-mcp sync --refresh   # also triggers Moments refresh when needed
 
 ## 3. Core Workflows
 
-### Active in v0.2.3/v0.3.0 (CLI & MCP)
+### Active Now (CLI & MCP)
 
-| Workflow | Command | Purpose |
+| Workflow | Command / Tool | Purpose |
 |---|---|---|
+| **Timeline** | `wechat-mcp timeline --limit 50 --order desc --redact` / `wechat_core_timeline` | Cross-session chronological query across DMs & groups with cursor pagination, hide-lists, and redaction |
 | **Dossier** | `wechat-mcp dossier "Alice" --days 90` | Offline pre-meeting brief (DMs, shared groups, Moments, media, recalls, Favorites, open loops) |
 | **Favorites** | `wechat-mcp favorites -q "roadmap" --tag work` | Query parsed `favorite.db` entries with CDN/auth query tokens stripped |
 | **Unified Find** | `wechat-mcp find "invoice"` | Search across chats, Favorites, Apple Vision OCR (`index --images`), and voice STT (`index --voice`) |
+| **Live SQLCipher** | `wechat_mcp.db.live_sqlcipher.LiveSQLCipherPool` (`live_sqlcipher_enabled`) | Staged read-only snapshot queries over live shards (`SELECT`/`WITH` only) |
 
-### Library Modules Now / CLI Entrypoints Wired in v0.4.0
+### Upcoming (W2 / v0.4.0 — Not Yet Wired)
 
-| Workflow | Python Library API (Available Now) | Planned v0.4.0 CLI Entrypoint |
+| Workflow | Upcoming CLI / MCP Entrypoints | Status |
 |---|---|---|
-| **Timeline** | `wechat_mcp.db.timeline.TimelineReader(reader, privacy_policy=...)` | `wechat-mcp timeline --limit 50 --order desc --redact` |
-| **ZIP Import** | — (v0.4.0 feature branch) | `wechat-mcp import-zip ./export.zip` |
-| **Report** | — (v0.4.0 feature branch) | `wechat-mcp report --redact` |
-| **Live SQLCipher** | `wechat_mcp.db.live_sqlcipher.LiveSQLCipherPool(db_dir, keys_map)` | Staged read-only snapshot queries over live shards |
+| **ZIP Import** | `wechat-mcp import-zip ./export.zip`, `wechat_core_import_zip`, `wechat_core_imported_search` | Upcoming in W2 / v0.4.0 |
+| **Report & Export** | `wechat-mcp report --redact`, `wechat-mcp export` | Upcoming in W2 / v0.4.0 |
 
 See [references/workflows.md](references/workflows.md) for Python library snippets, full flag combinations, cursor pagination, MCP client setup, and troubleshooting.
 
 ## 4. Privacy Hide-List & `--redact`
 
-`wechat_mcp.privacy.PrivacyPolicy` (`from_env_and_config`), `redact_text`, and `redact_message` are implemented in the Python library now; automatic CLI/MCP `config.json` and `--redact` flag wiring lands in **v0.4.0**:
+`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `doctor`, and MCP tools (`wechat_core_timeline`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_recalls`, and count-only `wechat_core_health`):
 
-- **Hide-list inputs** (`PrivacyPolicy.from_env_and_config`, and v0.4.0 `config.json` / env wiring):
+- **Hide-list inputs** (`config.json` and env vars):
   - Config keys: `excluded_contacts`, `excluded_groups`, `excluded_tags`
   - Environment variables (comma-separated): `WECHAT_EXCLUDED_CONTACTS`, `WECHAT_EXCLUDED_GROUPS`, `WECHAT_EXCLUDED_TAGS`
 - Matching is case-insensitive and whitespace-normalized across username, remark, nickname, alias, tags, and `Msg_<md5>` table hashes.
-- Excluded sessions are skipped by default (`include_hidden=False` in `TimelineReader`; `--include-hidden` in v0.4.0 CLI only when explicitly requested).
-- Redaction (`redact_text` / `redact_message`, and `--redact` in v0.4.0 CLI) masks CN mobile and international phone numbers, emails, 18-digit CN IDs, 13–19 digit card/account runs (while sparing timestamps and UUIDs), API keys/tokens (`sk-`, `ghp_`, `gho_`, `AIza`, `AKIA`, `xoxb-`, `Bearer`), PEM private key blocks, SQLCipher hex key pragmas, and optionally URLs.
+- Excluded sessions are skipped by default across MCP read tools and `timeline` (`--include-hidden` is CLI-only and never exposed to MCP agents).
+- Redaction (`--redact` on `timeline` CLI / `wechat_core_timeline(..., redact=True)` / `redact_text` / `redact_message`) masks CN mobile and international phone numbers, emails, 18-digit CN IDs, 13–19 digit card/account runs (while sparing timestamps and UUIDs), API keys/tokens (`sk-`, `ghp_`, `gho_`, `AIza`, `AKIA`, `xoxb-`, `Bearer`), PEM private key blocks, SQLCipher hex key pragmas, and optionally URLs.
 
 ## 5. Strict Key-Hygiene & Safety Rules
 
