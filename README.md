@@ -43,8 +43,8 @@ flowchart LR
 | **Chats, Contacts, Groups, Favorites, Dossier, Anti-recall** | Supported | Supported | Supported | Needs **Full Disk Access** and extracted SQLCipher 4 keys in `keys.json` (`wechat_mcp.crypto.decrypt`). |
 | **Database key extraction (`keys`)** | Mach VM / LLDB | LLDB | LLDB | Stock signed WeChat uses **Hardened Runtime** (no `get-task-allow`), so macOS SIP blocks attaching LLDB/`task_for_pid` unless SIP debugging restrictions are relaxed or you attach to a debug-signed copy (`DevToolsSecurity -enable` alone is not enough on stock SIP). |
 | **Moments (`sns.db` + ISAAC-64 decrypt)** | If `sns.db` present | Verified (4.1.12) | Schema compatible | `sync --refresh` triggers **`Cmd+4`** via macOS Accessibility; `moments_cache_export` cache paths (`business/sns/bkg`, `cache/.../Sns/Video`) were verified on 4.1.12 and may differ on newer 4.2.x builds. |
-| **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Needs `WECHAT_IMAGE_AES_KEY` (`V2`) | Needs `WECHAT_IMAGE_AES_KEY` (`V2`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images require configuring `WECHAT_IMAGE_AES_KEY` (`keys` does not auto-extract it yet). |
-| **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK→WAV requires optional `wechat-mcp[media]` (`pilk`, **not bundled in the Homebrew bottle**). Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
+| **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Auto (`V2` via `kvcomm`) | Auto (`V2` via `kvcomm`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images now derive AES/XOR keys offline from local `kvcomm` metadata (`wechat-mcp keys --image-keys-only`), with `WECHAT_IMAGE_AES_KEY` as manual override. |
+| **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK→WAV requires optional `wechat-mcp[media]` (`pilk`, bundled in Homebrew bottles from `v0.2.1+`). Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
 | **Chat videos (`media_export`)** | Supported | Supported | Supported | Exports playable local `.mp4` files from `msg/video/` unchanged (`0600`). Videos must already be downloaded/opened in WeChat; `wechat-mcp index` does not auto-index video frames/audio yet. |
 | **Outbound send & auto-reply (`send` / `reply`)** | External adapter | External adapter | External adapter | **Read-only by default.** Sending delegates to an explicitly configured external HTTP/command adapter, so version compatibility depends on your chosen send backend. |
 
@@ -79,8 +79,10 @@ flowchart LR
 ## Quick Start
 
 ```bash
+wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, keys & decoders
 wechat-mcp info                                          # discover active account & storage paths
-wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher keys (auto LLDB/VM)
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher + V2 image keys
+wechat-mcp keys --image-keys-only                        # derive V2 DAT image keys offline (no SIP change)
 wechat-mcp sync                                          # checkpoint WAL & decrypt all shards
 wechat-mcp mcp --transport stdio                         # FastMCP stdio server (Claude/Cursor/Antigravity)
 wechat-mcp api                                           # REST API on http://127.0.0.1:8300

@@ -212,7 +212,7 @@ def decode_dat_bytes(
             raise MediaDecodeError("Invalid V1/V2 DAT section bounds")
 
         if container == "dat_v1":
-            key_bytes = parse_aes_key(aes_key) if aes_key else V1_AES_KEY
+            key_bytes = V1_AES_KEY
         else:
             key_bytes = parse_aes_key(aes_key)
             if key_bytes is None:
@@ -233,7 +233,8 @@ def decode_dat_bytes(
 
         if xor_size > 0:
             encrypted_tail = data[mid_end:]
-            xk = xor_key if xor_key is not None else detect_tail_xor_key(encrypted_tail, plain_head)
+            detected_tail_xk = detect_tail_xor_key(encrypted_tail, plain_head)
+            xk = detected_tail_xk if detected_tail_xk is not None else xor_key
             if xk is None:
                 raise ImageKeyRequiredError(
                     "Unable to auto-detect DAT XOR tail key; configure WECHAT_IMAGE_XOR_KEY"
@@ -248,7 +249,8 @@ def decode_dat_bytes(
         return decoded, container
 
     # Legacy single-byte XOR .dat
-    xk = xor_key if xor_key is not None else detect_legacy_xor_key(data)
+    detected_legacy_xk = detect_legacy_xor_key(data)
+    xk = detected_legacy_xk if detected_legacy_xk is not None else xor_key
     if xk is None:
         raise MediaDecodeError("Unrecognized DAT image container or missing XOR key")
     decoded = _xor_bytes(data, xk)

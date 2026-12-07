@@ -116,10 +116,21 @@ def info(ctx: click.Context, config: str | None, db_dir: str | None, wxid: str |
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory to verify keys against")
 @click.option("--pid", type=int, default=None, help="WeChat process PID (auto-discovered if omitted)")
 @click.option("--timeout", type=int, default=180, help="Timeout in seconds for LLDB extraction")
+@click.option("--image-keys-only", is_flag=True, default=False, help="Derive V2 DAT image keys offline and merge into keys.json")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
-def keys(ctx: click.Context, method: str, output: str | None, db_dir: str | None, pid: int | None, timeout: int, config: str | None) -> None:
-    """Extract SQLite encryption keys from running WeChat process via LLDB or VM scan."""
+def keys(
+    ctx: click.Context,
+    method: str,
+    output: str | None,
+    db_dir: str | None,
+    pid: int | None,
+    timeout: int,
+    image_keys_only: bool,
+    config: str | None,
+) -> None:
+    """Extract SQLite and V2 DAT image keys from running or local WeChat storage."""
+    from wechat_mcp.crypto.image_keys import derive_v2_image_keys
     from wechat_mcp.crypto.lldb_keys import find_wechat_pid, run_lldb_extraction
     from wechat_mcp.crypto.vm_scan import scan_process_keys
 
@@ -132,6 +143,47 @@ def keys(ctx: click.Context, method: str, output: str | None, db_dir: str | None
 
     target_db_dir = Path(db_dir).expanduser().resolve() if db_dir else (cfg.db_dir if cfg else None)
     target_output = Path(output).expanduser().resolve() if output else (cfg.keys_file if cfg else Path("keys.json"))
+    target_base_dir = (
+        target_db_dir.parent
+        if (target_db_dir is not None and target_db_dir.name == "db_storage")
+        else (cfg.wechat_base_dir if cfg is not None else target_db_dir)
+    )
+
+    def _merge_v2_image_keys() -> Optional[dict]:
+        derived = derive_v2_image_keys(target_base_dir, wxid=cfg.wxid if cfg else None)
+        if not derived:
+            return None
+        existing: dict = {}
+        if target_output.exists():
+            try:
+                loaded = json.loads(target_output.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise click.ClickException(
+                    f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise click.ClickException(
+                    f"Refusing to overwrite non-object JSON keys file: {target_output}"
+                )
+            existing = loaded
+        existing["_image_aes_key"] = derived["image_aes_key"]
+        if derived.get("image_xor_key") is not None:
+            existing["_image_xor_key"] = derived["image_xor_key"]
+        with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
+            json.dump(existing, out_f, indent=2)
+        return derived
+
+    if image_keys_only:
+        derived = _merge_v2_image_keys()
+        if derived:
+            click.secho(
+                f"Derived and verified V2 image keys ({derived['verified_samples']} sample(s)) -> {target_output}",
+                fg="green",
+            )
+            return
+        click.secho("No verifiable V2 image keys found in local WeChat container.", fg="yellow", err=True)
+        sys.exit(1)
+
     target_pid = pid or find_wechat_pid()
 
     if not target_pid:
@@ -163,12 +215,19 @@ def keys(ctx: click.Context, method: str, output: str | None, db_dir: str | None
                 with private_output(target_output, "w", owner=invoking_user_owner()) as f:
                     json.dump(formatted, f, indent=2)
 
+        derived_img = _merge_v2_image_keys()
+
         if discovered_keys:
             click.secho(f"Successfully extracted {len(discovered_keys)} keys -> {target_output}", fg="green")
             for rel in discovered_keys:
                 click.echo(f"  {rel}")
         else:
             click.secho("Key extraction completed but no matching database keys were found.", fg="yellow")
+        if derived_img:
+            click.secho(
+                f"Derived verified V2 image keys ({derived_img['verified_samples']} sample(s)) stored in {target_output}",
+                fg="green",
+            )
     except Exception as e:
         click.secho(f"Error extracting keys: {e}", fg="red", err=True)
         sys.exit(1)
@@ -847,6 +906,32 @@ def find_cmd(
         click.echo(f"  [{r['source_kind']}] {r.get('title') or r['source_id']}: {r['text'][:80]}")
     for f in payload["favorites"][:10]:
         click.echo(f"  [fav:{f['type_name']}] #{f['local_id']} {f.get('title') or f.get('url') or ''}")
+
+
+@main.command("doctor")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage or decrypted directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.option("--strict", is_flag=True, default=False, help="Exit with code 1 if any check fails")
+@click.pass_context
+def doctor_cmd(
+    ctx: click.Context,
+    config: Optional[str],
+    db_dir: Optional[str],
+    as_json: bool,
+    strict: bool,
+) -> None:
+    """Check Full Disk Access, SIP/LLDB readiness, keys.json, snapshots, and decoders."""
+    from wechat_mcp.doctor import format_doctor_report, run_doctor
+
+    config_file = _resolve_config_path(ctx, config)
+    report = run_doctor(config_file=config_file, db_dir=db_dir)
+    if as_json:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        click.echo(format_doctor_report(report))
+    if strict and report.get("overall") == "fail":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

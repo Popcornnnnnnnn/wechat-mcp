@@ -94,4 +94,7 @@ To preserve a compact **40-tool** schema (or **30** with `--core-only`), offline
   - `pre_meeting_brief(contact, days=90)`
   - `search_multimodal_recall(query)`
   - `group_digest(group, limit=50)`
-- **CLI Commands**: `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.
+- **CLI Commands**:
+  - `wechat-mcp doctor [--config FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` when any check fails).
+  - `wechat-mcp keys --image-keys-only [--db-dir DIR] [--output FILE]` — offline V2 `.dat` AES/XOR derivation & verification; exits non-zero if no verifiable V2 keys are found or if an existing `keys.json` cannot be safely parsed.
+  - `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.

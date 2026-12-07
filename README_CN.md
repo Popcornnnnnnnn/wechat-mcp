@@ -43,8 +43,8 @@ flowchart LR
 | **聊天记录、通讯录、群成员、收藏、人物简报、防撤回** | 支持 | 支持 | 支持 | 需授予终端/IDE **完全磁盘访问权限**，并先通过 `keys.json` 提供 SQLCipher 4 数据库密钥（`wechat_mcp.crypto.decrypt`）。 |
 | **数据库密钥提取（`keys`）** | Mach VM / LLDB | LLDB | LLDB | 官方签名版微信启用了 **Hardened Runtime**（无 `get-task-allow`），在默认开启 SIP 的系统上无法直接挂载 LLDB / `task_for_pid`，通常需要放宽 SIP 调试限制或对重签名副本取钥（仅执行 `DevToolsSecurity -enable` 不足以绕过官方签名版的 SIP 限制）。 |
 | **朋友圈（`sns.db` 读取与 ISAAC-64 解密）** | 若存在 `sns.db` | 已实测（4.1.12） | 表结构兼容 | `sync --refresh` 通过 macOS 辅助功能发送 **`Cmd+4`** 刷新时间线；`moments_cache_export` 使用的本地缓存路径（`business/sns/bkg`、`cache/.../Sns/Video`）已在 4.1.12 验证，新版 4.2.x 若调整缓存目录可能需适配。 |
-| **聊天图片（`image_derive` 与 Apple Vision OCR）** | 自动（`V1` 固定密钥） | 需配置 `WECHAT_IMAGE_AES_KEY`（`V2`） | 需配置 `WECHAT_IMAGE_AES_KEY`（`V2`） | 仅处理本地已缓存文件（不从腾讯服务器拉取）。明文 / V1 / 传统 XOR `.dat` 可自动解码；4.1/4.2 的 **V2 `.dat`** 图片需额外配置 `WECHAT_IMAGE_AES_KEY`（`keys` 暂不自动提取该图片密钥）。 |
-| **聊天语音（`audio_derive` 与本地转文字）** | 支持 | 支持 | 支持 | SILK→WAV 解码依赖可选扩展 `wechat-mcp[media]`（`pilk`，**当前 Homebrew Bottle 默认未内置**）；语音索引需配置本地 Whisper `ggml-*.bin` 模型（`WECHAT_WHISPER_MODEL`）或自定义 `WECHAT_TRANSCRIBE_CMD`。 |
+| **聊天图片（`image_derive` 与 Apple Vision OCR）** | 自动（`V1` 固定密钥） | 自动（`V2` 离线推导） | 自动（`V2` 离线推导） | 仅处理本地已缓存文件（不从腾讯服务器拉取）。明文 / V1 / XOR 自动解码；4.1/4.2 **V2 `.dat`** 可直接依据本地 `kvcomm` 元数据离线推导并校验 AES/XOR 密钥（`wechat-mcp keys --image-keys-only`），也支持通过 `WECHAT_IMAGE_AES_KEY` 手动覆盖。 |
+| **聊天语音（`audio_derive` 与本地转文字）** | 支持 | 支持 | 支持 | SILK→WAV 解码依赖可选扩展 `wechat-mcp[media]`（`pilk`，**自 `v0.2.1` 起已随 Homebrew Bottle 内置**）；语音索引需配置本地 Whisper `ggml-*.bin` 模型（`WECHAT_WHISPER_MODEL`）或自定义 `WECHAT_TRANSCRIBE_CMD`。 |
 | **聊天视频（`media_export`）** | 支持 | 支持 | 支持 | 将本地 `msg/video/` 中已下载的 `.mp4` 原样导出为私有文件（`0600`）供 Agent 读取。需先在微信中打开/缓存视频；`wechat-mcp index` 暂不自动抽取视频帧或音轨建索引。 |
 | **发消息与自动回复（`send` / `reply`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读。** 外发能力完全委托给显式配置的外部 HTTP/命令适配器，因此具体支持的微信版本取决于所选发送后端。 |
 
@@ -79,8 +79,10 @@ flowchart LR
 ## 快速开始
 
 ```bash
+wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、密钥与解码器状态
 wechat-mcp info                                          # 识别当前微信账号与存储路径
-wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库密钥（自动选择 LLDB/VM）
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库与 V2 图片密钥
+wechat-mcp keys --image-keys-only                        # 无需挂载微信进程，离线推导 V2 图片密钥
 wechat-mcp sync                                          # 同步 WAL 并解密全部分片
 wechat-mcp mcp --transport stdio                         # 启动 FastMCP stdio 服务
 wechat-mcp api                                           # 启动 REST API (127.0.0.1:8300)

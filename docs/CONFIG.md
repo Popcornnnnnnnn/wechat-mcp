@@ -66,7 +66,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_DECODED_IMAGE_DIR` | `~/.local/share/wechat-mcp/decoded_images` | Private directory (`0700`) for decoded chat images |
 | `WECHAT_MEDIA_EXPORT_DIR` | `~/.local/share/wechat-mcp/media_export` | Private directory (`0700`) for exported local media and Moments |
 | `WECHAT_AUDIO_EXPORT_DIR` | `~/.local/share/wechat-mcp/decoded_audio` | Private directory (`0700`) for derived 16 kHz WAV audio |
-| `WECHAT_IMAGE_AES_KEY` | None | Optional 16-byte / 32-hex AES-128 key for WeChat 4.1+ V2 `.dat` images |
+| `WECHAT_IMAGE_AES_KEY` | Auto-derived offline (`kvcomm`) | Optional 16-byte / 32-hex AES-128 key override for WeChat 4.1+ V2 `.dat` images (when unset and absent from `keys.json`, performs a bounded read-only scan of `msg/attach` `.dat` samples and `kvcomm` `uin` metadata) |
 | `WECHAT_IMAGE_XOR_KEY` | Auto-detected | Optional 1-byte XOR tail/legacy key override (e.g. `0xe5`) |
 | `WECHAT_SEND_API` | None | Optional HTTP send adapter URL (e.g. `http://127.0.0.1:<port>/send_private_msg`) |
 | `WECHAT_SEND_TOKEN` | None | Optional Bearer token for the outbound HTTP send adapter |
