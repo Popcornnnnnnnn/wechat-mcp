@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastMCP Server module exposing 43 tools, resource push, and safe error envelopes."""
+"""FastMCP Server module exposing 48 tools, resource push, and safe error envelopes."""
 from __future__ import annotations
 
 from wechat_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error

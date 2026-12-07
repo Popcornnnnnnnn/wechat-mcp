@@ -22,7 +22,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.favorites import _strip_sensitive_url
@@ -619,6 +619,20 @@ class DossierBuilder:
 
         username = primary["username"]
         display_name = primary["display_name"]
+        tags_by_user, meta_by_user = self._build_privacy_lookup()
+        filter_meta_map: Dict[str, Dict[str, Any]] = {}
+        name_index: Dict[str, List[Mapping[str, Any]]] = {}
+        if self.privacy_policy is not None and not self.privacy_policy.is_empty:
+            for u, u_meta in meta_by_user.items():
+                row_meta = dict(u_meta)
+                if u in tags_by_user:
+                    row_meta["tags"] = list(tags_by_user[u])
+                row_meta.setdefault("username", u)
+                filter_meta_map[u] = row_meta
+            for u, u_tags in tags_by_user.items():
+                if u not in filter_meta_map:
+                    filter_meta_map[u] = {"username": u, "tags": list(u_tags)}
+            name_index = self.privacy_policy.build_name_meta_index(filter_meta_map)
 
         # 1. Direct Messages (chronological tail up to max_messages)
         probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
@@ -628,6 +642,19 @@ class DossierBuilder:
         chrono_msgs = self._fetch_recent_messages(
             username, max_messages=max_messages, since_ts=since_ts
         )
+        if self.privacy_policy is not None and not self.privacy_policy.is_empty:
+            chrono_msgs = [
+                fm
+                for fm in (
+                    self.privacy_policy.filter_message(
+                        m,
+                        session_meta_map=filter_meta_map,
+                        _name_index=name_index,
+                    )
+                    for m in chrono_msgs
+                )
+                if fm is not None
+            ]
         first_seen = _safe_int(chrono_msgs[0].get("create_time"), 0) if chrono_msgs else None
         last_seen = _safe_int(chrono_msgs[-1].get("create_time"), 0) if chrono_msgs else None
 
@@ -650,7 +677,6 @@ class DossierBuilder:
             chrono_msgs, username, display_name, self_wxid=self.self_wxid
         )
 
-        tags_by_user, meta_by_user = self._build_privacy_lookup()
         # 3. Shared groups
         shared_groups = self._collect_shared_groups(
             username,
@@ -668,6 +694,14 @@ class DossierBuilder:
                 for m in raw_media[:25]:
                     if not isinstance(m, dict):
                         continue
+                    if self.privacy_policy is not None and not self.privacy_policy.is_empty:
+                        m = self.privacy_policy.filter_message(
+                            m,
+                            session_meta_map=filter_meta_map,
+                            _name_index=name_index,
+                        )
+                        if m is None:
+                            continue
                     m_type = _safe_int(m.get("type"), 0)
                     shared_media.append(
                         {
@@ -753,11 +787,18 @@ class DossierBuilder:
         recalls_list: List[Dict[str, Any]] = []
         if self.recall_archive is not None:
             try:
-                raw_recalls = list(
-                    self.recall_archive.list_recalls(
-                        limit=15, chatroom=username, since=since_ts
+                try:
+                    raw_recalls = list(
+                        self.recall_archive.list_recalls(
+                            limit=15, chatroom=username, since=since_ts, compact=True
+                        )
                     )
-                )
+                except TypeError:
+                    raw_recalls = list(
+                        self.recall_archive.list_recalls(
+                            limit=15, chatroom=username, since=since_ts
+                        )
+                    )
                 for rec in raw_recalls:
                     if not isinstance(rec, dict):
                         recalls_list.append(rec)
@@ -779,6 +820,15 @@ class DossierBuilder:
                         )
                     ):
                         continue
+                    if self.privacy_policy is not None and not self.privacy_policy.is_empty:
+                        filtered_rec = self.privacy_policy.filter_message(
+                            rec,
+                            session_meta_map=filter_meta_map,
+                            _name_index=name_index,
+                        )
+                        if filtered_rec is None:
+                            continue
+                        rec = filtered_rec
                     recalls_list.append(rec)
             except Exception as exc:
                 logger.debug("Recalls query error in dossier: %s", exc)

@@ -27,11 +27,33 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from wechat_mcp.crypto.decrypt import PAGE_SZ, verify_page1_hmac
+from wechat_mcp.crypto.decrypt import PAGE_SZ, SQLITE_HDR, verify_page1_hmac
+from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
 
 logger = logging.getLogger("wechat_mcp.crypto.lldb_keys")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_IGNORED_DB_SUFFIXES = (
+    "-wal",
+    "-shm",
+    "-journal",
+    "-first.material",
+    "-incremental.material",
+    "-last.material",
+    ".kvdb",
+    "-wal.db",
+    "-shm.db",
+    ".kvdb.db",
+)
+_SIP_ATTACH_INDICATORS = (
+    "attach failed",
+    "cannot attach",
+    "not allowed to attach",
+    "operation not permitted",
+    "system integrity protection",
+    "hardened runtime",
+    "process exited with status = -1",
+)
 
 
 def _read_page1_safe(db_path: Path) -> Optional[bytes]:
@@ -175,7 +197,7 @@ def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
         for f in sorted(files):
             if not f.endswith(".db"):
                 continue
-            if f.endswith(("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")):
+            if f.endswith(_IGNORED_DB_SUFFIXES):
                 continue
             abs_p = Path(root) / f
             if abs_p.is_symlink():
@@ -185,7 +207,7 @@ def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
                     continue
                 rel_p = abs_p.relative_to(db_dir).as_posix()
                 page1 = _read_page1_safe(abs_p)
-                if page1 is not None:
+                if page1 is not None and not page1.startswith(SQLITE_HDR):
                     targets[rel_p] = page1
             except OSError:
                 continue
@@ -396,6 +418,9 @@ def _capture_lldb_keys(
     staged_keys: Path,
     timeout_seconds: int,
 ) -> None:
+    wait_seconds = max(1.0, float(timeout_seconds))
+    outer_timeout = max(int(timeout_seconds) + 15, int(float(timeout_seconds) * 1.2) + 5)
+
     # Create temporary python script inside private 0o700 work_dir for LLDB to execute
     with tempfile.NamedTemporaryFile(
         "w",
@@ -413,6 +438,7 @@ import struct
 import hashlib
 import hmac as hmac_mod
 import tempfile
+import time
 from pathlib import Path
 
 KEY_SZ = 32
@@ -421,6 +447,8 @@ IV_SZ = 16
 HMAC_SZ = 64
 PAGE_SZ = 4096
 RESERVE_SZ = 80
+PBKDF2_ROUNDS = 256000
+SQLITE_HDR = b"SQLite format 3\\x00"
 
 def derive_mac_key(enc_key, salt):
     mac_salt = bytes(b ^ 0x3A for b in salt)
@@ -438,58 +466,161 @@ def verify_page1(page1, enc_key):
     return hmac_mod.compare_digest(hm.digest(), stored)
 
 db_pages = {{}}
+salt_to_rels = {{}}
 db_dir = Path({json.dumps(str(db_dir))})
 for rel in {json.dumps(list(target_dbs.keys()))}:
     p = db_dir / rel
     if not p.is_symlink() and p.is_file() and p.stat().st_size >= PAGE_SZ:
         with open(p, "rb") as f:
             page1 = f.read(PAGE_SZ)
-        if len(page1) == PAGE_SZ:
+        if len(page1) == PAGE_SZ and not page1.startswith(SQLITE_HDR):
             db_pages[rel] = page1
+            salt_to_rels.setdefault(page1[:SALT_SZ], []).append(rel)
 
 discovered = {{}}
 seen_keys = set()
+seen_pairs = set()
+complete = False
 output_path = Path({json.dumps(str(staged_keys))})
+
+def _persist_discovered():
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
+            tmp_name = out_f.name
+            os.fchmod(out_f.fileno(), 0o600)
+            json.dump(discovered, out_f, indent=2)
+            out_f.flush()
+        Path(tmp_name).replace(output_path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+
+def _record_key_bytes(key_bytes):
+    global complete
+    if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != KEY_SZ:
+        return False
+    key_bytes = bytes(key_bytes)
+    if key_bytes in seen_keys:
+        return False
+    seen_keys.add(key_bytes)
+
+    changed = False
+    for rel, p1 in db_pages.items():
+        if rel in discovered:
+            continue
+        if verify_page1(p1, key_bytes):
+            discovered[rel] = {{"enc_key": key_bytes.hex()}}
+            changed = True
+    if changed:
+        _persist_discovered()
+    if db_pages and len(discovered) >= len(db_pages):
+        complete = True
+        return True
+    return False
 
 def _record_key_from_ptr(frame, key_ptr, key_len):
     try:
-        if not key_ptr or key_len != 32:
+        if not key_ptr or key_len != KEY_SZ:
+            return False
+        process = frame.GetThread().GetProcess()
+        err = lldb.SBError()
+        raw_key = process.ReadMemory(key_ptr, KEY_SZ, err)
+        if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != KEY_SZ:
+            return False
+        return _record_key_bytes(bytes(raw_key))
+    except Exception:
+        return False
+
+def _derive_all_from_passphrase(pw_bytes):
+    global complete
+    changed = False
+    for rel, p1 in db_pages.items():
+        if rel in discovered:
+            continue
+        derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
+        if verify_page1(p1, derived):
+            discovered[rel] = {{"enc_key": derived.hex()}}
+            changed = True
+    if changed:
+        _persist_discovered()
+    if db_pages and len(discovered) >= len(db_pages):
+        complete = True
+        return True
+    return changed
+
+def bp_pbkdf_callback(frame, bp_loc, dict_):
+    try:
+        regs_pair = None
+        for names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                regs_pair = [r.GetValueAsUnsigned() for r in regs]
+                break
+        if regs_pair is None:
+            return False
+        pw_ptr, pw_len, salt_ptr, salt_len = regs_pair
+        if not pw_ptr or pw_len != KEY_SZ or not salt_ptr or salt_len != SALT_SZ:
             return False
 
         process = frame.GetThread().GetProcess()
-        err = lldb.SBError()
-        raw_key = process.ReadMemory(key_ptr, 32, err)
-        if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
+        err_pw = lldb.SBError()
+        raw_pw = process.ReadMemory(pw_ptr, KEY_SZ, err_pw)
+        err_salt = lldb.SBError()
+        raw_salt = process.ReadMemory(salt_ptr, SALT_SZ, err_salt)
+        if (
+            not err_pw.Success()
+            or not err_salt.Success()
+            or not isinstance(raw_pw, (bytes, bytearray))
+            or not isinstance(raw_salt, (bytes, bytearray))
+            or len(raw_pw) != KEY_SZ
+            or len(raw_salt) != SALT_SZ
+        ):
             return False
-        key_bytes = bytes(raw_key)
-        if key_bytes in seen_keys:
+
+        pw_bytes = bytes(raw_pw)
+        salt_bytes = bytes(raw_salt)
+        pair = (pw_bytes, salt_bytes)
+        if pair in seen_pairs:
             return False
-        seen_keys.add(key_bytes)
 
-        for rel, p1 in db_pages.items():
-            if rel in discovered:
-                continue
-            if verify_page1(p1, key_bytes):
-                discovered[rel] = {{"enc_key": key_bytes.hex()}}
-                tmp_name = None
-                try:
-                    with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
-                        tmp_name = out_f.name
-                        os.fchmod(out_f.fileno(), 0o600)
-                        json.dump(discovered, out_f, indent=2)
-                        out_f.flush()
-                    Path(tmp_name).replace(output_path)
-                    tmp_name = None
-                finally:
-                    if tmp_name is not None:
-                        Path(tmp_name).unlink(missing_ok=True)
+        def _remember_pair(item):
+            if len(seen_pairs) < 4096:
+                seen_pairs.add(item)
 
-        if db_pages and len(discovered) >= len(db_pages):
-            try:
-                process.Detach()
-            except Exception:
-                pass
-            return True
+        rels = salt_to_rels.get(salt_bytes, [])
+        if not rels:
+            for rel, p1 in db_pages.items():
+                mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
+                if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
+                    _remember_pair(pair)
+                    return _record_key_bytes(pw_bytes)
+            _remember_pair(pair)
+            unmatched = [r for r in db_pages if r not in discovered]
+            if unmatched:
+                probe_rel = unmatched[0]
+                probe_p1 = db_pages[probe_rel]
+                probe_salt = probe_p1[:SALT_SZ]
+                probe_pair = (pw_bytes, probe_salt)
+                if probe_pair not in seen_pairs:
+                    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, probe_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
+                    if verify_page1(probe_p1, derived):
+                        discovered[probe_rel] = {{"enc_key": derived.hex()}}
+                        _persist_discovered()
+                        _derive_all_from_passphrase(pw_bytes)
+                        return True
+                    _remember_pair(probe_pair)
+            return False
+
+        derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
+        for rel in rels:
+            if verify_page1(db_pages[rel], derived):
+                discovered[rel] = {{"enc_key": derived.hex()}}
+                _persist_discovered()
+                _derive_all_from_passphrase(pw_bytes)
+                return True
+        _remember_pair(pair)
         return False
     except Exception:
         return False
@@ -516,7 +647,7 @@ def bp_mode_callback(frame, bp_loc, dict_):
         r_key = frame.FindRegister("r9")
         if not (r_key and r_key.IsValid()):
             return False
-        key_len = 32
+        key_len = KEY_SZ
         r_rsp = frame.FindRegister("rsp")
         if r_rsp and r_rsp.IsValid():
             err = lldb.SBError()
@@ -526,6 +657,34 @@ def bp_mode_callback(frame, bp_loc, dict_):
         return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
     except Exception:
         return False
+
+def run_until(timeout_s):
+    dbg = lldb.debugger
+    tgt = dbg.GetSelectedTarget() if dbg else None
+    proc = tgt.GetProcess() if tgt else None
+    if not proc or not proc.IsValid():
+        return
+    dbg.SetAsync(True)
+    try:
+        proc.Continue()
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            if complete:
+                break
+            st = proc.GetState()
+            if st in (lldb.eStateExited, lldb.eStateDetached):
+                break
+            time.sleep(0.1)
+        st = proc.GetState()
+        if st not in (lldb.eStateExited, lldb.eStateDetached):
+            if st != lldb.eStateStopped:
+                proc.Stop()
+            for _ in range(40):
+                if proc.GetState() in (lldb.eStateStopped, lldb.eStateExited, lldb.eStateDetached):
+                    break
+                time.sleep(0.05)
+    finally:
+        dbg.SetAsync(False)
 """
         script_file.write(script_code)
         script_file_path = script_file.name
@@ -541,6 +700,12 @@ def bp_mode_callback(frame, bp_loc, dict_):
             "-o",
             f"command script import {json.dumps(str(script_file_path))}",
             "-o",
+            "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false",
+            "-o",
+            "breakpoint set -n CCKeyDerivationPBKDF",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_pbkdf_callback",
+            "-o",
             "breakpoint set -n CCCrypt",
             "-o",
             f"breakpoint command add -F {script_mod}.bp_callback",
@@ -553,13 +718,54 @@ def bp_mode_callback(frame, bp_loc, dict_):
             "-o",
             f"breakpoint command add -F {script_mod}.bp_mode_callback",
             "-o",
-            "continue",
+            f"script {script_mod}.run_until({wait_seconds!r})",
             "-o",
             "process detach",
             "-o",
             "quit",
         ]
-        subprocess.run(lldb_cmd, timeout=timeout_seconds, capture_output=True)
+        proc = subprocess.run(
+            lldb_cmd,
+            timeout=outer_timeout,
+            capture_output=True,
+            text=True,
+            start_new_session=True,
+        )
+        _log_lldb_diagnostics(
+            logger,
+            proc,
+            has_output=staged_keys.is_file(),
+            restricted_msg=(
+                "LLDB could not attach to WeChat (SIP/Hardened Runtime restriction). "
+                "Try 'wechat-mcp keys --shadow-bootstrap' or 'wechat-mcp keys --discover-external'."
+            ),
+            exit_prefix="LLDB exited with code %s without extracting keys",
+        )
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "LLDB capture timed out after %ds; attempting best-effort detach",
+            outer_timeout,
+        )
+        try:
+            subprocess.run(
+                [
+                    "lldb",
+                    "--batch",
+                    "--no-lldbinit",
+                    "-p",
+                    str(target_pid),
+                    "-o",
+                    "process detach",
+                    "-o",
+                    "quit",
+                ],
+                timeout=5,
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
     except Exception as e:
         logger.error("LLDB execution error: %s", type(e).__name__)
     finally:
@@ -567,3 +773,27 @@ def bp_mode_callback(frame, bp_loc, dict_):
             os.unlink(script_file_path)
         except OSError:
             pass
+
+
+def _log_lldb_diagnostics(
+    log: logging.Logger,
+    proc: Any,
+    *,
+    has_output: bool,
+    restricted_msg: str,
+    exit_prefix: str,
+) -> None:
+    """Log redacted attach-restriction or non-zero LLDB exit diagnostics safely."""
+    stdout_txt = proc.stdout if isinstance(getattr(proc, "stdout", None), str) else ""
+    stderr_txt = proc.stderr if isinstance(getattr(proc, "stderr", None), str) else ""
+    combined_low = (stdout_txt + "\n" + stderr_txt).lower()
+    if any(ind in combined_low for ind in _SIP_ATTACH_INDICATORS):
+        log.warning("%s", restricted_msg)
+        return
+    returncode = getattr(proc, "returncode", None)
+    if isinstance(returncode, int) and returncode != 0 and not has_output:
+        diag = redact_sensitive((stderr_txt or stdout_txt).strip()[:200])
+        if diag:
+            log.warning(f"{exit_prefix}: %s", returncode, diag)
+        else:
+            log.warning(exit_prefix, returncode)

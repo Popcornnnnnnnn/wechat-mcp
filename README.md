@@ -4,7 +4,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
-[![FastMCP Tools](https://img.shields.io/badge/FastMCP-43%20Tools-success)](https://modelcontextprotocol.io/)
+[![FastMCP Tools](https://img.shields.io/badge/FastMCP-48%20Tools-success)](https://modelcontextprotocol.io/)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 **English** | [简体中文](README_CN.md)
@@ -24,7 +24,7 @@ Install and set up https://github.com/Popcornnnnnnnn/wechat-mcp on my Mac. Follo
 ```mermaid
 flowchart LR
     DB["macOS WeChat 4.x Shards (WCDB SQLCipher 4 + WAL)"] -->|"Mach VM / LLDB Key Capture + Snapshot"| DEC["Pure-Python SQLCipher 4 + Multi-Shard Engine"]
-    DEC -->|"TEMP VIEW UNION + zstd/zlib"| SERV["CLI · FastMCP (43 Tools + SSE) · REST (:8300)"]
+    DEC -->|"TEMP VIEW UNION + zstd/zlib"| SERV["CLI · FastMCP (48 Tools + SSE) · REST (:8300)"]
     DB -->|"kqueue vnode"| WATCH["EventJournal + Dual-Signal Anti-Recall Watcher"]
     WATCH --> SERV
 ```
@@ -33,7 +33,7 @@ flowchart LR
 
 - **Pure-Python decryption:** AES-256-CBC + PBKDF2-HMAC-SHA512 with zero native C dependencies; non-blocking 3-tier WAL snapshots.
 - **Multi-shard queries & media:** Cross-shard `ATTACH` / `TEMP VIEW` queries, `Name2Id` mapping, WCDB zstd/zlib decompression, SILK v3 & `OPUS_RAW_V1` → WAV audio, XOR/V1/V2 DAT → image, and bounded document/emoticon helpers.
-- **43 FastMCP tools + REST API:** 33 structured `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_timeline`, `wechat_core_import_zip`, and `wechat_core_imported_search`), 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300`.
+- **48 FastMCP tools + REST API:** 38 structured `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, and `wechat_core_imported_search`), 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300`.
 - **Zero-SIP ZIP import, HTML reports & private exports:** Import WeChat 4.1.13+ merge-forward ZIP transcripts (`import-zip` / `wechat_core_import_zip`), generate zero-dependency interactive HTML reports (`report daily|favorites|portrait|style` with `EvidenceValidator`), and export privately (`export obsidian|html|csv|jsonl` at `0600`/`0700`) with `PrivacyPolicy` + `--redact` enforcement.
 - **Cross-session timeline, privacy hide-lists & agent skill:** Unified chronological `timeline` CLI & `wechat_core_timeline` MCP tool, config/env `excluded_contacts` / `excluded_groups` / `excluded_tags` (`WECHAT_EXCLUDED_*`) enforced across reads, `--redact` PII/secret scrubbing, no-SIP `--shadow-bootstrap`, BYOK `--import` / `--discover-external`, and `npx skills add Popcornnnnnnnn/wechat-mcp`.
 - **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and incremental local FTS5 trigram indexing (`index --chats --images --voice` / `find`) using Apple Vision OCR and optional Whisper/custom STT.
@@ -128,7 +128,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 ## Documentation & License
 
-- [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 43 MCP tools, Resources & Prompts, SSE push, and REST endpoints
+- [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 48 MCP tools, Resources & Prompts, SSE push, and REST endpoints
 - [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including `WECHAT_EXCLUDED_*`, `WECHAT_LIVE_SQLCIPHER`, Whisper/STT, and outbound guardrails), client snippets, and FAQ
 - Agent Skill: `npx skills add Popcornnnnnnnn/wechat-mcp` ([SKILL.md](skills/wechat-mcp/SKILL.md))
 - [Auto-Reply & Outbound Guardrails](docs/REPLY.md) — rule pipeline, `SendSafetyPolicy` limits, circuit breaker, and `send-queue` approval CLI

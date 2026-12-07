@@ -458,7 +458,36 @@ class RecallArchive:
         self._processed_tip_ids.add(tip_server_id)
 
     @staticmethod
-    def _sanitize_recall_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+    def _sanitize_media_path(media_path: Any) -> Any:
+        if not isinstance(media_path, str):
+            return media_path
+        mp_s = media_path.strip()
+        mp_low = mp_s.lower()
+        is_local_abs = (
+            mp_s.startswith(("/", "~", "file://", "\\\\"))
+            or bool(re.match(r"^[A-Za-z]:[\\/]", mp_s))
+            or "/users/" in mp_low
+            or "/home/" in mp_low
+        )
+        if (
+            is_local_abs
+            or (
+                mp_low.startswith(("http://", "https://"))
+                and (
+                    "qpic.cn" in mp_low
+                    or "qq.com" in mp_low
+                    or "authkey=" in mp_low
+                    or "aeskey=" in mp_low
+                    or "token=" in mp_low
+                )
+            )
+            or "aeskey" in mp_low
+        ):
+            return None
+        return media_path
+
+    @classmethod
+    def _sanitize_recall_record(cls, rec: Dict[str, Any]) -> Dict[str, Any]:
         from wechat_mcp.db.message_format import (
             format_message_for_agent,
             strip_group_sender_prefix,
@@ -493,21 +522,9 @@ class RecallArchive:
         fmt = format_message_for_agent(raw_content, msg_type, sender_wxid=sender_wxid)
         out = dict(rec)
         out["content"] = fmt["text"]
-
-        media_path = out.get("media_path")
-        if isinstance(media_path, str):
-            mp_low = media_path.lower()
-            if (
-                mp_low.startswith(("http://", "https://"))
-                and (
-                    "qpic.cn" in mp_low
-                    or "qq.com" in mp_low
-                    or "authkey=" in mp_low
-                    or "aeskey=" in mp_low
-                    or "token=" in mp_low
-                )
-            ) or "aeskey" in mp_low:
-                out["media_path"] = None
+        if "quoted" in fmt:
+            out["quoted"] = fmt["quoted"]
+        out["media_path"] = cls._sanitize_media_path(out.get("media_path"))
         return out
 
     def list_recalls(
@@ -562,7 +579,7 @@ class RecallArchive:
                     "content": r[3],
                     "recalled_at": r[4],
                     "source": r[5],
-                    "media_path": r[6],
+                    "media_path": self._sanitize_media_path(r[6]),
                     "sender_wxid": r[7],
                     "chatroom_id": r[8],
                     "seq": r[9],

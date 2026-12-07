@@ -326,6 +326,9 @@ class TimelineReader:
         query_norm: Optional[str] = None,
         redact_for_query: bool = False,
         redact_urls: bool = False,
+        privacy_policy: Optional[PrivacyPolicy] = None,
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
     ) -> Tuple[List[Dict[str, Any]], bool]:
         """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
         if not _MSG_TABLE_NAME_RE.fullmatch(tname):
@@ -404,7 +407,7 @@ class TimelineReader:
                 )
                 return conn.execute(fallback_sql, (*params, row_limit)).fetchall()
 
-        if sender_norm is None and query_norm is None:
+        if sender_norm is None and query_norm is None and privacy_policy is None:
             rows = _run_select(base_clauses, base_params, need_count)
             msgs = [
                 self._row_to_message(
@@ -449,6 +452,15 @@ class TimelineReader:
                     session_display_name=session_display_name,
                     is_group=is_group,
                 )
+                if privacy_policy is not None:
+                    filtered_msg = privacy_policy.filter_message(
+                        msg,
+                        session_meta_map=session_meta_map,
+                        _name_index=name_index,
+                    )
+                    if filtered_msg is None:
+                        continue
+                    msg = filtered_msg
                 if sender_norm is not None and not self._matches_sender(
                     msg["sender_wxid"],
                     msg["sender"],
@@ -641,6 +653,52 @@ class TimelineReader:
                                 if sender is not None
                                 else {}
                             )
+                            active_policy = (
+                                self.privacy_policy
+                                if (
+                                    self.privacy_policy is not None
+                                    and not include_hidden
+                                    and not self.privacy_policy.is_empty
+                                )
+                                else None
+                            )
+                            session_meta_map: Dict[str, Dict[str, Any]] = {}
+                            name_index: Dict[str, List[Mapping[str, Any]]] = {}
+                            if active_policy is not None:
+                                tags_by_user = self._load_contact_tags()
+                                for s_meta in all_sessions:
+                                    s_uname = str(s_meta.get("username") or "").strip()
+                                    if s_uname:
+                                        session_meta_map[s_uname] = dict(s_meta)
+                                for c_uname, c_info in contact_cache.items():
+                                    if (
+                                        not c_uname
+                                        or c_uname in session_meta_map
+                                        or not isinstance(c_info, Mapping)
+                                    ):
+                                        continue
+                                    c_remark = str(c_info.get("remark") or "")
+                                    c_nick = str(c_info.get("nick_name") or "")
+                                    c_alias = str(c_info.get("alias") or "")
+                                    c_disp = str(
+                                        c_info.get("display_name")
+                                        or c_remark
+                                        or c_nick
+                                        or c_alias
+                                        or c_uname
+                                    )
+                                    session_meta_map[c_uname] = {
+                                        "username": c_uname,
+                                        "display_name": c_disp,
+                                        "remark": c_remark,
+                                        "nick_name": c_nick,
+                                        "alias": c_alias,
+                                        "tags": tags_by_user.get(c_uname, []),
+                                        "is_group": c_uname.lower().endswith(
+                                            ("@chatroom", "@im.chatroom")
+                                        ),
+                                    }
+                                name_index = active_policy.build_name_meta_index(session_meta_map)
                             need_count = clamped_limit + 1
                             for sess in included_sessions:
                                 uname = sess["username"]
@@ -669,6 +727,9 @@ class TimelineReader:
                                         query_norm=query_norm,
                                         redact_for_query=bool(redact),
                                         redact_urls=bool(redact_urls),
+                                        privacy_policy=active_policy,
+                                        session_meta_map=session_meta_map,
+                                        name_index=name_index,
                                     )
                                 except (sqlite3.Error, ValueError) as exc:
                                     logger.debug("Timeline slice query failed for %s: %s", uname, exc)

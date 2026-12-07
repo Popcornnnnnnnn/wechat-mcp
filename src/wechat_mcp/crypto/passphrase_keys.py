@@ -32,6 +32,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from wechat_mcp.config import get_user_home
 from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
+from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics
 from wechat_mcp.private_files import _make_private_directory, invoking_user_owner, private_output
 
 logger = logging.getLogger("wechat_mcp.crypto.passphrase_keys")
@@ -645,6 +646,7 @@ import struct
 import hashlib
 import hmac as hmac_mod
 import tempfile
+import time
 from pathlib import Path
 
 KEY_SZ = 32
@@ -686,15 +688,25 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
 capture_state = {{"passphrase_hex": None, "keys": {{}}}}
 seen_keys = set()
 seen_pairs = set()
+complete = False
 output_path = Path({json.dumps(str(staged_capture))})
 
 def _persist_capture():
-    with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
-        os.fchmod(out_f.fileno(), 0o600)
-        json.dump(capture_state, out_f, indent=2)
-    Path(out_f.name).replace(output_path)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
+            tmp_name = out_f.name
+            os.fchmod(out_f.fileno(), 0o600)
+            json.dump(capture_state, out_f, indent=2)
+            out_f.flush()
+        Path(tmp_name).replace(output_path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 def _record_key_bytes(key_bytes):
+    global complete
     if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != KEY_SZ:
         return False
     key_bytes = bytes(key_bytes)
@@ -710,7 +722,10 @@ def _record_key_bytes(key_bytes):
             changed = True
     if changed:
         _persist_capture()
-    return bool(db_pages) and len(capture_state["keys"]) >= len(db_pages)
+    if db_pages and len(capture_state["keys"]) >= len(db_pages):
+        complete = True
+        return True
+    return False
 
 def _read_key_from_ptr(frame, key_ptr, key_len):
     try:
@@ -783,6 +798,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
                         capture_state["passphrase_hex"] = pw_bytes.hex()
                         capture_state["keys"][first_rel] = derived.hex()
                         _persist_capture()
+                        globals()["complete"] = True
                         return True
                     _remember_pair(probe_pair)
             return False
@@ -793,6 +809,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
                 capture_state["passphrase_hex"] = pw_bytes.hex()
                 capture_state["keys"][rel] = derived.hex()
                 _persist_capture()
+                globals()["complete"] = True
                 return True
         _remember_pair(pair)
         return False
@@ -831,14 +848,49 @@ def bp_mode_callback(frame, bp_loc, dict_):
         return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
     except Exception:
         return False
+
+def run_until(timeout_s, kill_on_exit=False):
+    dbg = lldb.debugger
+    tgt = dbg.GetSelectedTarget() if dbg else None
+    proc = tgt.GetProcess() if tgt else None
+    if not proc or not proc.IsValid():
+        return
+    dbg.SetAsync(True)
+    try:
+        proc.Continue()
+        deadline = time.monotonic() + float(timeout_s)
+        while time.monotonic() < deadline:
+            if complete:
+                break
+            st = proc.GetState()
+            if st in (lldb.eStateExited, lldb.eStateDetached):
+                break
+            time.sleep(0.1)
+        st = proc.GetState()
+        if st not in (lldb.eStateExited, lldb.eStateDetached):
+            if st != lldb.eStateStopped:
+                proc.Stop()
+            for _ in range(40):
+                if proc.GetState() in (lldb.eStateStopped, lldb.eStateExited, lldb.eStateDetached):
+                    break
+                time.sleep(0.05)
+            if kill_on_exit and proc.GetState() not in (lldb.eStateExited, lldb.eStateDetached):
+                proc.Kill()
+    finally:
+        dbg.SetAsync(False)
 """
             with script_path.open("w", encoding="utf-8") as sf:
                 os.fchmod(sf.fileno(), 0o600)
                 sf.write(script_code)
 
+            wait_seconds = max(1.0, float(timeout_seconds))
+            outer_timeout = max(int(timeout_seconds) + 15, int(wait_seconds * 1.2) + 5)
+
             common_bps = [
                 "-o",
                 f"command script import {json.dumps(str(script_path))}",
+                "-o",
+                "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false",
                 "-o",
                 "breakpoint set -n CCKeyDerivationPBKDF",
                 "-o",
@@ -865,9 +917,9 @@ def bp_mode_callback(frame, bp_loc, dict_):
                     str(pid),
                     *common_bps,
                     "-o",
-                    "continue",
+                    f"script {script_mod}.run_until({wait_seconds!r}, kill_on_exit=False)",
                     "-o",
-                    "detach",
+                    "process detach",
                     "-o",
                     "quit",
                 ]
@@ -882,19 +934,27 @@ def bp_mode_callback(frame, bp_loc, dict_):
                     f"settings set target.env-vars HOME={json.dumps(str(shadow_home))}",
                     *common_bps,
                     "-o",
-                    "process launch",
+                    "process launch --stop-at-entry",
                     "-o",
-                    "process kill",
+                    f"script {script_mod}.run_until({wait_seconds!r}, kill_on_exit=True)",
                     "-o",
                     "quit",
                 ]
 
             try:
-                subprocess.run(
+                proc = subprocess.run(
                     lldb_cmd,
-                    timeout=timeout_seconds,
+                    timeout=outer_timeout,
                     capture_output=True,
+                    text=True,
                     start_new_session=True,
+                )
+                _log_lldb_diagnostics(
+                    logger,
+                    proc,
+                    has_output=staged_capture.is_file(),
+                    restricted_msg="Shadow LLDB capture blocked by macOS attach/debug restrictions",
+                    exit_prefix="Shadow LLDB capture exited with code %s",
                 )
             except subprocess.TimeoutExpired:
                 logger.warning("Shadow LLDB capture timed out after %ds", timeout_seconds)

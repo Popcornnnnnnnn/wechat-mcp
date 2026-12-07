@@ -550,6 +550,9 @@ def keys(
                 click.echo(f"  {rel}")
         else:
             click.secho("Key extraction completed but no matching database keys were found.", fg="yellow")
+            click.echo(
+                "Hint: On WeChat 4.1+/4.2+ with SIP enabled, try 'wechat-mcp keys --shadow-bootstrap' or 'wechat-mcp keys --discover-external'."
+            )
         if derived_img:
             click.secho(
                 f"Derived verified V2 image keys ({derived_img['verified_samples']} sample(s)) stored in {target_output}",
@@ -626,7 +629,7 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--core-only", is_flag=True, default=False, help="Expose only the 33 wechat_core_* tools (omit 10 legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)")
 @click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
@@ -641,7 +644,7 @@ def mcp(
     demo: bool,
     demo_dir: str | None,
 ) -> None:
-    """Run the FastMCP server exposing 43 tools (or 33 with --core-only)."""
+    """Run the FastMCP server exposing 48 tools (or 38 with --core-only)."""
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
@@ -1670,9 +1673,14 @@ def index_cmd(
 @click.argument("query")
 @click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, chat, image_ocr, voice)")
 @click.option("--session", default=None, help="Filter by conversation session")
+@click.option("--since", default=None, help="Only include chat hits at/after this Unix timestamp or ISO date")
+@click.option("--until", default=None, help="Only include chat hits at/before this Unix timestamp or ISO date")
+@click.option("--sender", default=None, help="Filter chat hits by sender display name or wxid")
+@click.option("--compact", is_flag=True, default=False, help="Summarize XML payloads and include match snippets for chat hits")
 @click.option("--index-only", is_flag=True, default=False, help="Search only the multimodal index & Favorites")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def find_cmd(
@@ -1680,31 +1688,142 @@ def find_cmd(
     query: str,
     kind: Optional[str],
     session: Optional[str],
+    since: Optional[str],
+    until: Optional[str],
+    sender: Optional[str],
+    compact: bool,
     index_only: bool,
     limit: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
-    """Search across chat history, parsed Favorites, and the FTS5 multimodal index."""
+    """Search across chat history, parsed Favorites, and the FTS5 multimodal index (enforces PrivacyPolicy)."""
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import MultimodalIndex
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
 
-    _, data_dir, reader = _load_reader_context(ctx, db_dir)
-    idx = MultimodalIndex(data_dir)
-    fav_reader = FavoritesReader(data_dir, reader=reader)
+    since_ts = _parse_timestamp_arg(since, name="since")
+    until_ts = _parse_timestamp_arg(until, name="until")
 
-    chat_hits = [] if index_only else reader.search_messages(query, limit=limit, session=session)
-    idx_res = idx.search(query, kind=kind, session=session, limit=limit)
-    fav_res = (
-        fav_reader.search_favorites(query, limit=limit)
-        if (not kind or kind == "favorite") and fav_reader.available()
-        else {"favorites": []}
-    )
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        meta_map: dict[str, dict[str, Any]] = {}
+        target_session = session
+        name_index: dict[str, list[Any]] = {}
+        if not policy.is_empty:
+            tl = TimelineReader(reader, privacy_policy=policy)
+            if session:
+                resolved_sess, _, _, meta_map = _resolve_cli_session_target(
+                    reader, tl, session, policy, include_hidden=False
+                )
+                target_session = resolved_sess or session
+            else:
+                _, meta_map = _build_cli_meta_map(reader, tl)
+            name_index = policy.build_name_meta_index(meta_map)
+
+        idx = MultimodalIndex(data_dir)
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        fetch_lim = min(500, max(limit * 4, limit)) if not policy.is_empty else limit
+
+        if not policy.is_empty and sender and policy._is_person_excluded("", sender, meta_map, name_index):
+            chat_hits = []
+        elif index_only:
+            chat_hits = []
+        else:
+            search_kw: dict[str, Any] = {"limit": fetch_lim, "session": target_session}
+            if since_ts is not None:
+                search_kw["since_time"] = since_ts
+            if until_ts is not None:
+                search_kw["until_time"] = until_ts
+            if sender:
+                search_kw["sender"] = sender
+            if compact:
+                search_kw["compact"] = True
+            raw_chats = reader.search_messages(query, **search_kw)
+            if not policy.is_empty:
+                chat_hits = policy.filter_messages(
+                    raw_chats, session_meta_map=meta_map, query=query
+                )[:limit]
+            else:
+                chat_hits = raw_chats[:limit]
+
+        raw_idx = idx.search(query, kind=kind, session=target_session, limit=fetch_lim).get("results", [])
+        raw_favs = (
+            fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
+            if (not kind or kind == "favorite") and fav_reader.available()
+            else []
+        )
+        if not policy.is_empty:
+            def _cli_entry_excluded(uid: str, disp: str, *, is_grp: Optional[bool]) -> bool:
+                if uid:
+                    meta = meta_map.get(uid) or {}
+                    if policy.is_excluded(
+                        uid,
+                        display_name=disp or str(meta.get("display_name") or ""),
+                        remark=str(meta.get("remark") or ""),
+                        tags=meta.get("tags"),
+                        nick_name=str(meta.get("nick_name") or ""),
+                        alias=str(meta.get("alias") or ""),
+                        is_group=is_grp,
+                    ):
+                        return True
+                if disp:
+                    if policy.is_excluded("", display_name=disp, is_group=is_grp):
+                        return True
+                    if is_grp is not True:
+                        if policy._is_person_excluded("", disp, meta_map, name_index):
+                            return True
+                    else:
+                        for entry in meta_map.values():
+                            if str(entry.get("display_name") or "").strip().casefold() == disp.casefold():
+                                if policy.is_excluded(
+                                    str(entry.get("username") or ""),
+                                    display_name=str(entry.get("display_name") or ""),
+                                    tags=entry.get("tags"),
+                                    is_group=True,
+                                ):
+                                    return True
+                return False
+
+            def _idx_visible(hit: dict[str, Any]) -> bool:
+                meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+                sess_id = str(hit.get("session") or meta.get("table") or "").strip()
+                if sess_id and _cli_entry_excluded(sess_id, "", is_grp=None):
+                    return False
+                for wk, nk in (("sender_wxid", "sender"), ("from_user", "from_name")):
+                    uid = str(meta.get(wk) or "").strip()
+                    uname = str(meta.get(nk) or "").strip()
+                    if (uid or uname) and _cli_entry_excluded(uid, uname, is_grp=False):
+                        return False
+                return True
+
+            def _fav_cli_visible(fav: dict[str, Any]) -> bool:
+                c_id = str(fav.get("chat") or "").strip()
+                c_name = str(fav.get("chat_name") or "").strip()
+                if (c_id or c_name) and _cli_entry_excluded(c_id, c_name, is_grp=None):
+                    return False
+                f_id = str(fav.get("from_user") or "").strip()
+                f_name = str(fav.get("from_name") or "").strip()
+                if (f_id or f_name) and _cli_entry_excluded(f_id, f_name, is_grp=False):
+                    return False
+                return True
+
+            idx_hits = [h for h in raw_idx if _idx_visible(h)][:limit]
+            fav_hits = [f for f in raw_favs if _fav_cli_visible(f)][:limit]
+        else:
+            idx_hits = raw_idx[:limit]
+            fav_hits = raw_favs[:limit]
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
     payload = {
         "query": query,
         "chats": chat_hits,
-        "index": idx_res.get("results", []),
-        "favorites": fav_res.get("favorites", []),
+        "index": idx_hits,
+        "favorites": fav_hits,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1715,11 +1834,206 @@ def find_cmd(
         f"{len(payload['index'])} indexed items, {len(payload['favorites'])} favorites"
     )
     for m in chat_hits[:10]:
-        click.echo(f"  [chat] {m.get('session') or ''} {m.get('sender')}: {str(m.get('content') or '')[:80]}")
+        body = m.get("snippet") or m.get("content") or ""
+        click.echo(f"  [chat] {m.get('session') or ''} {m.get('sender')}: {str(body)[:80]}")
     for r in payload["index"][:10]:
         click.echo(f"  [{r['source_kind']}] {r.get('title') or r['source_id']}: {r['text'][:80]}")
     for f in payload["favorites"][:10]:
         click.echo(f"  [fav:{f['type_name']}] #{f['local_id']} {f.get('title') or f.get('url') or ''}")
+
+
+@main.command("resolve")
+@click.argument("query")
+@click.option("--limit", type=int, default=10, show_default=True, help="Maximum candidates to return")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def resolve_cmd(
+    ctx: click.Context,
+    query: str,
+    limit: int,
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        if policy.is_empty:
+            res = reader.resolve_session(query, limit=limit)
+        else:
+            tl = TimelineReader(reader, privacy_policy=policy)
+            _, meta_map = _build_cli_meta_map(reader, tl)
+            fetch_lim = min(100, max(limit * 4, 20))
+            raw_res = reader.resolve_session(query, limit=fetch_lim)
+            visible_cands = []
+            for cand in raw_res.get("candidates") or []:
+                uname = str(cand.get("username") or "")
+                meta = meta_map.get(uname) or {}
+                if policy.is_excluded(
+                    uname,
+                    display_name=str(cand.get("display_name") or meta.get("display_name") or ""),
+                    remark=str(cand.get("remark") or meta.get("remark") or ""),
+                    tags=meta.get("tags"),
+                    nick_name=str(cand.get("nick_name") or meta.get("nick_name") or ""),
+                    alias=str(cand.get("alias") or meta.get("alias") or ""),
+                    is_group=cand.get("is_group") if isinstance(cand.get("is_group"), bool) else None,
+                ):
+                    continue
+                visible_cands.append(cand)
+                if len(visible_cands) >= limit:
+                    break
+            needle_l = (query or "").strip().lower()
+            if not visible_cands:
+                res = {
+                    "query": query,
+                    "found": False,
+                    "ambiguous": False,
+                    "session": None,
+                    "display_name": None,
+                    "is_group": False,
+                    "candidates": [],
+                }
+            else:
+                first = visible_cands[0]
+                first_uname = str(first.get("username") or "").lower()
+                first_alias = str(first.get("alias") or "").lower()
+                ambiguous = (
+                    False
+                    if (len(visible_cands) == 1 or first_uname == needle_l or (first_alias and first_alias == needle_l))
+                    else (first.get("match_type") == visible_cands[1].get("match_type"))
+                )
+                winner = None if ambiguous else first
+                res = {
+                    "query": query,
+                    "found": True,
+                    "ambiguous": ambiguous,
+                    "session": winner.get("username") if winner else None,
+                    "display_name": winner.get("display_name") if winner else None,
+                    "is_group": bool(winner.get("is_group")) if winner else False,
+                    "candidates": visible_cands,
+                }
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res.get("found"):
+        click.echo(f"No session matched '{query}'.")
+        return
+    status = "AMBIGUOUS" if res.get("ambiguous") else f"Resolved -> {res.get('session')}"
+    click.echo(f"{query}: {status} ({len(res.get('candidates') or [])} candidate(s))")
+    for cand in res.get("candidates") or []:
+        click.echo(
+            f"  [{cand.get('match_type')}] {cand.get('display_name')} ({cand.get('username')})"
+        )
+
+
+@main.command("context")
+@click.argument("session")
+@click.option("--server-id", type=int, default=None, help="Anchor message server_id")
+@click.option("--around-time", default=None, help="Anchor Unix timestamp or ISO date/datetime")
+@click.option("--before", type=int, default=10, show_default=True, help="Messages before the anchor")
+@click.option("--after", type=int, default=10, show_default=True, help="Messages after the anchor")
+@click.option("--raw", is_flag=True, default=False, help="Disable compact XML summarization")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def context_cmd(
+    ctx: click.Context,
+    session: str,
+    server_id: Optional[int],
+    around_time: Optional[str],
+    before: int,
+    after: int,
+    raw: bool,
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Fetch chronological messages immediately before and after an anchor."""
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    if server_id is None and around_time is None:
+        raise click.UsageError("Provide either --server-id or --around-time.")
+    around_ts = _parse_timestamp_arg(around_time, name="around-time")
+
+    cfg, _, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        meta_map: dict[str, dict[str, Any]] = {}
+        target_session = session
+        if not policy.is_empty:
+            tl = TimelineReader(reader, privacy_policy=policy)
+            resolved_sess, _, _, meta_map = _resolve_cli_session_target(
+                reader, tl, session, policy, include_hidden=False
+            )
+            target_session = resolved_sess or session
+        res = dict(
+            reader.get_context(
+                target_session,
+                server_id=server_id,
+                around_time=around_ts,
+                before=before,
+                after=after,
+                compact=not raw,
+            )
+        )
+        msgs = list(res.get("messages") or [])
+        if not policy.is_empty and msgs:
+            msgs = policy.filter_messages(msgs, session_meta_map=meta_map)
+        anchor_index: Optional[int] = None
+        for idx, msg in enumerate(msgs):
+            if isinstance(msg, dict) and (
+                msg.get("is_anchor") is True
+                or (
+                    res.get("anchor_server_id") is not None
+                    and msg.get("server_id") == res.get("anchor_server_id")
+                )
+            ):
+                anchor_index = idx
+                break
+        res["messages"] = msgs
+        res["count"] = len(msgs)
+        res["anchor_index"] = anchor_index
+        if not policy.is_empty:
+            if anchor_index is None:
+                res["before_count"] = 0
+                res["after_count"] = 0
+                if server_id is not None:
+                    res["found"] = False
+            else:
+                res["before_count"] = anchor_index
+                res["after_count"] = len(msgs) - anchor_index - 1
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res.get("found"):
+        click.echo(f"No anchor found in session '{res.get('session')}'.")
+        return
+    click.echo(
+        f"Context for {res.get('chat_name') or res.get('session')} "
+        f"(before={res.get('before_count', 0)}, after={res.get('after_count', 0)}):"
+    )
+    for msg in res.get("messages") or []:
+        marker = ">>>" if msg.get("is_anchor") else "   "
+        click.echo(
+            f"{marker} [{msg.get('time') or msg.get('create_time')}] "
+            f"{msg.get('sender')}: {msg.get('content')}"
+        )
 
 
 @main.command("doctor")
@@ -1808,7 +2122,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (33 core tools without legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (38 core tools without legacy aliases)")
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")

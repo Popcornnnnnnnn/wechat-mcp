@@ -145,7 +145,12 @@ def create_api_app(
     recall_archive = None
     if recall_path.is_file() and not recall_path.is_symlink():
         try:
-            recall_archive = RecallArchive(base_data_dir, archive_path=recall_path, reader=reader)
+            recall_archive = RecallArchive(
+                base_data_dir,
+                archive_path=recall_path,
+                reader=reader,
+                create_if_missing=False,
+            )
         except Exception:
             recall_archive = None
     dossier_builder = DossierBuilder(
@@ -176,9 +181,30 @@ def create_api_app(
     def get_chats(
         limit: int = Query(100, ge=1, le=1000),
         offset: int = Query(0, ge=0, le=_INT64_MAX),
+        q: str = Query(""),
+        is_group: Optional[bool] = Query(None),
+        unread_only: bool = Query(False),
+        since_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
     ) -> List[Dict[str, Any]]:
         """List active chat sessions sorted by last_timestamp descending."""
-        return reader.list_chats(limit=limit, offset=offset)
+        chat_kw: Dict[str, Any] = {}
+        if q:
+            chat_kw["query"] = q
+        if is_group is not None:
+            chat_kw["is_group"] = is_group
+        if unread_only:
+            chat_kw["unread_only"] = True
+        if since_time is not None:
+            chat_kw["since_time"] = since_time
+        return reader.list_chats(limit=limit, offset=offset, **chat_kw)
+
+    @app.get("/api/sessions/resolve")
+    def resolve_session_endpoint(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(10, ge=1, le=100),
+    ) -> Dict[str, Any]:
+        """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
+        return reader.resolve_session(q, limit=limit)
 
     @app.get("/api/chats/{username}/messages")
     def get_chat_messages(
@@ -188,19 +214,58 @@ def create_api_app(
         since_id: int = Query(0, ge=_INT64_MIN, le=_INT64_MAX),
         type_: Optional[int] = Query(None, alias="type", ge=_INT64_MIN, le=_INT64_MAX),
         since_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        until_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        order: str = Query("asc", pattern="^(asc|desc)$"),
+        latest: bool = Query(False),
+        compact: bool = Query(False),
+        sender: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
         """Paged conversation message retrieval with optional since_id and type filter."""
         # Enforce memory bounds
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
 
-        return reader.get_messages(
-            username=username,
-            limit=limit,
-            offset=offset,
-            since_time=since_time,
-            since_id=since_id,
-            type_=type_,
+        msg_kw: Dict[str, Any] = {
+            "username": username,
+            "limit": limit,
+            "offset": offset,
+            "since_time": since_time,
+            "since_id": since_id,
+            "type_": type_,
+        }
+        if until_time is not None:
+            msg_kw["until_time"] = until_time
+        if order != "asc":
+            msg_kw["order"] = order
+        if latest:
+            msg_kw["latest"] = True
+        if compact:
+            msg_kw["compact"] = True
+        if sender is not None:
+            msg_kw["sender"] = sender
+        return reader.get_messages(**msg_kw)
+
+    @app.get("/api/chats/{username}/context")
+    def get_chat_context(
+        username: str,
+        server_id: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        around_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        before: int = Query(10, ge=0, le=100),
+        after: int = Query(10, ge=0, le=100),
+        compact: bool = Query(True),
+    ) -> Dict[str, Any]:
+        """Fetch chronological messages around an anchor server_id or timestamp."""
+        if server_id is None and around_time is None:
+            raise HTTPException(
+                status_code=422, detail="Provide either server_id or around_time"
+            )
+        return reader.get_context(
+            username,
+            server_id=server_id,
+            around_time=around_time,
+            before=before,
+            after=after,
+            compact=compact,
         )
 
     @app.get("/api/contacts")
@@ -215,9 +280,31 @@ def create_api_app(
     def search_endpoint(
         q: str = Query(..., min_length=1),
         limit: int = Query(50, ge=1, le=1000),
+        session: Optional[str] = Query(None),
+        since_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        until_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
+        offset: int = Query(0, ge=0, le=_INT64_MAX),
+        type_: Optional[int] = Query(None, alias="type", ge=_INT64_MIN, le=_INT64_MAX),
+        sender: Optional[str] = Query(None),
+        compact: bool = Query(False),
     ) -> List[Dict[str, Any]]:
         """Global message content search across conversation tables."""
-        return reader.search_messages(query=q, limit=limit)
+        search_kw: Dict[str, Any] = {"query": q, "limit": limit}
+        if session is not None:
+            search_kw["session"] = session
+        if since_time is not None:
+            search_kw["since_time"] = since_time
+        if until_time is not None:
+            search_kw["until_time"] = until_time
+        if offset > 0:
+            search_kw["offset"] = offset
+        if type_ is not None:
+            search_kw["type_"] = type_
+        if sender is not None:
+            search_kw["sender"] = sender
+        if compact:
+            search_kw["compact"] = True
+        return reader.search_messages(**search_kw)
 
     @app.get("/api/dossier/{contact}")
     def dossier_endpoint(

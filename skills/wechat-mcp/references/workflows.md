@@ -1,6 +1,6 @@
 # wechat-mcp Reference Workflows
 
-Detailed operational guide for `wechat-mcp` active CLI commands, MCP tools (`33` core / `43` total), Python library APIs, privacy hide-lists, and diagnostics.
+Detailed operational guide for `wechat-mcp` active CLI commands, MCP tools (`38` core / `48` total), Python library APIs, privacy hide-lists, and diagnostics.
 
 ## Installation & Upgrades
 
@@ -85,7 +85,7 @@ wechat-mcp find "invoice" --kind image_ocr --limit 20 --json
 
 ## Cross-Session Timeline (`wechat-mcp timeline` & `wechat_core_timeline`)
 
-Active CLI & MCP usage (`33` core / `43` total tools):
+Active CLI & MCP usage (`38` core / `48` total tools):
 
 ```bash
 wechat-mcp timeline --since 1700000000 --until 1790000000 --session-type all --order desc --limit 100 --redact --json
@@ -120,7 +120,7 @@ with LiveSQLCipherPool(db_dir, keys_map) as pool:
 
 ### ZIP Archive Import, Interactive Reports & Private Exporters
 
-Active CLI & MCP entrypoints (`33` core / `43` total tools, configured via `imported_archive_path` / `WECHAT_IMPORTED_ARCHIVE_PATH`):
+Active CLI & MCP entrypoints (`38` core / `48` total tools, configured via `imported_archive_path` / `WECHAT_IMPORTED_ARCHIVE_PATH`):
 
 ```bash
 # Import merge-forward ZIP into private SQLite + FTS5 (0600/0700)
@@ -186,7 +186,7 @@ wechat-mcp setup --client codex --core-only --print
 # Safely merge into Claude Desktop config (writes .bak backup)
 wechat-mcp setup --client claude-desktop --core-only --write
 
-# Run stdio MCP server (33 core tools with --core-only, 43 total by default)
+# Run stdio MCP server (38 core tools with --core-only, 48 total by default)
 wechat-mcp mcp --transport stdio --core-only
 ```
 
