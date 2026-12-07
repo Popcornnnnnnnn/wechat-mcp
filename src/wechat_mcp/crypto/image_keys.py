@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import json
 import os
 from pathlib import Path
 import re
@@ -36,7 +37,11 @@ from wechat_mcp.db.media_crypto import (
     sniff_plain_image_format,
 )
 
-_KVCOMM_UIN_RE = re.compile(r"^key_(-?[0-9]{1,12})_.*\.statistic$")
+_KVCOMM_STAT_UIN_RE = re.compile(
+    r"^(?:key_)?(?:reportnow_)?(-?[0-9]{1,12})_.*\.(?:statistic|monitor)$"
+)
+_KVCOMM_MONITOR_UIN_RE = re.compile(r"^monitordata_(-?[0-9]{1,12})_[0-9]+$")
+_KVCOMM_UIN_RE = _KVCOMM_STAT_UIN_RE
 _ASCII_INT_RE = re.compile(r"^-?[0-9]{1,12}$")
 _WXID_HASH_SUFFIX_RE = re.compile(r"^(.+)_[0-9a-fA-F]{4}$")
 _MAX_SAMPLE_BYTES = 4 * 1024 * 1024
@@ -46,6 +51,33 @@ _UIN_MAX = 0xFFFFFFFF
 
 def _in_uin_bounds(val: int) -> bool:
     return _UIN_MIN <= val <= _UIN_MAX
+
+
+def _append_uin_with_signed_twin(raw_u: Any, out: List[str], seen: set[str]) -> None:
+    """Validate an ASCII UIN, ignore logged-out UIN 0, and append signed/unsigned twin."""
+    if raw_u is None or isinstance(raw_u, bool):
+        return
+    s = str(raw_u).strip()
+    if not _ASCII_INT_RE.fullmatch(s):
+        return
+    try:
+        val = int(s)
+    except ValueError:
+        return
+    if val == 0 or not _in_uin_bounds(val):
+        return
+    norm = str(val)
+    if norm not in seen:
+        seen.add(norm)
+        out.append(norm)
+    alt: Optional[str] = None
+    if val >= 0x80000000:
+        alt = str(val - 0x100000000)
+    elif val < 0:
+        alt = str(val + 0x100000000)
+    if alt and alt not in seen:
+        seen.add(alt)
+        out.append(alt)
 
 
 def _sanitize_uins(uins: Sequence[Any], max_items: int = 128) -> List[str]:
@@ -204,22 +236,113 @@ def collect_v2_dat_samples(
     return samples
 
 
+def _discover_crashinfo_uins(
+    docs_dir: Path,
+    wxid_candidates: Sequence[str],
+    *,
+    max_dirs: int = 128,
+    max_files: int = 64,
+    max_bytes: int = 65536,
+) -> List[str]:
+    """Read bounded JSON context files under app_data/crashinfo/pending as UIN fallback."""
+    if docs_dir.is_symlink() or not docs_dir.is_dir():
+        return []
+    cur_path = docs_dir
+    for part in ("app_data", "crashinfo", "pending"):
+        cur_path = cur_path / part
+        if cur_path.is_symlink() or not cur_path.is_dir():
+            return []
+
+    wxid_set = {w.strip() for w in wxid_candidates if isinstance(w, str) and w.strip()}
+    priority_uins: List[str] = []
+    priority_seen: set[str] = set()
+    other_uins: List[str] = []
+    other_seen: set[str] = set()
+
+    try:
+        entries = sorted(cur_path.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+
+    dirs_checked = 0
+    files_read = 0
+    for entry in entries:
+        if dirs_checked >= max_dirs or files_read >= max_files:
+            break
+        dirs_checked += 1
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        ctx = entry / "context.txt"
+        if ctx.is_symlink():
+            continue
+        try:
+            fd = os.open(ctx, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            fh = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            continue
+        try:
+            with fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > max_bytes:
+                    continue
+                raw = fh.read(max_bytes + 1)
+                if not raw or len(raw) > max_bytes:
+                    continue
+            files_read += 1
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        raw_uin = payload.get("uin")
+        raw_user = str(payload.get("username") or "").strip()
+        m_suffix = _WXID_HASH_SUFFIX_RE.match(raw_user) if raw_user else None
+        user_forms = {raw_user} if raw_user else set()
+        if m_suffix:
+            user_forms.add(m_suffix.group(1))
+        if user_forms & wxid_set:
+            _append_uin_with_signed_twin(raw_uin, priority_uins, priority_seen)
+        else:
+            _append_uin_with_signed_twin(raw_uin, other_uins, other_seen)
+
+    merged: List[str] = []
+    merged_seen: set[str] = set()
+    for u in (*priority_uins, *other_uins):
+        if u not in merged_seen:
+            merged_seen.add(u)
+            merged.append(u)
+    return merged
+
+
 def discover_kvcomm_uins(
     wechat_base_dir: Path,
     max_dirs: int = 200,
     max_files: int = 2000,
+    *,
+    wxid: Optional[str] = None,
 ) -> List[str]:
-    """Collect candidate account uin integers from WeChat kvcomm statistic filenames."""
+    """Collect candidate account uin integers from kvcomm stats and crashinfo context."""
     base = Path(wechat_base_dir)
     if base.is_symlink() or not base.is_dir():
         return []
 
+    docs_dir: Optional[Path] = None
     search_roots: List[Path] = []
     if base.parent.name == "xwechat_files" and not base.parent.is_symlink():
-        docs_dir = base.parent.parent
-        if not docs_dir.is_symlink():
-            for rel in ("app_data/net/kvcomm", "app_data/kvcomm", "ilink/kvcomm"):
-                cand = docs_dir / rel
+        candidate_docs = base.parent.parent
+        if not candidate_docs.is_symlink():
+            docs_dir = candidate_docs
+            for rel in (
+                "app_data/net/kvcomm",
+                "app_data/ilink/kvcomm",
+                "app_data/kvcomm",
+                "ilink/kvcomm",
+            ):
+                cand = candidate_docs / rel
                 if not cand.is_symlink() and cand.is_dir():
                     search_roots.append(cand)
     for extra in (base / "kvcomm", base.parent / "all_users" / "kvcomm"):
@@ -235,37 +358,31 @@ def discover_kvcomm_uins(
             for dirpath, dirs, files in os.walk(root, followlinks=False):
                 dirs_visited += 1
                 if dirs_visited > max_dirs:
-                    return raw_uins
+                    break
                 dirs[:] = sorted(d for d in dirs if not (Path(dirpath) / d).is_symlink())
                 for name in sorted(files):
                     files_visited += 1
                     if files_visited > max_files:
-                        return raw_uins
+                        break
                     if (Path(dirpath) / name).is_symlink():
                         continue
-                    m = _KVCOMM_UIN_RE.match(name)
+                    m = _KVCOMM_STAT_UIN_RE.match(name) or _KVCOMM_MONITOR_UIN_RE.match(name)
                     if not m:
                         continue
-                    u = m.group(1)
-                    try:
-                        val = int(u)
-                    except ValueError:
-                        continue
-                    if not _in_uin_bounds(val):
-                        continue
-                    if u not in seen:
-                        seen.add(u)
-                        raw_uins.append(u)
-                    alt: Optional[str] = None
-                    if val >= 0x80000000:
-                        alt = str(val - 0x100000000)
-                    elif val < 0:
-                        alt = str(val + 0x100000000)
-                    if alt and alt not in seen:
-                        seen.add(alt)
-                        raw_uins.append(alt)
+                    _append_uin_with_signed_twin(m.group(1), raw_uins, seen)
+                if files_visited > max_files:
+                    break
         except OSError:
             continue
+        if dirs_visited > max_dirs or files_visited > max_files:
+            break
+
+    if docs_dir is not None:
+        for u in _discover_crashinfo_uins(docs_dir, _wxid_candidates(base, wxid)):
+            if u not in seen:
+                seen.add(u)
+                raw_uins.append(u)
+
     return raw_uins
 
 
@@ -313,7 +430,7 @@ def derive_v2_image_keys(
     if not v2_samples:
         return None
 
-    cand_uins = _sanitize_uins(uins) if uins is not None else discover_kvcomm_uins(base)
+    cand_uins = _sanitize_uins(uins) if uins is not None else discover_kvcomm_uins(base, wxid=wxid)
     if not cand_uins:
         return None
 

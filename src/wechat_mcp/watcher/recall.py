@@ -57,6 +57,8 @@ class RecallArchive:
         db_dir: Union[str, Path],
         archive_path: Optional[Union[str, Path]] = None,
         reader: Optional[Any] = None,
+        *,
+        create_if_missing: bool = True,
     ):
         raw_db_dir = Path(db_dir)
         _reject_path_symlinks(raw_db_dir, check_leaf=True)
@@ -72,7 +74,33 @@ class RecallArchive:
         self._indexed_msgs: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._archived_server_ids: Set[int] = set()
         self._processed_tip_ids: Set[int] = set()
-        self._init_db()
+        self._db_initialized = False
+        if create_if_missing:
+            self._init_db()
+        else:
+            self._load_existing_ids_readonly()
+
+    def _ensure_db(self) -> None:
+        if not self._db_initialized:
+            self._init_db()
+
+    def _load_existing_ids_readonly(self) -> None:
+        """Load archived IDs read-only if archive already exists; never create files."""
+        if self.archive_path.is_symlink():
+            raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+        if not self.archive_path.is_file():
+            return
+        try:
+            uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+                cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
+                self._archived_server_ids = {r[0] for r in cur.fetchall()}
+                cur = db.execute(
+                    "SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL"
+                )
+                self._processed_tip_ids = {r[0] for r in cur.fetchall()}
+        except sqlite3.OperationalError:
+            pass
 
     def _init_db(self) -> None:
         """Initialize archive SQLite database and schema."""
@@ -118,6 +146,7 @@ class RecallArchive:
             # Pre-load processed tip server_ids
             cur = db.execute("SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL")
             self._processed_tip_ids = {r[0] for r in cur.fetchall()}
+        self._db_initialized = True
 
     def index_current_messages(self, session: str) -> None:
         """Pre-index current messages for diff-based detection."""
@@ -221,6 +250,7 @@ class RecallArchive:
 
     def scan(self, session: Optional[str] = None) -> List[Dict[str, Any]]:
         """Dual-signal scan: tip matching (Signal 1) + vanished diff (Signal 2)."""
+        self._ensure_db()
         if session is not None:
             return self._scan_session(session)
 
@@ -369,6 +399,7 @@ class RecallArchive:
 
     def _persist_recall(self, rec: Dict[str, Any]) -> None:
         """Persist recall record to SQLite database. OperationalError propagates."""
+        self._ensure_db()
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
         with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
@@ -408,6 +439,7 @@ class RecallArchive:
         """Record processed tip server_id to SQLite database."""
         if not tip_server_id:
             return
+        self._ensure_db()
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
         with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
@@ -429,11 +461,14 @@ class RecallArchive:
         """List preserved recalled messages."""
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+        if not self._db_initialized and not self.archive_path.is_file():
+            return []
         target_session = chatroom or session
         eff_limit = max(1, min(_safe_int(limit, 50), 1000))
         eff_offset = max(0, _safe_int(offset, 0))
         eff_since = _safe_int(since, 0) if since is not None else None
-        with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
+        uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
             sql = (
                 "SELECT server_id, session, sender, content, recalled_at, source, "
                 "media_path, sender_wxid, chatroom_id, seq FROM recalls"
@@ -451,7 +486,12 @@ class RecallArchive:
             sql += " ORDER BY recalled_at DESC, id DESC LIMIT ? OFFSET ?"
             params.extend([eff_limit, eff_offset])
 
-            cur = db.execute(sql, params)
+            try:
+                cur = db.execute(sql, params)
+            except sqlite3.OperationalError:
+                if not self._db_initialized:
+                    return []
+                raise
             return [
                 {
                     "server_id": r[0],
@@ -472,11 +512,33 @@ class RecallArchive:
         """Return recall archive statistics."""
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
-            total = db.execute("SELECT COUNT(*) FROM recalls").fetchone()[0]
-            tip = db.execute("SELECT COUNT(*) FROM recalls WHERE source='tip'").fetchone()[0]
-            diff = db.execute("SELECT COUNT(*) FROM recalls WHERE source='diff'").fetchone()[0]
-            indexed_count = sum(len(m) for m in self._indexed_msgs.values())
+        indexed_count = sum(len(m) for m in self._indexed_msgs.values())
+        if not self._db_initialized and not self.archive_path.is_file():
+            return {
+                "total": 0,
+                "tip": 0,
+                "diff": 0,
+                "total_recalls": 0,
+                "indexed_messages": indexed_count,
+                "signals": {"tip": 0, "diff": 0},
+            }
+        uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+            try:
+                total = db.execute("SELECT COUNT(*) FROM recalls").fetchone()[0]
+                tip = db.execute("SELECT COUNT(*) FROM recalls WHERE source='tip'").fetchone()[0]
+                diff = db.execute("SELECT COUNT(*) FROM recalls WHERE source='diff'").fetchone()[0]
+            except sqlite3.OperationalError:
+                if not self._db_initialized:
+                    return {
+                        "total": 0,
+                        "tip": 0,
+                        "diff": 0,
+                        "total_recalls": 0,
+                        "indexed_messages": indexed_count,
+                        "signals": {"tip": 0, "diff": 0},
+                    }
+                raise
             return {
                 "total": total,
                 "tip": tip,

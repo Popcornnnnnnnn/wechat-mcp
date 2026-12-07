@@ -65,12 +65,35 @@ def redact_data(data: Any) -> Any:
     return data
 
 
+def _infer_recovery_hint(
+    error: Union[Exception, str],
+    err_name: str,
+    safe_msg: str,
+) -> Optional[str]:
+    low = safe_msg.lower()
+    if err_name == "OperationalError":
+        if "locked" in low or "busy" in low:
+            return "SQLite database is temporarily locked or syncing; retry in a moment."
+        if "no such table" in low or "no such column" in low:
+            return "Run `wechat-mcp sync` to refresh the decrypted database snapshot."
+    if isinstance(error, FileNotFoundError) or err_name == "FileNotFoundError":
+        return "Verify decrypted DB path (`wechat-mcp doctor`) or run `wechat-mcp sync`."
+    if isinstance(error, PermissionError) or err_name == "PermissionError":
+        return "Check file permissions or Full Disk Access for WeChat container paths."
+    if err_name in ("TimeoutError", "TimeoutExpired"):
+        return "Operation timed out; narrow the query with session, time bounds, or smaller limit."
+    return None
+
+
 def safe_error(
     error: Union[Exception, str],
     error_type: Optional[str] = None,
     retry_unknown: bool = False,
     code: Optional[str] = None,
     details: Optional[Dict[str, Any]] = None,
+    *,
+    hint: Optional[str] = None,
+    retryable: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Produce standardized wechat.core.error.v1 envelope without leaking sensitive data."""
     if isinstance(error, Exception):
@@ -83,8 +106,9 @@ def safe_error(
     safe_msg = redact_sensitive(raw_msg)
     err_code = code or err_name
     sanitized_details = redact_data(details) if details else {}
+    resolved_hint = hint if hint is not None else _infer_recovery_hint(error, err_name, safe_msg)
 
-    return {
+    payload: Dict[str, Any] = {
         "schema": ERROR_SCHEMA,
         "error_type": err_name,
         "code": err_code,
@@ -93,3 +117,8 @@ def safe_error(
         "timestamp": int(time.time()),
         "retry_unknown": retry_unknown,
     }
+    if resolved_hint:
+        payload["hint"] = redact_sensitive(str(resolved_hint))
+    if retryable is not None:
+        payload["retryable"] = bool(retryable)
+    return payload

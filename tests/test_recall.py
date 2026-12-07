@@ -508,3 +508,36 @@ def test_recall_user_text_chat_mentioning_recall_ignored(tmp_path: Path):
     assert detected_genuine[0]["content"] == "撤回测试消息"
 
 
+def test_recall_archive_create_if_missing_false_zero_write(tmp_path: Path):
+    """create_if_missing=False avoids creating directories/DB until scan writes."""
+    missing_dir = tmp_path / "never_created" / "decrypted"
+    session = "zero_write@chatroom"
+    msgs = [
+        {"server_id": 101, "sender": "user1", "content": "secret line", "create_time": 1000, "type": 1},
+        {"server_id": 102, "sender": "sys", "content": "user1 撤回了一条消息", "create_time": 1005, "type": 10000},
+    ]
+    reader = MockHistoryReader(messages={session: msgs})
+    archive = RecallArchive(missing_dir, reader=reader, create_if_missing=False)
+
+    assert not missing_dir.exists()
+    assert not (missing_dir / "recall-archive.sqlite").exists()
+    assert archive.list_recalls() == []
+    stats = archive.get_recall_stats()
+    assert stats["total"] == 0
+    assert stats["indexed_messages"] == 0
+    assert not missing_dir.exists()
+
+    # Explicitly scanning lazily initializes and persists
+    detected = archive.scan(session)
+    assert len(detected) == 1
+    assert (missing_dir / "recall-archive.sqlite").is_file()
+
+    # Fresh create_if_missing=False instance reads the existing file cleanly
+    ro_archive = RecallArchive(missing_dir, reader=reader, create_if_missing=False)
+    listed = ro_archive.list_recalls()
+    assert len(listed) == 1
+    assert listed[0]["content"] == "secret line"
+    assert ro_archive.get_recall_stats()["total"] == 1
+
+
+

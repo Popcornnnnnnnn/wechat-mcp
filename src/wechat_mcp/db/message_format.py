@@ -1,0 +1,457 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Agent-first message formatting, XML summarization, and match snippet extraction."""
+from __future__ import annotations
+
+import re
+from typing import Any, Dict, Optional
+import xml.etree.ElementTree as ET
+
+from wechat_mcp.db.favorites import _strip_sensitive_url
+
+_MAX_XML_CHARS = 65536
+_UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_GROUP_PREFIX_STRICT_RE = re.compile(r"^([A-Za-z0-9_@.-]+):\r?\n(.*)$", re.DOTALL)
+_CUSTOM_LINK_TAG_RE = re.compile(r"<_wc_custom_link_[^>]*>(.*?)</_wc_custom_link_>", re.DOTALL)
+_XML_TAG_RE = re.compile(r"<[^>]+>")
+_SENSITIVE_ATTR_RE = re.compile(
+    r"\b(?:aeskey|cdnmidimgurl|cdnthumburl|cdnbigimgurl|cdnfileurl|authkey|tpauthkey)\b",
+    re.IGNORECASE,
+)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _optional_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _human_size(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    return text[:max_chars] + f"... [truncated {omitted} chars]"
+
+
+def _safe_parse_xml(raw: str) -> Optional[ET.Element]:
+    """Safely parse bounded XML content, rejecting XXE/DTD declarations."""
+    if not raw or len(raw) > _MAX_XML_CHARS:
+        return None
+    if _UNSAFE_XML_DECL_RE.search(raw):
+        return None
+    idx = raw.find("<")
+    if idx < 0:
+        return None
+    snippet = raw[idx:].strip()
+    if not snippet.startswith("<"):
+        return None
+    try:
+        return ET.fromstring(snippet)
+    except (ET.ParseError, ValueError, RecursionError):
+        return None
+
+
+def strip_group_sender_prefix(content: str, sender_wxid: Optional[str] = None) -> str:
+    """Strip leading group chatroom '<wxid>:\\n' prefix when present."""
+    if not isinstance(content, str) or not content:
+        return "" if content is None else str(content)
+    if sender_wxid:
+        for sep in (f"{sender_wxid}:\n", f"{sender_wxid}:\r\n"):
+            if content.startswith(sep):
+                return content[len(sep) :]
+    m = _GROUP_PREFIX_STRICT_RE.match(content)
+    if m and m.group(2).lstrip().startswith("<"):
+        return m.group(2)
+    return content
+
+
+def _findtext_any(el: ET.Element, *paths: str) -> str:
+    for path in paths:
+        val = el.findtext(path)
+        if val and val.strip():
+            return val.strip()
+    return ""
+
+
+def _safe_http_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return ""
+    return _strip_sensitive_url(cleaned)
+
+
+def _clean_sysmsg(body: str, root: Optional[ET.Element]) -> str:
+    if root is not None:
+        repl = _findtext_any(root, ".//replacemsg", "replacemsg")
+        if repl:
+            cleaned = _CUSTOM_LINK_TAG_RE.sub(r"\1", repl)
+            cleaned = _XML_TAG_RE.sub("", cleaned).strip()
+            if cleaned:
+                return cleaned
+    cleaned = _CUSTOM_LINK_TAG_RE.sub(r"\1", body)
+    cleaned = _XML_TAG_RE.sub("", cleaned).strip()
+    return cleaned or body.strip()
+
+
+def _format_appmsg(
+    body: str,
+    root: Optional[ET.Element],
+    sub_type: int,
+    *,
+    max_chars: int,
+    depth: int,
+) -> Dict[str, Any]:
+    if root is None:
+        title_m = re.search(r"<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>", body, re.DOTALL)
+        des_m = re.search(r"<des>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</des>", body, re.DOTALL)
+        fallback_title = (title_m.group(1).strip() if title_m else "") or (
+            des_m.group(1).strip() if des_m else ""
+        )
+        if not fallback_title or _SENSITIVE_ATTR_RE.search(fallback_title):
+            text = "[应用消息]"
+        else:
+            text = f"[应用消息] {_truncate_text(fallback_title, max_chars)}"
+        return {"text": text, "kind": "appmsg", "is_compact_summary": True}
+
+    appmsg = root.find("appmsg") if root.tag != "appmsg" else root
+    if appmsg is None:
+        appmsg = root.find(".//appmsg")
+    if appmsg is None:
+        title = _findtext_any(root, ".//title", ".//des")
+        text = f"[应用消息] {_truncate_text(title, max_chars)}" if title else "[应用消息]"
+        return {"text": text, "kind": "appmsg", "is_compact_summary": True}
+
+    app_type = _safe_int(appmsg.findtext("type"), sub_type or 0)
+    title = _findtext_any(appmsg, "title")
+    des = _findtext_any(appmsg, "des")
+    refermsg = appmsg.find("refermsg")
+
+    # 1. Quoted reply
+    if app_type == 57 or refermsg is not None:
+        q_sender = _findtext_any(refermsg, "displayname", "fromusr") if refermsg is not None else ""
+        q_raw = _findtext_any(refermsg, "content") if refermsg is not None else ""
+        q_type = _optional_int(refermsg.findtext("type")) if refermsg is not None else None
+        q_svrid = _optional_int(refermsg.findtext("svrid")) if refermsg is not None else None
+        q_snippet = ""
+        if q_raw:
+            if depth < 2:
+                q_fmt = format_message_for_agent(
+                    q_raw,
+                    q_type or 1,
+                    max_chars=160,
+                    _depth=depth + 1,
+                )
+                q_snippet = " ".join(q_fmt["text"].split())
+            else:
+                q_snippet = " ".join(_XML_TAG_RE.sub("", q_raw).split())
+            q_snippet = _truncate_text(q_snippet, 160)
+
+        head = f"[回复 {q_sender}: {q_snippet}]" if q_sender and q_snippet else (
+            f"[回复 {q_sender}]" if q_sender else (f"[回复: {q_snippet}]" if q_snippet else "[回复]")
+        )
+        body_title = _truncate_text(title, max_chars) if title else ""
+        text = f"{head} {body_title}".strip()
+        quoted_meta: Dict[str, Any] = {
+            "sender": q_sender,
+            "content": q_snippet,
+            "server_id": q_svrid,
+            "type": q_type,
+        }
+        return {
+            "text": _truncate_text(text, max_chars),
+            "kind": "quote_reply",
+            "is_compact_summary": True,
+            "quoted": quoted_meta,
+        }
+
+    # 2. File attachment
+    if app_type == 6:
+        file_name = title or _findtext_any(appmsg, "appattach/title") or "未命名文件"
+        file_size = _safe_int(appmsg.findtext("appattach/totallen"), 0)
+        size_str = _human_size(file_size)
+        text = f"[文件] {file_name} ({size_str})" if size_str else f"[文件] {file_name}"
+        out: Dict[str, Any] = {
+            "text": _truncate_text(text, max_chars),
+            "kind": "file",
+            "is_compact_summary": True,
+            "file_name": file_name,
+        }
+        if file_size > 0:
+            out["file_size"] = file_size
+        return out
+
+    # 3. Link / Article
+    if app_type in (4, 5):
+        safe_url = _safe_http_url(_findtext_any(appmsg, "url", "lowurl"))
+        label = title or des or safe_url or "链接"
+        parts = [f"[链接] {label}"]
+        if des and des != label:
+            parts.append(f" — {_truncate_text(' '.join(des.split()), 120)}")
+        if safe_url:
+            parts.append(f" ({safe_url})")
+        out = {
+            "text": _truncate_text("".join(parts), max_chars),
+            "kind": "link",
+            "is_compact_summary": True,
+        }
+        if title:
+            out["title"] = title
+        if safe_url:
+            out["url"] = safe_url
+        return out
+
+    # 4. Mini-program
+    if app_type in (33, 36):
+        app_name = _findtext_any(appmsg, "weappinfo/sourcedisplayname", "sourcedisplayname", "appname")
+        label = title or des or "小程序"
+        prefix = f"[小程序:{app_name}]" if app_name else "[小程序]"
+        out = {
+            "text": _truncate_text(f"{prefix} {label}", max_chars),
+            "kind": "mini_program",
+            "is_compact_summary": True,
+        }
+        if title:
+            out["title"] = title
+        if app_name:
+            out["app_name"] = app_name
+        return out
+
+    # 5. Merged forward chat history
+    if app_type == 19:
+        label = title or "聊天记录"
+        summary = f" ({_truncate_text(' '.join(des.split()), 140)})" if des and des != label else ""
+        out = {
+            "text": _truncate_text(f"[聊天记录] {label}{summary}", max_chars),
+            "kind": "merged_forward",
+            "is_compact_summary": True,
+        }
+        if title:
+            out["title"] = title
+        return out
+
+    # 6. Transfer / Red packet
+    if app_type in (2000, 2001):
+        detail = _findtext_any(
+            appmsg,
+            "wcpayinfo/pay_memo",
+            "wcpayinfo/feedesc",
+            "wcpayinfo/receivertitle",
+            "wcpayinfo/sendertitle",
+        ) or title or des
+        text = f"[转账/红包] {detail}" if detail else "[转账/红包]"
+        out = {
+            "text": _truncate_text(text, max_chars),
+            "kind": "transfer_or_red_packet",
+            "is_compact_summary": True,
+        }
+        if detail:
+            out["title"] = detail
+        return out
+
+    # 7. Fallback appmsg (Finder/Channels/Pat/Custom)
+    label = title or des
+    text = f"[应用消息] {label}" if label else "[应用消息]"
+    out = {
+        "text": _truncate_text(text, max_chars),
+        "kind": "appmsg",
+        "is_compact_summary": True,
+    }
+    if title:
+        out["title"] = title
+    return out
+
+
+def format_message_for_agent(
+    content: Any,
+    msg_type: int,
+    sub_type: int = 0,
+    *,
+    sender_wxid: Optional[str] = None,
+    max_chars: int = 1200,
+    _depth: int = 0,
+) -> Dict[str, Any]:
+    """Convert raw WeChat message content into a compact, token-efficient agent representation."""
+    raw = "" if content is None else (content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content))
+    body = strip_group_sender_prefix(raw, sender_wxid=sender_wxid)
+    base_type = msg_type & 0xFFFFFFFF if msg_type > 0xFFFFFFFF else msg_type
+
+    if base_type == 1:
+        cleaned = _truncate_text(body.strip(), max_chars) if body.strip() else ""
+        return {"text": cleaned, "kind": "text", "is_compact_summary": False}
+
+    root = _safe_parse_xml(body)
+
+    if base_type == 49:
+        return _format_appmsg(body, root, sub_type, max_chars=max_chars, depth=_depth)
+
+    if base_type == 3:
+        dims = ""
+        if root is not None:
+            img = root.find("img") if root.tag != "img" else root
+            if img is not None:
+                w = _safe_int(img.attrib.get("hdwidth") or img.attrib.get("width") or img.attrib.get("cdnthumbwidth"), 0)
+                h = _safe_int(img.attrib.get("hdheight") or img.attrib.get("height") or img.attrib.get("cdnthumbheight"), 0)
+                if w > 0 and h > 0:
+                    dims = f" {w}x{h}"
+        return {"text": f"[图片{dims}]", "kind": "image", "is_compact_summary": True}
+
+    if base_type == 34:
+        ms = 0
+        if root is not None:
+            voice = root.find("voicemsg") if root.tag != "voicemsg" else root
+            if voice is not None:
+                ms = _safe_int(voice.attrib.get("voicelength"), 0)
+        if ms > 0:
+            sec = max(1, round(ms / 1000))
+            return {
+                "text": f"[语音 {sec}s]",
+                "kind": "voice",
+                "is_compact_summary": True,
+                "duration_sec": round(ms / 1000.0, 1),
+            }
+        return {"text": "[语音]", "kind": "voice", "is_compact_summary": True}
+
+    if base_type == 43:
+        sec = 0
+        if root is not None:
+            vid = root.find("videomsg") if root.tag != "videomsg" else root
+            if vid is not None:
+                sec = _safe_int(vid.attrib.get("playlength"), 0)
+        if sec > 0:
+            return {
+                "text": f"[视频 {sec}s]",
+                "kind": "video",
+                "is_compact_summary": True,
+                "duration_sec": sec,
+            }
+        return {"text": "[视频]", "kind": "video", "is_compact_summary": True}
+
+    if base_type == 47:
+        return {"text": "[表情]", "kind": "sticker", "is_compact_summary": True}
+
+    if base_type == 48:
+        poiname = ""
+        label = ""
+        lat = ""
+        lng = ""
+        if root is not None:
+            loc = root.find("location") if root.tag != "location" else root
+            if loc is not None:
+                poiname = (loc.attrib.get("poiname") or "").strip()
+                label = (loc.attrib.get("label") or "").strip()
+                lat = (loc.attrib.get("x") or "").strip()
+                lng = (loc.attrib.get("y") or "").strip()
+        if poiname and label and poiname != label:
+            summary = f"[位置] {poiname} ({label})"
+        elif poiname or label:
+            summary = f"[位置] {poiname or label}"
+        else:
+            summary = "[位置]"
+        out: Dict[str, Any] = {
+            "text": _truncate_text(summary, max_chars),
+            "kind": "location",
+            "is_compact_summary": True,
+        }
+        loc_meta: Dict[str, str] = {}
+        if poiname:
+            loc_meta["name"] = poiname
+        if label:
+            loc_meta["label"] = label
+        if lat:
+            loc_meta["lat"] = lat
+        if lng:
+            loc_meta["lng"] = lng
+        if loc_meta:
+            out["location"] = loc_meta
+        return out
+
+    if base_type == 42:
+        nickname = ""
+        if root is not None:
+            card = root if root.tag == "msg" else root.find("msg")
+            if card is not None:
+                nickname = (card.attrib.get("nickname") or card.attrib.get("alias") or "").strip()
+        text = f"[名片] {nickname}" if nickname else "[名片]"
+        return {"text": _truncate_text(text, max_chars), "kind": "contact_card", "is_compact_summary": True}
+
+    if base_type in (10000, 10002):
+        cleaned = _clean_sysmsg(body, root)
+        return {
+            "text": _truncate_text(cleaned, max_chars),
+            "kind": "revoke" if base_type == 10002 else "system",
+            "is_compact_summary": "<" in body,
+        }
+
+    # Unknown or fallback message types
+    if root is not None:
+        title = _findtext_any(root, ".//title", ".//des", ".//replacemsg")
+        if title:
+            return {
+                "text": _truncate_text(title, max_chars),
+                "kind": f"type_{base_type}",
+                "is_compact_summary": True,
+            }
+    return {
+        "text": _truncate_text(body.strip(), max_chars),
+        "kind": f"type_{base_type}",
+        "is_compact_summary": False,
+    }
+
+
+def extract_match_snippet(text: str, query: str, *, radius: int = 90) -> str:
+    """Return a bounded excerpt centered around the first case-insensitive match."""
+    collapsed = " ".join((text or "").split())
+    if not collapsed:
+        return ""
+    radius = max(10, int(radius))
+    q = (query or "").strip()
+    if not q:
+        return collapsed[: 2 * radius] + ("…" if len(collapsed) > 2 * radius else "")
+    idx = collapsed.lower().find(q.lower())
+    if idx < 0:
+        return collapsed[: 2 * radius] + ("…" if len(collapsed) > 2 * radius else "")
+    start = max(0, idx - radius)
+    end = min(len(collapsed), idx + len(q) + radius)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(collapsed) else ""
+    return f"{prefix}{collapsed[start:end]}{suffix}"
