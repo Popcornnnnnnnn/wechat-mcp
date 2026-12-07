@@ -1,0 +1,814 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Tests for SQLCipher 4 passphrase derivation, shadow bootstrap, BYOK import, and LLDB hooks."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from tests.conftest import create_empty_sqlite_db_with_reserve
+from wechat_mcp.crypto.decrypt import (
+    PAGE_SZ,
+    decrypt_database,
+    derive_mac_key,
+    encrypt_page,
+)
+from wechat_mcp.crypto.lldb_keys import (
+    _capture_lldb_keys,
+    get_mode_key_registers,
+    get_pbkdf_passphrase_registers,
+    grab_mode_key_from_frame,
+)
+from wechat_mcp.crypto.passphrase_keys import (
+    SHADOW_SKIP_DIRS,
+    ShadowWeChatBootstrap,
+    derive_all_db_keys_from_passphrase,
+    derive_db_key_from_passphrase,
+    discover_external_key_sources,
+    import_external_keys,
+    parse_passphrase_bytes,
+)
+
+
+def _write_passphrase_encrypted_db(
+    db_path: Path,
+    passphrase: bytes,
+    salt: bytes,
+    sql_script: str,
+) -> bytes:
+    """Create a real SQLCipher 4 encrypted shard using derive_db_key_from_passphrase + encrypt_page."""
+    plain_path = db_path.with_suffix(".plain.tmp")
+    create_empty_sqlite_db_with_reserve(plain_path)
+    conn = sqlite3.connect(plain_path)
+    try:
+        conn.executescript(sql_script)
+        conn.commit()
+    finally:
+        conn.close()
+
+    enc_key = derive_db_key_from_passphrase(passphrase, salt)
+    mac_key = derive_mac_key(enc_key, salt)
+    plain_bytes = plain_path.read_bytes()
+    plain_path.unlink()
+
+    total_pages = len(plain_bytes) // PAGE_SZ
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with db_path.open("wb") as fout:
+        for pgno in range(1, total_pages + 1):
+            page = plain_bytes[(pgno - 1) * PAGE_SZ : pgno * PAGE_SZ]
+            fout.write(
+                encrypt_page(
+                    enc_key,
+                    mac_key,
+                    page,
+                    pgno,
+                    salt=salt if pgno == 1 else None,
+                )
+            )
+    return enc_key
+
+
+@pytest.fixture
+def synthetic_passphrase_storage(tmp_path: Path):
+    """Build nested db_storage shards encrypted via a single 32-byte passphrase."""
+    passphrase = bytes(range(0x10, 0x30))
+    account_dir = (
+        tmp_path
+        / "Library"
+        / "Containers"
+        / "com.tencent.xinWeChat"
+        / "Data"
+        / "Documents"
+        / "xwechat_files"
+        / "wxid_mock_alice"
+    )
+    db_dir = account_dir / "db_storage"
+
+    shards = {
+        "contact/contact.db": (
+            bytes.fromhex("11" * 16),
+            "CREATE TABLE contact(id INTEGER PRIMARY KEY, nick TEXT); "
+            "INSERT INTO contact VALUES (1, 'Alice');",
+        ),
+        "session/session.db": (
+            bytes.fromhex("22" * 16),
+            "CREATE TABLE SessionTable(username TEXT PRIMARY KEY, summary TEXT); "
+            "INSERT INTO SessionTable VALUES ('wxid_mock_alice', 'Hello');",
+        ),
+        "message/message_0.db": (
+            bytes.fromhex("33" * 16),
+            "CREATE TABLE Msg(id INTEGER PRIMARY KEY, body TEXT); "
+            "INSERT INTO Msg VALUES (1, 'Shard zero');",
+        ),
+        "message/nested/message_1.db": (
+            bytes.fromhex("44" * 16),
+            "CREATE TABLE Msg(id INTEGER PRIMARY KEY, body TEXT); "
+            "INSERT INTO Msg VALUES (2, 'Nested shard');",
+        ),
+    }
+
+    expected_keys: dict[str, bytes] = {}
+    salts: dict[str, bytes] = {}
+    for rel, (salt, sql) in shards.items():
+        expected_keys[rel] = _write_passphrase_encrypted_db(db_dir / rel, passphrase, salt, sql)
+        salts[rel] = salt
+
+    # Sidecars, kvdb, sub-page files, and symlinks that must be skipped
+    (db_dir / "message" / "message_0.db-wal").write_bytes(b"\x00" * PAGE_SZ)
+    (db_dir / "message" / "message_0.db-shm").write_bytes(b"\x00" * PAGE_SZ)
+    (db_dir / "kv").mkdir(parents=True, exist_ok=True)
+    (db_dir / "kv" / "settings.kvdb").write_bytes(b"\x00" * PAGE_SZ)
+    (db_dir / "kv" / "partial.db").write_bytes(b"short")
+
+    outside_db = tmp_path / "outside.db"
+    _write_passphrase_encrypted_db(
+        outside_db,
+        passphrase,
+        bytes.fromhex("55" * 16),
+        "CREATE TABLE t(x INT);",
+    )
+    (db_dir / "symlinked.db").symlink_to(outside_db)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    _write_passphrase_encrypted_db(
+        outside_dir / "extra.db",
+        passphrase,
+        bytes.fromhex("66" * 16),
+        "CREATE TABLE t(x INT);",
+    )
+    (db_dir / "linked_dir").symlink_to(outside_dir)
+
+    return account_dir, db_dir, passphrase, expected_keys, salts
+
+
+# ---------------------------------------------------------------------------
+# 1. Passphrase parsing & offline derivation
+# ---------------------------------------------------------------------------
+
+
+def test_parse_passphrase_bytes_formats_and_validation():
+    raw = bytes(range(32))
+    hex_str = raw.hex()
+
+    assert parse_passphrase_bytes(raw) == raw
+    assert parse_passphrase_bytes(bytearray(raw)) == raw
+    assert parse_passphrase_bytes(hex_str) == raw
+    assert parse_passphrase_bytes(f"  0x{hex_str.upper()}\n") == raw
+    assert parse_passphrase_bytes(f"\t0X{hex_str}  ") == raw
+
+    invalid_inputs = [
+        b"",
+        b"short",
+        b"x" * 33,
+        raw.hex().encode("ascii"),  # 64-byte raw bytes are rejected
+        "",
+        "   ",
+        "0x",
+        "abcd" * 15,  # 60 hex chars
+        "abcd" * 17,  # 68 hex chars
+        "zz" * 32,  # non-hex
+        " ".join(["aa"] * 32),  # internal whitespace
+        None,
+        12345,
+    ]
+    for bad in invalid_inputs:
+        with pytest.raises(ValueError):
+            parse_passphrase_bytes(bad)  # type: ignore[arg-type]
+
+
+def test_derive_db_key_from_passphrase_matches_sqlcipher4():
+    passphrase = b"P" * 32
+    salt = b"S" * 16
+    expected = hashlib.pbkdf2_hmac("sha512", passphrase, salt, 256000, dklen=32)
+    assert derive_db_key_from_passphrase(passphrase, salt) == expected
+    assert derive_db_key_from_passphrase(passphrase.hex(), salt) == expected
+
+    with pytest.raises(ValueError):
+        derive_db_key_from_passphrase(passphrase, b"short_salt")
+    with pytest.raises(ValueError):
+        derive_db_key_from_passphrase(b"short_pp", salt)
+
+
+def test_derive_all_db_keys_from_passphrase_nested_and_wrong_passphrase(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+    caplog,
+):
+    _account_dir, db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+
+    with caplog.at_level("DEBUG"):
+        derived = derive_all_db_keys_from_passphrase(f"0x{passphrase.hex()}", db_dir)
+
+    assert set(derived.keys()) == set(expected_keys.keys())
+    for rel, exp_key in expected_keys.items():
+        assert derived[rel] == {"enc_key": exp_key.hex()}
+        out_plain = tmp_path / "dec" / rel
+        assert decrypt_database(db_dir / rel, out_plain, derived[rel]["enc_key"]) is True
+        conn = sqlite3.connect(out_plain)
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        conn.close()
+
+    # Symlinks and sidecars must not appear
+    assert "symlinked.db" not in derived
+    assert "linked_dir/extra.db" not in derived
+    assert "kv/settings.kvdb" not in derived
+    assert "kv/partial.db" not in derived
+
+    # Wrong passphrase must reject all shards
+    wrong_pp = bytes([b ^ 0xFF for b in passphrase])
+    assert derive_all_db_keys_from_passphrase(wrong_pp, db_dir) == {}
+
+    # Never log passphrase or derived keys
+    assert passphrase.hex() not in caplog.text
+    for exp_key in expected_keys.values():
+        assert exp_key.hex() not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 2. Cross-tool BYOK discovery & import
+# ---------------------------------------------------------------------------
+
+
+def test_discover_external_key_sources_presence_and_zero_leaks(tmp_path: Path):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+
+    # Empty home -> all 4 locations reported with exists=False
+    empty_sources = discover_external_key_sources(home=fake_home)
+    assert len(empty_sources) == 4
+    assert {s["source_format"] for s in empty_sources} == {
+        "wxkey",
+        "wechat-cli",
+        "wcdb-key-tool",
+        "greenbubbles",
+    }
+    assert all(s["exists"] is False for s in empty_sources)
+
+    secret_pp = ("ab" * 32)
+    secret_key = ("cd" * 32)
+    secret_salt = ("ef" * 16)
+
+    wxkey_file = fake_home / ".config" / "wxcli" / "config.json"
+    wxkey_file.parent.mkdir(parents=True)
+    wxkey_file.write_text(json.dumps({"keys": {secret_salt: secret_key}}), encoding="utf-8")
+
+    wcli_file = fake_home / ".wechat-cli" / "all_keys.json"
+    wcli_file.parent.mkdir(parents=True)
+    wcli_file.write_text(
+        json.dumps({"contact/contact.db": {"enc_key": secret_key}}),
+        encoding="utf-8",
+    )
+
+    wcdb_file = fake_home / ".wcdb-key-tool" / "wechat-passphrase.json"
+    wcdb_file.parent.mkdir(parents=True)
+    wcdb_file.write_text(json.dumps({"passphrase": secret_pp}), encoding="utf-8")
+
+    gb_file = fake_home / ".greenbubbles-acquire" / "passphrase.txt"
+    gb_file.parent.mkdir(parents=True)
+    gb_file.write_text(f"{secret_pp}\n", encoding="utf-8")
+
+    sources = discover_external_key_sources(home=fake_home)
+    assert len(sources) == 4
+    assert all(s["exists"] is True and s["valid_format"] is True for s in sources)
+    serialized = json.dumps(sources)
+    assert secret_pp not in serialized
+    assert secret_key not in serialized
+    assert secret_salt not in serialized
+
+    # Symlinked source file must not be treated as present
+    gb_file.unlink()
+    outside_txt = tmp_path / "outside.txt"
+    outside_txt.write_text(f"{secret_pp}\n", encoding="utf-8")
+    gb_file.symlink_to(outside_txt)
+    sym_sources = discover_external_key_sources(home=fake_home)
+    gb_meta = next(s for s in sym_sources if s["source_format"] == "greenbubbles")
+    assert gb_meta["exists"] is False
+
+
+def test_import_external_keys_all_formats_and_protections(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+    caplog,
+):
+    _account_dir, db_dir, passphrase, expected_keys, salts = synthetic_passphrase_storage
+    bad_key = ("99" * 32)
+
+    # 1. wxkey (~/.config/wxcli/config.json)
+    wxkey_src = tmp_path / "wxcli" / "config.json"
+    wxkey_src.parent.mkdir(parents=True)
+    wxkey_src.write_text(
+        json.dumps(
+            {
+                "keys": {
+                    salts["contact/contact.db"].hex(): expected_keys["contact/contact.db"].hex(),
+                    salts["session/session.db"].hex(): expected_keys["session/session.db"].hex(),
+                    "00" * 16: bad_key,  # unknown salt -> skipped
+                    salts["message/message_0.db"].hex(): bad_key,  # wrong key -> skipped
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_wxkey = tmp_path / "out" / "wxkey_keys.json"
+    with caplog.at_level("DEBUG"):
+        res_wxkey = import_external_keys(wxkey_src, db_dir, out_wxkey)
+    assert res_wxkey == {
+        "source_format": "wxkey",
+        "imported_count": 2,
+        "derived_count": 0,
+        "verified_dbs": ["contact/contact.db", "session/session.db"],
+        "skipped_count": 2,
+    }
+    assert out_wxkey.stat().st_mode & 0o777 == 0o600
+    assert json.loads(out_wxkey.read_text(encoding="utf-8")) == {
+        "contact/contact.db": {"enc_key": expected_keys["contact/contact.db"].hex()},
+        "session/session.db": {"enc_key": expected_keys["session/session.db"].hex()},
+    }
+
+    # 2. wechat-cli (~/.wechat-cli/all_keys.json)
+    wcli_src = tmp_path / ".wechat-cli" / "all_keys.json"
+    wcli_src.parent.mkdir(parents=True)
+    wcli_src.write_text(
+        json.dumps(
+            {
+                "_image_aes_key": "0123456789abcdef",  # metadata ignored cleanly
+                "message/message_0.db": {"enc_key": expected_keys["message/message_0.db"].hex()},
+                "message/nested/message_1.db": expected_keys["message/nested/message_1.db"].hex(),
+                "contact/contact.db": bad_key,  # invalid HMAC -> rejected
+                "missing/other.db": expected_keys["contact/contact.db"].hex(),  # missing DB -> rejected
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_wcli = import_external_keys(wcli_src, db_dir, out_wxkey)
+    assert res_wcli == {
+        "source_format": "wechat-cli",
+        "imported_count": 2,
+        "derived_count": 0,
+        "verified_dbs": ["message/message_0.db", "message/nested/message_1.db"],
+        "skipped_count": 2,
+    }
+    merged = json.loads(out_wxkey.read_text(encoding="utf-8"))
+    assert set(merged.keys()) == set(expected_keys.keys())
+
+    # 3. wcdb-key-tool (wechat-passphrase.json -> offline PBKDF2 derivation)
+    wcdb_src = tmp_path / "wechat-passphrase.json"
+    wcdb_src.write_text(json.dumps({"passphrase": f"0x{passphrase.hex()}"}), encoding="utf-8")
+    out_wcdb = tmp_path / "out" / "wcdb_keys.json"
+    res_wcdb = import_external_keys(wcdb_src, db_dir, out_wcdb)
+    assert res_wcdb == {
+        "source_format": "wcdb-key-tool",
+        "imported_count": 0,
+        "derived_count": 4,
+        "verified_dbs": sorted(expected_keys.keys()),
+        "skipped_count": 0,
+    }
+    assert out_wcdb.stat().st_mode & 0o777 == 0o600
+
+    # 4. greenbubbles (passphrase.txt -> offline PBKDF2 derivation)
+    gb_src = tmp_path / "passphrase.txt"
+    gb_src.write_text(f"# greenbubbles key\n{passphrase.hex()}\n", encoding="utf-8")
+    out_gb = tmp_path / "out" / "gb_keys.json"
+    res_gb = import_external_keys(gb_src, db_dir, out_gb)
+    assert res_gb == {
+        "source_format": "greenbubbles",
+        "imported_count": 0,
+        "derived_count": 4,
+        "verified_dbs": sorted(expected_keys.keys()),
+        "skipped_count": 0,
+    }
+    assert out_gb.stat().st_mode & 0o777 == 0o600
+
+    # 5. Native keys.json format directly (preserves existing _image_aes_key on merge)
+    native_src = tmp_path / "keys.json"
+    native_src.write_text(
+        json.dumps({"contact/contact.db": {"enc_key": expected_keys["contact/contact.db"].hex()}}),
+        encoding="utf-8",
+    )
+    existing_target = tmp_path / "existing_keys.json"
+    existing_target.write_text(json.dumps({"_image_aes_key": "0011223344556677"}), encoding="utf-8")
+    res_native = import_external_keys(native_src, db_dir, existing_target)
+    assert res_native["source_format"] == "keys.json"
+    assert res_native["imported_count"] == 1
+    merged_native = json.loads(existing_target.read_text(encoding="utf-8"))
+    assert merged_native["_image_aes_key"] == "0011223344556677"
+    assert merged_native["contact/contact.db"]["enc_key"] == expected_keys["contact/contact.db"].hex()
+
+    # 6. Corrupt target keys.json protection (must raise ValueError and never clobber)
+    corrupt_target = tmp_path / "corrupt_keys.json"
+    corrupt_target.write_text("{corrupt: json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        import_external_keys(wcdb_src, db_dir, corrupt_target)
+    assert corrupt_target.read_text(encoding="utf-8") == "{corrupt: json"
+
+    # 7. Wrong passphrase / corrupt source / symlink rejections
+    wrong_pp = bytes([b ^ 0xFF for b in passphrase])
+    wrong_wcdb = tmp_path / "wrong-passphrase.json"
+    wrong_wcdb.write_text(
+        json.dumps({"accounts": {"wxid_mock_alice": {"passphrase": wrong_pp.hex()}}}),
+        encoding="utf-8",
+    )
+    wrong_out = tmp_path / "out" / "should_not_exist.json"
+    res_wrong = import_external_keys(wrong_wcdb, db_dir, wrong_out, source_format="wcdb-key-tool")
+    assert res_wrong["derived_count"] == 0
+    assert res_wrong["verified_dbs"] == []
+    assert res_wrong["skipped_count"] == 4
+    assert not wrong_out.exists()
+
+    symlink_src = tmp_path / "symlink_passphrase.json"
+    symlink_src.symlink_to(wcdb_src)
+    with pytest.raises(ValueError, match="symlink"):
+        import_external_keys(symlink_src, db_dir)
+
+    # 8. Zero secret leaks in any returned dict or logs
+    all_returned = json.dumps([res_wxkey, res_wcli, res_wcdb, res_gb, res_native, res_wrong])
+    assert passphrase.hex() not in all_returned
+    assert passphrase.hex() not in caplog.text
+    for exp_key in expected_keys.values():
+        assert exp_key.hex() not in all_returned
+        assert exp_key.hex() not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 3. ShadowWeChatBootstrap & LLDB register extractors
+# ---------------------------------------------------------------------------
+
+
+def test_shadow_prepare_home_skips_heavy_dirs_and_symlinks(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+):
+    account_dir, _db_dir, _pp, _keys, _salts = synthetic_passphrase_storage
+
+    # Populate heavy/transient dirs and symlinks inside account_dir
+    for skip_name in SHADOW_SKIP_DIRS:
+        skip_d = account_dir / skip_name
+        skip_d.mkdir(parents=True, exist_ok=True)
+        (skip_d / "heavy.bin").write_bytes(b"X" * 128)
+    nested_temp = account_dir / "db_storage" / "temp"
+    nested_temp.mkdir(parents=True, exist_ok=True)
+    (nested_temp / "scratch.dat").write_bytes(b"Y" * 64)
+
+    secret_outside = tmp_path / "outside_secret.txt"
+    secret_outside.write_text("do_not_copy", encoding="utf-8")
+    (account_dir / "evil_link").symlink_to(secret_outside)
+    linked_sub = tmp_path / "outside_subdir"
+    linked_sub.mkdir()
+    (linked_sub / "x.txt").write_text("nope", encoding="utf-8")
+    (account_dir / "evil_dir_link").symlink_to(linked_sub)
+
+    all_users_dir = account_dir.parent / "all_users"
+    all_users_dir.mkdir(parents=True, exist_ok=True)
+    (all_users_dir / "config.data").write_bytes(b"cfg")
+
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+    shadow_home = work_root / "shadow-home"
+
+    prepared = bootstrap.prepare_shadow_home(account_dir, shadow_home)
+    assert prepared == shadow_home
+    assert shadow_home.stat().st_mode & 0o777 == 0o700
+
+    cloned_account = (
+        shadow_home
+        / "Library"
+        / "Containers"
+        / "com.tencent.xinWeChat"
+        / "Data"
+        / "Documents"
+        / "xwechat_files"
+        / "wxid_mock_alice"
+    )
+    assert (cloned_account / "db_storage" / "contact" / "contact.db").is_file()
+    assert (cloned_account / "db_storage" / "message" / "nested" / "message_1.db").is_file()
+    assert (cloned_account.parent / "all_users" / "config.data").is_file()
+
+    # Heavy dirs and symlinks must be skipped
+    for skip_name in SHADOW_SKIP_DIRS:
+        assert not (cloned_account / skip_name).exists()
+    assert not (cloned_account / "db_storage" / "temp").exists()
+    assert not (cloned_account / "evil_link").exists()
+    assert not (cloned_account / "evil_dir_link").exists()
+    assert not (cloned_account / "db_storage" / "symlinked.db").exists()
+
+    # Cleanup removes shadow_home safely
+    assert bootstrap.cleanup_shadow_home(shadow_home, parent_boundary=work_root) is True
+    assert not shadow_home.exists()
+    assert bootstrap.cleanup_shadow_home(shadow_home, parent_boundary=work_root) is False
+
+
+def test_shadow_prepare_home_fallback_copy_when_apfs_clone_fails(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+):
+    account_dir, _db_dir, _pp, _keys, _salts = synthetic_passphrase_storage
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+    shadow_home = work_root / "shadow-home"
+
+    with patch(
+        "wechat_mcp.crypto.passphrase_keys.subprocess.run",
+        side_effect=subprocess.CalledProcessError(1, "cp"),
+    ):
+        bootstrap.prepare_shadow_home(account_dir, shadow_home)
+
+    cloned_contact = (
+        shadow_home
+        / "Library"
+        / "Containers"
+        / "com.tencent.xinWeChat"
+        / "Data"
+        / "Documents"
+        / "xwechat_files"
+        / "wxid_mock_alice"
+        / "db_storage"
+        / "contact"
+        / "contact.db"
+    )
+    assert cloned_contact.is_file()
+
+
+def test_shadow_cleanup_and_app_safety_boundaries(tmp_path: Path):
+    default_bootstrap = ShadowWeChatBootstrap()
+    assert default_bootstrap.shadow_app_path.parts[-3:] == (
+        "wechat-mcp",
+        "shadow-app",
+        "WeChat.app",
+    )
+    assert default_bootstrap.shadow_home_path.parts[-2:] == ("wechat-mcp", "shadow-home")
+
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+
+    # Boundary checks in cleanup_shadow_home
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    with pytest.raises(ValueError):
+        bootstrap.cleanup_shadow_home(outside, parent_boundary=work_root)
+    assert outside.is_dir()
+
+    with pytest.raises(ValueError):
+        bootstrap.cleanup_shadow_home(work_root)
+    with pytest.raises(ValueError):
+        bootstrap.cleanup_shadow_home(Path.home())
+    with pytest.raises(ValueError):
+        bootstrap.cleanup_shadow_home(work_root / "sub" / ".." / "outside")
+
+    link_path = work_root / "link_home"
+    link_path.symlink_to(outside)
+    with pytest.raises(ValueError):
+        bootstrap.cleanup_shadow_home(link_path)
+    assert outside.is_dir()
+
+    # Refuses to overwrite /Applications/WeChat.app or source_app
+    source_app = tmp_path / "SourceWeChat.app"
+    (source_app / "Contents" / "MacOS").mkdir(parents=True)
+    (source_app / "Contents" / "MacOS" / "WeChat").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        bootstrap.prepare_shadow_app(source_app=source_app, dest_app=source_app)
+    with pytest.raises(ValueError):
+        bootstrap.prepare_shadow_app(
+            source_app=source_app,
+            dest_app=Path("/Applications/WeChat.app"),
+        )
+
+    dest_app = work_root / "shadow-app" / "WeChat.app"
+    with patch("wechat_mcp.crypto.passphrase_keys.subprocess.run") as mock_run:
+        bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
+    cmds = [call.args[0] for call in mock_run.call_args_list]
+    assert cmds[0][:2] == ["ditto", str(source_app)]
+    assert cmds[1][:4] == ["codesign", "--force", "--deep", "--sign"]
+
+
+def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
+    synthetic_passphrase_storage,
+    tmp_path: Path,
+):
+    account_dir, _db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+    shadow_app = work_root / "shadow-app" / "WeChat.app"
+    (shadow_app / "Contents" / "MacOS").mkdir(parents=True)
+    (shadow_app / "Contents" / "MacOS" / "WeChat").write_text("#!/bin/sh\n", encoding="utf-8")
+    shadow_home = work_root / "shadow-home"
+    output_keys = tmp_path / "private" / "keys.json"
+
+    captured_cmds = []
+
+    def fake_lldb_run(cmd, **_kwargs):
+        captured_cmds.append(cmd)
+        # Verify generated hook script compiles and covers all 4 CommonCrypto hooks
+        import_arg = next(a for a in cmd if a.startswith("command script import "))
+        script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
+        source_code = script_path.read_text(encoding="utf-8")
+        compile(source_code, str(script_path), "exec")
+        assert "bp_pbkdf_callback" in source_code
+        assert "bp_crypt_callback" in source_code
+        assert "bp_mode_callback" in source_code
+
+        # Simulate LLDB capturing only the 32-byte passphrase when 1 shard opens
+        capture_line = next(
+            ln for ln in source_code.splitlines() if ln.startswith("output_path = Path(")
+        )
+        staged_path = Path(json.loads(capture_line.removeprefix("output_path = Path(")[:-1]))
+        staged_path.write_text(
+            json.dumps({"passphrase_hex": passphrase.hex(), "keys": {}}),
+            encoding="utf-8",
+        )
+        return MagicMock(returncode=0)
+
+    # Patch subprocess.run selectively: let cp -cR run normally, intercept lldb
+    real_run = subprocess.run
+
+    def selective_run(cmd, **kwargs):
+        if cmd and cmd[0] == "lldb":
+            return fake_lldb_run(cmd, **kwargs)
+        return real_run(cmd, **kwargs)
+
+    with (
+        patch.object(bootstrap, "prepare_shadow_app", return_value=shadow_app),
+        patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=selective_run),
+    ):
+        result = bootstrap.run_shadow_passphrase_capture(
+            account_dir,
+            output_keys_file=output_keys,
+            shadow_home=shadow_home,
+        )
+
+    assert not shadow_home.exists()
+    assert result["passphrase_captured"] is True
+    assert result["derived_count"] == 4
+    assert result["skipped_count"] == 0
+    assert result["verified_dbs"] == sorted(expected_keys.keys())
+    assert passphrase.hex() not in json.dumps(result)
+
+    saved = json.loads(output_keys.read_text(encoding="utf-8"))
+    assert output_keys.stat().st_mode & 0o777 == 0o600
+    assert saved == {rel: {"enc_key": k.hex()} for rel, k in expected_keys.items()}
+
+    joined_cmd = " ".join(captured_cmds[0])
+    for sym in (
+        "CCKeyDerivationPBKDF",
+        "CCCrypt",
+        "CCCryptorCreate",
+        "CCCryptorCreateWithMode",
+    ):
+        assert sym in joined_cmd
+
+    # Per-DB key fallback (no passphrase captured, e.g. CCCryptorCreateWithMode only)
+    per_db_out = tmp_path / "private" / "per_db_keys.json"
+    with (
+        patch.object(bootstrap, "prepare_shadow_app", return_value=shadow_app),
+        patch.object(
+            bootstrap,
+            "_capture_shadow_lldb",
+            return_value={
+                "passphrase": None,
+                "keys": {
+                    "contact/contact.db": expected_keys["contact/contact.db"].hex(),
+                    "session/session.db": "00" * 32,  # invalid HMAC rejected
+                },
+            },
+        ),
+    ):
+        per_db_res = bootstrap.run_shadow_passphrase_capture(
+            account_dir,
+            output_keys_file=per_db_out,
+            shadow_home=shadow_home,
+        )
+    assert not shadow_home.exists()
+    assert per_db_res == {
+        "passphrase_captured": False,
+        "captured_count": 1,
+        "derived_count": 0,
+        "verified_dbs": ["contact/contact.db"],
+        "skipped_count": 3,
+    }
+    assert per_db_out.stat().st_mode & 0o777 == 0o600
+
+    # Even when LLDB raises, shadow_home must be cleaned up unconditionally in finally
+    with (
+        patch.object(bootstrap, "prepare_shadow_app", return_value=shadow_app),
+        patch.object(bootstrap, "_capture_shadow_lldb", side_effect=RuntimeError("lldb boom")),
+    ):
+        with pytest.raises(RuntimeError, match="lldb boom"):
+            bootstrap.run_shadow_passphrase_capture(
+                account_dir,
+                output_keys_file=output_keys,
+                shadow_home=shadow_home,
+            )
+    assert not shadow_home.exists()
+
+
+def _make_reg(val: int, valid: bool = True):
+    reg = MagicMock()
+    reg.IsValid.return_value = valid
+    reg.GetValueAsUnsigned.return_value = val
+    return reg
+
+
+def test_lldb_mode_and_pbkdf_register_extractors(synthetic_passphrase_storage):
+    _account_dir, db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+
+    # 1. get_mode_key_registers ARM64 (x5, x6)
+    arm_mode_regs = {"x5": _make_reg(0x11000000), "x6": _make_reg(32)}
+    arm_mode_frame = MagicMock()
+    arm_mode_frame.FindRegister.side_effect = lambda n: arm_mode_regs.get(n)
+    assert get_mode_key_registers(arm_mode_frame) == (0x11000000, 32)
+
+    # 2. get_mode_key_registers x86_64 (r9 + stack [rsp+8], plus fallback 32)
+    x86_stack_regs = {"r9": _make_reg(0x22000000), "rsp": _make_reg(0x7FFF0000)}
+    x86_stack_frame = MagicMock()
+    x86_stack_frame.FindRegister.side_effect = lambda n: x86_stack_regs.get(n)
+    x86_stack_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.return_value = (
+        struct.pack("<Q", 16)
+    )
+    assert get_mode_key_registers(x86_stack_frame) == (0x22000000, 16)
+
+    x86_fallback_regs = {"r9": _make_reg(0x33000000)}
+    x86_fallback_frame = MagicMock()
+    x86_fallback_frame.FindRegister.side_effect = lambda n: x86_fallback_regs.get(n)
+    assert get_mode_key_registers(x86_fallback_frame) == (0x33000000, 32)
+
+    empty_frame = MagicMock()
+    empty_frame.FindRegister.return_value = None
+    assert get_mode_key_registers(empty_frame) == (None, None)
+
+    # 3. get_pbkdf_passphrase_registers ARM64 (x1..x4) and x86_64 (rsi, rdx, rcx, r8)
+    arm_pbkdf_regs = {
+        "x1": _make_reg(0x40001000),
+        "x2": _make_reg(32),
+        "x3": _make_reg(0x40002000),
+        "x4": _make_reg(16),
+    }
+    arm_pbkdf_frame = MagicMock()
+    arm_pbkdf_frame.FindRegister.side_effect = lambda n: arm_pbkdf_regs.get(n)
+    assert get_pbkdf_passphrase_registers(arm_pbkdf_frame) == (0x40001000, 32, 0x40002000, 16)
+
+    x86_pbkdf_regs = {
+        "rsi": _make_reg(0x50001000),
+        "rdx": _make_reg(32),
+        "rcx": _make_reg(0x50002000),
+        "r8": _make_reg(16),
+    }
+    x86_pbkdf_frame = MagicMock()
+    x86_pbkdf_frame.FindRegister.side_effect = lambda n: x86_pbkdf_regs.get(n)
+    assert get_pbkdf_passphrase_registers(x86_pbkdf_frame) == (0x50001000, 32, 0x50002000, 16)
+    assert get_pbkdf_passphrase_registers(empty_frame) == (None, None, None, None)
+
+    # 4. grab_mode_key_from_frame end-to-end with mocked lldb module
+    contact_key = expected_keys["contact/contact.db"]
+    contact_p1 = (db_dir / "contact" / "contact.db").read_bytes()[:PAGE_SZ]
+    arm_mode_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.return_value = (
+        contact_key
+    )
+    fake_lldb = SimpleNamespace(SBError=lambda: SimpleNamespace(Success=lambda: True))
+    state = {"target_dbs": {"contact/contact.db": contact_p1}}
+    with patch.dict(sys.modules, {"lldb": fake_lldb}):
+        assert grab_mode_key_from_frame(arm_mode_frame, state) is True
+    assert state["discovered"] == {"contact/contact.db": contact_key.hex()}
+    assert state["complete"] is True
+
+    # 5. _capture_lldb_keys registers CCCryptorCreateWithMode alongside CCCrypt & CCCryptorCreate
+    captured_lldb_script = []
+
+    def inspect_lldb_run(cmd, **_kwargs):
+        import_arg = next(a for a in cmd if a.startswith("command script import "))
+        script_path = Path(import_arg.removeprefix("command script import "))
+        script_text = script_path.read_text(encoding="utf-8")
+        compile(script_text, str(script_path), "exec")
+        captured_lldb_script.append(script_text)
+        return MagicMock(returncode=0)
+
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=inspect_lldb_run) as mock_lldb_run:
+        _capture_lldb_keys(1234, db_dir, {"contact/contact.db": contact_p1}, db_dir / "out.json", 10)
+    cmd = mock_lldb_run.call_args.args[0]
+    joined = " ".join(cmd)
+    assert "breakpoint set -n CCCrypt -F bp_callback" in joined
+    assert "breakpoint set -n CCCryptorCreate -F bp_callback" in joined
+    assert "breakpoint set -n CCCryptorCreateWithMode -F bp_mode_callback" in joined
+    assert "bp_mode_callback" in captured_lldb_script[0]
