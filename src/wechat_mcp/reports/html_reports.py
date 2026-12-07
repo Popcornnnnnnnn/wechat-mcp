@@ -20,6 +20,7 @@ from collections import Counter
 import datetime
 import html
 import json
+import math
 from pathlib import PurePosixPath
 import re
 import statistics
@@ -27,6 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from wechat_mcp.db.favorites import FAV_TYPE_NAMES
+from wechat_mcp.reports.evidence import _parse_optional_bool
 
 SESSION_GAP_SECONDS = 6 * 3600
 
@@ -111,7 +113,7 @@ def _sanitize_urls_in_obj(obj: Any) -> Any:
             else:
                 out[k] = _sanitize_urls_in_obj(v)
         return out
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
         return [_sanitize_urls_in_obj(item) for item in obj]
     return obj
 
@@ -129,11 +131,49 @@ def _safe_json_for_script(data: Any) -> str:
     return re.sub(r"<(?=script\b)", r"\\u003c", escaped, flags=re.IGNORECASE)
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return int(val)
+    try:
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _is_text_msg_type(msg_type: Any) -> bool:
+    if msg_type is None or msg_type == "":
+        return True
+    if isinstance(msg_type, bool):
+        return False
+    if isinstance(msg_type, int):
+        return msg_type == 1
+    raw = str(msg_type).strip().lower()
+    return raw in ("1", "text", "txt", "文本")
+
+
+def _normalize_tags(raw_tags: Any, default: Optional[Sequence[str]] = None) -> List[str]:
+    if raw_tags is None:
+        return [str(t).strip() for t in (default or ()) if str(t).strip()]
+    if isinstance(raw_tags, str):
+        t = raw_tags.strip()
+        return [t] if t else []
+    if isinstance(raw_tags, Iterable) and not isinstance(raw_tags, (bytes, bytearray, dict)):
+        return [str(t).strip() for t in raw_tags if str(t).strip()]
+    return []
+
+
 def _parse_ts(value: Any) -> int:
-    if value is None or value == "":
+    if value is None or value == "" or isinstance(value, bool):
         return 0
     if isinstance(value, (int, float)):
-        ts = int(value)
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        try:
+            ts = int(value)
+        except (OverflowError, ValueError):
+            return 0
         return ts // 1000 if ts > 10_000_000_000 else ts
     s = str(value).strip()
     if s.isdigit():
@@ -142,17 +182,26 @@ def _parse_ts(value: Any) -> int:
     try:
         dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
         return int(dt.timestamp())
-    except ValueError:
+    except (ValueError, OverflowError):
         return 0
+
+
+def _safe_dt_utc(ts: int) -> Optional[datetime.datetime]:
+    if ts <= 0:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _fmt_ts_utc(ts: int, fmt: str = "%Y-%m-%d %H:%M") -> str:
     if ts <= 0:
         return "—"
-    try:
-        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(fmt)
-    except (OverflowError, OSError, ValueError):
+    dt = _safe_dt_utc(ts)
+    if dt is None:
         return str(ts)
+    return dt.strftime(fmt)
 
 
 def _fmt_duration(seconds: Optional[float]) -> str:
@@ -192,8 +241,9 @@ def _msg_id_label(msg: Dict[str, Any], fallback_idx: int) -> str:
 
 
 def _is_self_message(msg: Dict[str, Any], self_label: str = "Me") -> bool:
-    if msg.get("is_sender") is not None:
-        return bool(msg["is_sender"])
+    parsed_flag = _parse_optional_bool(msg.get("is_sender"))
+    if parsed_flag is not None:
+        return parsed_flag
     self_tokens = {self_label.strip().casefold(), "me", "self", "我", "owner"}
     for key in ("sender", "sender_name", "author"):
         val = str(msg.get(key) or "").strip().casefold()
@@ -220,7 +270,7 @@ def _render_kpi_strip(kpis: Sequence[Tuple[str, Any, str]]) -> str:
 
 
 def _render_sparkline_svg(hourly_counts: Sequence[int], *, title: str = "Hourly Activity") -> str:
-    counts = [max(0, int(c)) for c in list(hourly_counts)[:24]]
+    counts = [max(0, _safe_int(c, 0)) for c in list(hourly_counts)[:24]]
     while len(counts) < 24:
         counts.append(0)
     max_val = max(counts) or 1
@@ -624,9 +674,9 @@ def _normalize_hourly_counts(digest_data: Dict[str, Any]) -> List[int]:
         for cit in sess.get("citations") or sess.get("quotes") or []:
             if isinstance(cit, dict):
                 ts = _parse_ts(cit.get("create_time") or cit.get("ts") or cit.get("time"))
-                if ts > 0:
-                    hr = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).hour
-                    counts[hr] += 1
+                dt = _safe_dt_utc(ts)
+                if dt is not None:
+                    counts[dt.hour] += 1
     return counts
 
 
@@ -682,12 +732,31 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
             group_count += 1
         else:
             dm_count += 1
-        msg_sum += int(s.get("message_count") or s.get("count") or 0)
+        msg_sum += _safe_int(s.get("message_count") or s.get("count"), 0)
 
     stats = data.get("stats") or data.get("kpis") or data.get("metrics") or {}
-    total_messages = int(stats.get("total_messages") or msg_sum)
-    active_chats = int(stats.get("active_chats") or len(sessions))
-    unreplied_count = int(stats.get("unreplied_count") or stats.get("open_loops_count") or len(open_loops))
+    if not isinstance(stats, dict):
+        stats = {}
+    total_messages = (
+        _safe_int(stats["total_messages"], msg_sum)
+        if stats.get("total_messages") is not None
+        else msg_sum
+    )
+    active_chats = (
+        _safe_int(stats["active_chats"], len(sessions))
+        if stats.get("active_chats") is not None
+        else len(sessions)
+    )
+    unreplied_raw = (
+        stats.get("unreplied_count")
+        if stats.get("unreplied_count") is not None
+        else stats.get("open_loops_count")
+    )
+    unreplied_count = (
+        _safe_int(unreplied_raw, len(open_loops))
+        if unreplied_raw is not None
+        else len(open_loops)
+    )
 
     kpis = [
         ("Messages", total_messages, f"Date: {date_label}" if date_label and date_label != "—" else ""),
@@ -756,7 +825,7 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
     for s in sessions:
         name = s.get("display_name") or s.get("name") or s.get("title") or s.get("session") or "Chat"
         chat_kind = s["_chat_kind"]
-        cnt = int(s.get("message_count") or s.get("count") or 0)
+        cnt = _safe_int(s.get("message_count") or s.get("count"), 0)
         summary = s.get("summary") or ""
         bullets = s.get("highlights") or s.get("bullets") or s.get("key_points") or []
         cits = s.get("citations") or s.get("quotes") or s.get("evidence") or []
@@ -832,7 +901,7 @@ def _fav_type_label(item: Dict[str, Any]) -> str:
         return str(item["type_name"]).strip()
     raw_type = item.get("type")
     if isinstance(raw_type, int) or (isinstance(raw_type, str) and raw_type.strip().isdigit()):
-        return FAV_TYPE_NAMES.get(int(raw_type), f"type_{raw_type}")
+        return FAV_TYPE_NAMES.get(_safe_int(raw_type), f"type_{raw_type}")
     return str(raw_type or "other").strip()
 
 
@@ -853,14 +922,12 @@ def render_favorites_html(items: Sequence[Dict[str, Any]], *, title: str = "WeCh
             source_counts[src] += 1
         if it.get("starred"):
             starred_count += 1
-        for tg in it.get("tags") or []:
-            tg_str = str(tg).strip()
-            if tg_str:
-                tag_counts[tg_str] += 1
+        for tg_str in _normalize_tags(it.get("tags")):
+            tag_counts[tg_str] += 1
         ts = _parse_ts(it.get("update_time") or it.get("create_time") or it.get("ts"))
-        if ts > 0:
-            month_key = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m")
-            monthly_counts[month_key] += 1
+        dt = _safe_dt_utc(ts)
+        if dt is not None:
+            monthly_counts[dt.strftime("%Y-%m")] += 1
 
     kpis = [
         ("Total Favorites", len(clean_items), "Indexed items"),
@@ -923,7 +990,7 @@ def render_favorites_html(items: Sequence[Dict[str, Any]], *, title: str = "WeCh
         tname = _fav_type_label(it)
         src = str(it.get("source") or "").strip()
         from_name = str(it.get("from_name") or it.get("from_user") or "").strip()
-        tags = [str(tg).strip() for tg in (it.get("tags") or []) if str(tg).strip()]
+        tags = _normalize_tags(it.get("tags"))
         ts = _parse_ts(it.get("update_time") or it.get("create_time") or it.get("ts"))
         date_str = _fmt_ts_utc(ts, "%Y-%m-%d %H:%M")
         raw_url = it.get("url") or ""
@@ -983,8 +1050,7 @@ def render_favorites_html(items: Sequence[Dict[str, Any]], *, title: str = "WeCh
 def _extract_terms(messages: Sequence[Dict[str, Any]], top_n: int = 20) -> List[Dict[str, Any]]:
     counts: Counter[str] = Counter()
     for msg in messages:
-        msg_type = msg.get("type")
-        if msg_type is not None and int(msg_type) != 1:
+        if not _is_text_msg_type(msg.get("type")):
             continue
         text = _extract_msg_text(msg).strip()
         if not text or text.startswith("<"):
@@ -1004,13 +1070,6 @@ def _extract_terms(messages: Sequence[Dict[str, Any]], top_n: int = 20) -> List[
     return [{"term": term, "count": cnt} for term, cnt in counts.most_common(top_n)]
 
 
-def _safe_int(val: Any, default: int = 0) -> int:
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
-
-
 def compute_portrait_metrics(
     contact_name: str,
     messages: Sequence[Dict[str, Any]],
@@ -1024,7 +1083,7 @@ def compute_portrait_metrics(
             continue
         ts = _parse_ts(raw.get("create_time") or raw.get("ts") or raw.get("time"))
         sort_seq = _safe_int(raw.get("sort_seq"), 0)
-        local_id = int(raw.get("local_id") or 0) if str(raw.get("local_id") or "").isdigit() else 0
+        local_id = _safe_int(raw.get("local_id"), 0)
         indexed.append(((ts, sort_seq, local_id, idx), dict(raw)))
     indexed.sort(key=lambda pair: pair[0])
 
@@ -1059,14 +1118,15 @@ def compute_portrait_metrics(
             contact_count += 1
             contact_chars += len(text)
 
-        if ts > 0:
-            dt = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+        dt = _safe_dt_utc(ts)
+        if dt is not None:
             heatmap[dt.weekday()][dt.hour] += 1
             mkey = dt.strftime("%Y-%m")
             bucket = monthly_counts.setdefault(mkey, {"total": 0, "self": 0, "contact": 0})
             bucket["total"] += 1
             bucket["self" if is_self else "contact"] += 1
 
+        if ts > 0:
             if prev_ts is None or (ts - prev_ts) > SESSION_GAP_SECONDS:
                 if is_self:
                     self_initiations += 1
@@ -1288,21 +1348,28 @@ def extract_style_profile(
                 for k in ("sender", "sender_name", "sender_wxid", "author")
                 if str(m.get(k) or "").strip()
             }
-            if (sender_vals & alias_norm) or (include_is_sender and m.get("is_sender")):
+            flag = _parse_optional_bool(m.get("is_sender"))
+            if flag is False:
+                if (sender_vals & alias_norm) and not include_is_sender:
+                    selected.append(m)
+            elif (sender_vals & alias_norm) or (include_is_sender and flag is True):
                 selected.append(m)
     else:
-        has_is_sender_markers = any("is_sender" in m and m["is_sender"] is not None for m in raw_dicts)
-        self_marked = [
-            m for m in raw_dicts
-            if m.get("is_sender")
-            or str(m.get("sender") or "").strip().casefold() in {"me", "self", "我"}
-        ]
+        has_is_sender_markers = any(
+            _parse_optional_bool(m.get("is_sender")) is not None for m in raw_dicts
+        )
+        self_marked = []
+        for m in raw_dicts:
+            flag = _parse_optional_bool(m.get("is_sender"))
+            if flag is True:
+                self_marked.append(m)
+            elif flag is None and str(m.get("sender") or "").strip().casefold() in {"me", "self", "我"}:
+                self_marked.append(m)
         selected = self_marked if (self_marked or has_is_sender_markers) else raw_dicts
 
     text_msgs: List[Tuple[int, str, str]] = []
     for m in selected:
-        msg_type = m.get("type")
-        if msg_type is not None and int(msg_type) != 1:
+        if not _is_text_msg_type(m.get("type")):
             continue
         body = _extract_msg_text(m).strip()
         if not body or body.startswith("<"):

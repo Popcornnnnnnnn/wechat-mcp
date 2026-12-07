@@ -24,21 +24,23 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
-from wechat_mcp.private_files import private_output
+from wechat_mcp.private_files import _make_private_directory, private_output
 from wechat_mcp.reports.html_reports import (
     _esc,
     _extract_msg_text,
     _fmt_ts_utc,
     _is_self_message,
     _msg_id_label,
+    _normalize_tags,
     _parse_ts,
+    _safe_dt_utc,
     _safe_int,
     _safe_url,
     _wrap_html_document,
 )
 
 _UNSAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f/\\:*?\"<>|]+")
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _ALLOWED_AUDIO_EXTS = frozenset({".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 _MAX_MEDIA_COPY_BYTES = 100 * 1024 * 1024
@@ -78,6 +80,9 @@ def _safe_relative_audio_path(raw_path: Any) -> str:
     """Allow only safe relative audio file paths (no traversal, absolute paths, or URIs)."""
     raw = str(raw_path or "").strip()
     if not raw or "\x00" in raw or "\\" in raw:
+        return ""
+    lowered = raw.lower()
+    if "%2e" in lowered or "%2f" in lowered or "%5c" in lowered:
         return ""
     if raw.startswith(("/", "~", "//")) or ":" in raw:
         return ""
@@ -188,8 +193,7 @@ def _sort_messages_chronologically(messages: Sequence[Dict[str, Any]]) -> List[D
             continue
         ts = _parse_ts(raw.get("create_time") or raw.get("ts") or raw.get("time"))
         sort_seq = _safe_int(raw.get("sort_seq"), 0)
-        lid_raw = str(raw.get("local_id") or "")
-        lid = int(lid_raw) if lid_raw.isdigit() else 0
+        lid = _safe_int(raw.get("local_id"), 0)
         indexed.append(((ts, sort_seq, lid, idx), dict(raw)))
     indexed.sort(key=lambda pair: pair[0])
     return [pair[1] for pair in indexed]
@@ -241,13 +245,13 @@ def export_obsidian_markdown(
     messages: Sequence[Dict[str, Any]],
     output_dir: Path | str,
     *,
-    tags: Optional[Sequence[str]] = None,
+    tags: Optional[Sequence[str] | str] = None,
     copy_media: bool = False,
     session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export a WeChat session to an Obsidian Markdown note with YAML frontmatter and callouts."""
     out_dir = Path(output_dir)
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _make_private_directory(out_dir, None)
     out_dir_resolved = out_dir.resolve()
 
     safe_stem = _safe_filename_stem(session_name, fallback="wechat-session")
@@ -261,11 +265,7 @@ def export_obsidian_markdown(
         or next((m.get("session") for m in sorted_msgs if m.get("session")), None)
         or session_name
     )
-    tags_list = [
-        str(t).strip()
-        for t in (tags if tags is not None else ["wechat"])
-        if str(t).strip()
-    ]
+    tags_list = _normalize_tags(tags, default=["wechat"])
     exported_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     lines: List[str] = [
@@ -287,11 +287,8 @@ def export_obsidian_markdown(
     grouped: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
     for idx, msg in enumerate(sorted_msgs, start=1):
         ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
-        date_key = (
-            datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
-            if ts > 0
-            else "undated"
-        )
+        dt = _safe_dt_utc(ts)
+        date_key = dt.strftime("%Y-%m-%d") if dt is not None else "undated"
         grouped.setdefault(date_key, []).append((idx, msg))
 
     copied_media: List[str] = []
@@ -302,11 +299,8 @@ def export_obsidian_markdown(
         lines.append("")
         for idx, msg in entries:
             ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
-            hm = (
-                datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%H:%M:%S")
-                if ts > 0
-                else (str(msg.get("time") or "--:--"))
-            )
+            dt = _safe_dt_utc(ts)
+            hm = dt.strftime("%H:%M:%S") if dt is not None else (str(msg.get("time") or "--:--"))
             speaker_raw = str(msg.get("sender") or msg.get("sender_name") or msg.get("sender_wxid") or "Unknown")
             speaker_link = f"[[{_safe_wikilink_label(speaker_raw)}]]"
             parsed = _parse_rich_content(msg)
@@ -542,7 +536,12 @@ def export_jsonl(messages: Sequence[Dict[str, Any]], output_path: Path | str) ->
     with private_output(out_path, "w") as out:
         for msg in messages:
             record = dict(msg) if isinstance(msg, dict) else {"value": msg}
-            out.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+            line = (
+                json.dumps(record, ensure_ascii=False, default=str)
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029")
+            )
+            out.write(line + "\n")
     return out_path
 
 
@@ -557,8 +556,7 @@ def sanitize_csv_cell(value: Any) -> str:
     if not text:
         return ""
     if (
-        text.startswith(_CSV_FORMULA_PREFIXES)
-        or text.lstrip(" \n").startswith(_CSV_FORMULA_PREFIXES)
+        text.lstrip(" \u00a0\v\f").startswith(_CSV_FORMULA_PREFIXES)
         or text.lstrip().startswith(_CSV_FORMULA_PREFIXES)
     ):
         return f"'{text}"

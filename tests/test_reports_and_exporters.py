@@ -34,6 +34,7 @@ from wechat_mcp.reports import (
     render_favorites_html,
     render_portrait_html,
 )
+from wechat_mcp.reports.exporters import sanitize_csv_cell
 from wechat_mcp.reports.html_reports import _safe_url
 
 
@@ -539,4 +540,216 @@ def test_obsidian_merged_forward_xml_symlink_skip_and_dotdot_fallback(tmp_path: 
     assert "<details class=\"merged-forward\">" in t_html
     assert "<script>test</script>" not in t_html
     assert "data:audio/wav" not in t_html
+
+
+def test_evidence_validator_timestamps_explicit_is_sender_and_cross_session_ids():
+    msgs = [
+        {
+            "msg_id": 0,
+            "session": "wxid_alice",
+            "local_id": 10,
+            "server_id": 500,
+            "create_time": 1710000000,
+            "time": "2024-03-09 16:00:00",
+            "sender": "Me",  # Contact display name happens to collide with 'Me'
+            "sender_wxid": "wxid_alice",
+            "is_sender": False,
+            "content": "Approve the budget.",
+        },
+        {
+            "session": "wxid_bob",
+            "local_id": 500,  # Collides numerically with Alice's server_id=500
+            "server_id": 900,
+            "create_time": 1710000600,
+            "sender": "我",
+            "sender_wxid": "wxid_bob",
+            "is_sender": "false",
+            "content": "Deploy on Monday.",
+        },
+    ]
+
+    validator = EvidenceValidator(msgs, owner_aliases=["OwnerSelf"], self_wxid="wxid_self")
+
+    # 1. Valid citation with msg_id=0 and matching timestamps passes
+    ok_res = validator.validate_claims(
+        [
+            {
+                "claim": "Contact approved budget.",
+                "citations": [
+                    {
+                        "msg_id": 0,
+                        "speaker": "Me",
+                        "quote": "Approve the budget.",
+                        "create_time": 1710000001,  # within 1s tolerance
+                        "time": "2024-03-09 16:00",  # prefix match
+                    }
+                ],
+            }
+        ]
+    )
+    assert ok_res["valid"] is True
+
+    # 2. Forged numeric create_time and forged time string are rejected (timestamp_mismatch)
+    bad_num_ts = validator.validate_claims(
+        [
+            {
+                "claim": "Forged epoch",
+                "citations": [
+                    {
+                        "msg_id": "500",
+                        "speaker": "Me",
+                        "quote": "Approve the budget.",
+                        "create_time": 1710009999,
+                    }
+                ],
+            }
+        ]
+    )
+    assert bad_num_ts["valid"] is False
+    assert bad_num_ts["rejected_citations"][0]["reason"] == "timestamp_mismatch"
+
+    bad_str_ts = validator.validate_claims(
+        [
+            {
+                "claim": "Forged string time",
+                "citations": [
+                    {
+                        "msg_id": "500",
+                        "speaker": "Me",
+                        "quote": "Approve the budget.",
+                        "time": "2024-03-09 19:00:00",
+                    }
+                ],
+            }
+        ]
+    )
+    assert bad_str_ts["valid"] is False
+    assert bad_str_ts["rejected_citations"][0]["reason"] == "timestamp_mismatch"
+
+    # 3. Explicit is_sender=False / "false" contact named "Me" or "我" cannot be claimed as self/owner
+    spoof_me = validator.validate_claims(
+        [
+            {
+                "claim": "Owner approved",
+                "citations": [{"msg_id": "500", "speaker": "OwnerSelf", "quote": "Approve the budget."}],
+            },
+            {
+                "claim": "Self approved",
+                "citations": [{"msg_id": "500", "speaker": "self", "quote": "Approve the budget."}],
+            },
+        ]
+    )
+    assert spoof_me["valid"] is False
+    assert [rc["reason"] for rc in spoof_me["rejected_citations"]] == [
+        "speaker_mismatch",
+        "speaker_mismatch",
+    ]
+
+    spoof_cn = validator.validate_claims(
+        [
+            {
+                "claim": "Owner deployed",
+                "citations": [{"msg_id": "900", "speaker": "self", "quote": "Deploy on Monday."}],
+            }
+        ]
+    )
+    assert spoof_cn["valid"] is False
+    assert spoof_cn["rejected_citations"][0]["reason"] == "speaker_mismatch"
+
+    # 4. Combined buckets & session hint disambiguate server_id=500 vs local_id=500
+    bob_local = validator.validate_claims(
+        [
+            {
+                "claim": "Bob said deploy on Monday.",
+                "citations": [
+                    {
+                        "msg_id": "500",
+                        "session": "wxid_bob",
+                        "speaker": "wxid_bob",
+                        "quote": "Deploy on Monday.",
+                    }
+                ],
+            }
+        ]
+    )
+    assert bob_local["valid"] is True
+
+    wrong_sess = validator.validate_claims(
+        [
+            {
+                "claim": "Wrong session hint",
+                "citations": [
+                    {
+                        "msg_id": "wxid_bob:500",
+                        "session": "wxid_alice",
+                        "speaker": "wxid_bob",
+                        "quote": "Deploy on Monday.",
+                    }
+                ],
+            }
+        ]
+    )
+    assert wrong_sess["valid"] is False
+    assert wrong_sess["rejected_citations"][0]["reason"] == "session_mismatch"
+
+
+def test_csv_newline_sanitization_jsonl_line_separators_and_string_type_resilience(tmp_path: Path):
+    # P1 #3: standalone \n and leading-space + \n payloads neutralized
+    assert sanitize_csv_cell("\nfoo") == "'\nfoo"
+    assert sanitize_csv_cell(" \nfoo") == "' \nfoo"
+    assert sanitize_csv_cell(" \t=1") == "' \t=1"
+    assert sanitize_csv_cell("normal") == "normal"
+
+    # P2 #5: \u2028 / \u2029 escaped in JSONL so splitlines() preserves 1 record per line
+    msgs = [
+        {
+            "session": "wxid_alice",
+            "local_id": 1,
+            "create_time": 1710000000,
+            "sender": "Alice",
+            "is_sender": False,
+            "type": "text",
+            "content": "LineA\u2028LineB\u2029End deployment checklist",
+        },
+        {
+            "session": "wxid_alice",
+            "local_id": 2,
+            "create_time": 1710000060,
+            "sender": "Me",
+            "is_sender": True,
+            "type": "text",
+            "content": "Ack deployment checklist!",
+        },
+    ]
+    jsonl_path = export_jsonl(msgs, tmp_path / "unicode_sep.jsonl")
+    raw_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(raw_lines) == 2
+    assert json.loads(raw_lines[0])["content"] == "LineA\u2028LineB\u2029End deployment checklist"
+
+    # String "type": "text" works in portrait, style distillation, and string tags in favorites/obsidian
+    portrait_html = render_portrait_html("Alice", msgs)
+    assert "deployment" in portrait_html.lower()
+    style = extract_style_profile(msgs, owner_aliases=["Me"])
+    assert style["message_count"] == 1
+
+    fav_html = render_favorites_html(
+        [{"local_id": 1, "type": "text", "title": "Note", "tags": "single_tag", "update_time": 999999999999999}]
+    )
+    assert "#single_tag" in fav_html
+
+    # Obsidian nested 0o700 dir, string tag handling, and %2e audio rejection
+    nested_vault = tmp_path / "deep" / "vault"
+    obs_res = export_obsidian_markdown("Session", msgs, nested_vault, tags="ops")
+    assert obs_res["tags"] == ["ops"]
+    assert stat.S_IMODE((tmp_path / "deep").stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_vault.stat().st_mode) == 0o700
+
+    tr_path = export_offline_html_transcript(
+        "Session",
+        msgs,
+        tmp_path / "audio_check.html",
+        audio_map={"1": "audio/%2e%2e/secret.wav"},
+    )
+    assert "%2e" not in tr_path.read_text(encoding="utf-8").lower()
+
 
