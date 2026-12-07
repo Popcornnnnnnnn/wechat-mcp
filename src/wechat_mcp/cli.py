@@ -28,10 +28,12 @@ import click
 
 from wechat_mcp import __version__
 from wechat_mcp.config import (
+    Config,
     WeChatConfigError,
     configured_decrypted_dir,
     discover_accounts,
     load_config,
+    load_send_config_fallback,
 )
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
@@ -73,6 +75,37 @@ def _resolve_config_path(ctx: click.Context, local_config: str | None) -> str | 
     if ctx and ctx.obj and ctx.obj.get("config_file"):
         return ctx.obj.get("config_file")
     return None
+
+
+def _load_cli_config_strict(
+    config_file: Optional[str],
+    *,
+    db_dir: Optional[str] = None,
+    allow_snapshot_fallback: bool = False,
+) -> tuple[Optional[Config], Optional[Path]]:
+    """Load config strictly, allowing fallback ONLY when local WeChat accounts are absent."""
+    try:
+        fallback_cfg = load_send_config_fallback(
+            config_file=config_file,
+            require_explicit=config_file is not None,
+        )
+    except WeChatConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    try:
+        cfg = load_config(config_file=config_file, db_dir=db_dir)
+        return cfg, None
+    except WeChatConfigError as exc:
+        err_msg = str(exc)
+        snapshot_dir = configured_decrypted_dir(config_file) if allow_snapshot_fallback else None
+        has_snapshot = snapshot_dir is not None and snapshot_dir.is_dir()
+        if "No WeChat accounts found" in err_msg:
+            return fallback_cfg, (snapshot_dir if has_snapshot else None)
+        if allow_snapshot_fallback and has_snapshot:
+            return fallback_cfg, snapshot_dir
+        raise click.ClickException(err_msg) from exc
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 @main.command()
@@ -333,19 +366,19 @@ def mcp(
         )
     else:
         config_file = _resolve_config_path(ctx, config)
-        cfg = None
-        snapshot_dir = None
-        try:
-            cfg = load_config(config_file=config_file, db_dir=db_dir)
-        except WeChatConfigError as e:
-            snapshot_dir = configured_decrypted_dir(config_file)
-            logger.debug("Config load note: %s", e)
-        except Exception as e:
-            logger.debug("Config load note: %s", e)
+        cfg, snapshot_dir = _load_cli_config_strict(
+            config_file,
+            db_dir=db_dir,
+            allow_snapshot_fallback=True,
+        )
 
         if snapshot_dir is not None and snapshot_dir.is_dir():
             logger.info("Using configured decrypted history because the WeChat source is unavailable")
-            server = create_mcp_server(reader=HistoryReader(snapshot_dir), core_only=core_only)
+            server = create_mcp_server(
+                cfg,
+                reader=HistoryReader(snapshot_dir),
+                core_only=core_only,
+            )
         else:
             server = create_mcp_server(cfg, core_only=core_only)
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
@@ -381,16 +414,17 @@ def send(
         IdempotencyConflictError,
         QueuePausedError,
         SendAdapterNotConfiguredError,
+        SendApprovalRequiredError,
+        SendContentBlockedError,
+        SendQuietHoursError,
+        SendQuotaExceededError,
+        SendRateLimitedError,
         SendTargetBlockedError,
         send_text,
     )
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file)
-    except Exception as e:
-        logger.debug("Config load note for send: %s", e)
+    cfg, _ = _load_cli_config_strict(config_file)
 
     try:
         result = send_text(
@@ -407,13 +441,283 @@ def send(
         SendTargetBlockedError,
         QueuePausedError,
         IdempotencyConflictError,
+        SendRateLimitedError,
+        SendQuotaExceededError,
+        SendQuietHoursError,
+        SendContentBlockedError,
+        SendApprovalRequiredError,
         ValueError,
     ) as exc:
         raise click.ClickException(str(exc)) from exc
 
     click.echo(json.dumps(result, ensure_ascii=False))
-    if result.get("status") != "ok":
+    if result.get("status") not in ("ok", "awaiting_approval", "pending"):
         raise click.ClickException("send failed: " + str(result.get("result")))
+
+
+def _resolve_send_queue_context(
+    ctx: click.Context, config: str | None, ledger: str | None
+):
+    from wechat_mcp.send import resolve_outbound_ledger_path
+
+    config_file = _resolve_config_path(ctx, config)
+    cfg, _ = _load_cli_config_strict(config_file)
+    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
+    ledger_path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
+    return cfg, ledger_path
+
+
+@main.group("send-queue")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.pass_context
+def send_queue(ctx: click.Context, ledger: str | None, config: str | None) -> None:
+    """Inspect and manage the outbound send queue, circuit breaker, and approvals."""
+    ctx.ensure_object(dict)
+    if ledger:
+        ctx.obj["send_queue_ledger"] = ledger
+    if config:
+        ctx.obj["config_file"] = config
+
+
+@send_queue.command("status")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_status(
+    ctx: click.Context, ledger: str | None, config: str | None, as_json: bool
+) -> None:
+    """Show outbound queue state, counts, quota usage, and active safety policy."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send_policy import SendSafetyPolicy
+
+    cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    try:
+        policy = SendSafetyPolicy.from_env_and_config(cfg)
+    except (ValueError, WeChatConfigError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not ledger_path.is_file():
+        payload = {
+            "exists": False,
+            "ledger_path": str(ledger_path),
+            "queue": {
+                "paused": False,
+                "paused_reason": None,
+                "consecutive_failures": 0,
+                "last_failure_at": None,
+                "last_sent_at": None,
+            },
+            "counts": {
+                "pending": 0,
+                "sending": 0,
+                "unwired": 0,
+                "sent": 0,
+                "failed": 0,
+                "awaiting_approval": 0,
+                "rejected": 0,
+                "processed": 0,
+            },
+            "quota_usage": {"minute": 0, "hour": 0, "day": 0, "last_sent_at": None},
+            "policy": policy.to_summary_dict(),
+        }
+    else:
+        out_ledger = OutboundLedger(ledger_path)
+        payload = {
+            "exists": True,
+            "ledger_path": str(ledger_path),
+            "queue": out_ledger.queue_state(),
+            "counts": out_ledger.counts(),
+            "quota_usage": out_ledger.quota_usage(),
+            "policy": policy.to_summary_dict(),
+        }
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("list")
+@click.option("--limit", type=int, default=100, show_default=True, help="Max approval rows to show")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_list(
+    ctx: click.Context, limit: int, ledger: str | None, config: str | None, as_json: bool
+) -> None:
+    """List outbound messages currently awaiting human approval."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+
+    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    if not ledger_path.is_file():
+        payload = {"approvals": [], "total": 0}
+    else:
+        rows = OutboundLedger(ledger_path).list_approvals(limit=limit)
+        payload = {"approvals": rows, "total": len(rows)}
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("approve")
+@click.argument("key")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional HTTP send adapter URL")
+@click.option("--no-send", is_flag=True, default=False, help="Mark approved as pending without calling send adapter")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_approve(
+    ctx: click.Context,
+    key: str,
+    ledger: str | None,
+    config: str | None,
+    api_url: str | None,
+    no_send: bool,
+    as_json: bool,
+) -> None:
+    """Approve an awaiting_approval request and deliver it (or queue as pending with --no-send)."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send import (
+        IdempotencyConflictError,
+        QueuePausedError,
+        SendAdapterConfig,
+        SendAdapterNotConfiguredError,
+        SendApprovalRequiredError,
+        SendContentBlockedError,
+        SendQuietHoursError,
+        SendQuotaExceededError,
+        SendRateLimitedError,
+        SendTargetBlockedError,
+        approve_and_send,
+    )
+
+    cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    if not ledger_path.is_file():
+        raise click.ClickException(f"Outbound ledger not found: {ledger_path}")
+
+    try:
+        adapter = SendAdapterConfig.from_env_and_config(config=cfg, api_url=api_url)
+    except (ValueError, WeChatConfigError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    out_ledger = OutboundLedger(ledger_path)
+    if adapter.api_url and not no_send:
+        try:
+            res = approve_and_send(
+                key,
+                config=cfg,
+                ledger=out_ledger,
+                api_url=api_url,
+            )
+        except (
+            SendAdapterNotConfiguredError,
+            SendTargetBlockedError,
+            QueuePausedError,
+            IdempotencyConflictError,
+            SendRateLimitedError,
+            SendQuotaExceededError,
+            SendQuietHoursError,
+            SendContentBlockedError,
+            SendApprovalRequiredError,
+            ValueError,
+        ) as exc:
+            raise click.ClickException(str(exc)) from exc
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2 if as_json else None))
+        if res.get("status") not in ("ok", "pending"):
+            raise click.ClickException("approved send failed: " + str(res.get("result")))
+        return
+
+    res = out_ledger.approve(key)
+    if res.get("status") == "not_found":
+        raise click.ClickException(f"Outbound request '{key}' not found")
+    if not res.get("updated") and res.get("status") != "pending":
+        raise click.ClickException(
+            f"Outbound request '{key}' is in state '{res.get('status')}', cannot approve"
+        )
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("reject")
+@click.argument("key")
+@click.option("--reason", default="", help="Optional rejection reason")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_reject(
+    ctx: click.Context,
+    key: str,
+    reason: str,
+    ledger: str | None,
+    config: str | None,
+    as_json: bool,
+) -> None:
+    """Reject an awaiting_approval or pending outbound request."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+
+    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    if not ledger_path.is_file():
+        raise click.ClickException(f"Outbound ledger not found: {ledger_path}")
+    res = OutboundLedger(ledger_path).reject(key, reason=reason)
+    if res.get("status") == "not_found":
+        raise click.ClickException(f"Outbound request '{key}' not found")
+    if not res.get("updated") and res.get("status") != "rejected":
+        raise click.ClickException(
+            f"Outbound request '{key}' is in state '{res.get('status')}', cannot reject"
+        )
+    click.echo(json.dumps(res, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("pause")
+@click.option("--reason", default=None, help="Optional pause reason")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_pause(
+    ctx: click.Context,
+    reason: str | None,
+    ledger: str | None,
+    config: str | None,
+    as_json: bool,
+) -> None:
+    """Pause the outbound send queue."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+
+    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    out_ledger = OutboundLedger(ledger_path)
+    out_ledger.set_paused(True, reason=reason)
+    qstate = out_ledger.queue_state()
+    payload = {
+        "paused": qstate["paused"],
+        "paused_reason": qstate["paused_reason"],
+        "consecutive_failures": qstate["consecutive_failures"],
+        "counts": out_ledger.counts(),
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
+
+
+@send_queue.command("resume")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_resume(
+    ctx: click.Context,
+    ledger: str | None,
+    config: str | None,
+    as_json: bool,
+) -> None:
+    """Resume the outbound send queue and clear circuit-breaker failure count."""
+    from wechat_mcp.reply.ledger import OutboundLedger
+
+    _, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    out_ledger = OutboundLedger(ledger_path)
+    out_ledger.set_paused(False)
+    qstate = out_ledger.queue_state()
+    payload = {
+        "paused": qstate["paused"],
+        "paused_reason": qstate["paused_reason"],
+        "consecutive_failures": qstate["consecutive_failures"],
+        "counts": out_ledger.counts(),
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
 
 
 def _loopback_api_host(host: str) -> str:
@@ -615,13 +919,10 @@ def reply(
         ReplyEngine,
         RuleSet,
     )
+    from wechat_mcp.send_policy import SendSafetyPolicy
 
     config_file = _resolve_config_path(ctx, config)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as e:
-        logger.debug("Config load note: %s", e)
+    cfg, _ = _load_cli_config_strict(config_file, db_dir=db_dir)
 
     target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
     if target_db_dir is None:
@@ -650,6 +951,10 @@ def reply(
     transport = CommandTransport(shlex.split(transport_cmd)) if transport_cmd else NoopTransport()
     sessions = sorted(ruleset.sessions) if (ruleset.rules and not ruleset.has_catch_all) else None
     source = ReaderPollSource(reader, self_wxid=resolved_self_wxid, sessions=sessions)
+    try:
+        policy = SendSafetyPolicy.from_env_and_config(cfg)
+    except (ValueError, WeChatConfigError) as exc:
+        raise click.ClickException(str(exc)) from exc
     engine = ReplyEngine(
         out_ledger,
         ruleset,
@@ -658,6 +963,7 @@ def reply(
         source=source,
         resolve_display_name=_resolve_display_name,
         allow_empty_self_wxid=allow_empty_self,
+        policy=policy,
     )
 
     click.echo(

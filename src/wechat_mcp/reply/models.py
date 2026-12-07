@@ -18,6 +18,8 @@ class DeliveryState(str, Enum):
     SENT = "sent"
     FAILED = "failed"
     UNWIRED = "unwired"  # queued correctly, but no real send transport is configured
+    AWAITING_APPROVAL = "awaiting_approval"
+    REJECTED = "rejected"
 
 
 @dataclass(frozen=True)

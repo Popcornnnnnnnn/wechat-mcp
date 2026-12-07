@@ -26,14 +26,20 @@ from urllib.parse import unquote
 
 from mcp.server.fastmcp import FastMCP
 
-from wechat_mcp.config import Config, load_config
+from wechat_mcp.config import (
+    Config,
+    WeChatConfigError,
+    _read_config_file_strict,
+    load_config,
+    load_send_config_fallback,
+)
 from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.media import MediaManager
 from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
-from wechat_mcp.mcp.errors import safe_error
+from wechat_mcp.mcp.errors import redact_sensitive, safe_error
 from wechat_mcp.mcp.push import install_event_push
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.send import (
@@ -41,6 +47,7 @@ from wechat_mcp.send import (
     resolve_outbound_ledger_path,
     send_text as _send_text,
 )
+from wechat_mcp.send_policy import SendSafetyPolicy
 from wechat_mcp.watcher.recall import RecallArchive
 
 logger = logging.getLogger("wechat_mcp.mcp.server")
@@ -108,7 +115,13 @@ def create_mcp_server(
 
     if reader is None and config is None:
         try:
+            _read_config_file_strict(require_explicit=False)
             config = load_config()
+        except WeChatConfigError as e:
+            if "No WeChat accounts found" in str(e):
+                config = load_send_config_fallback()
+            else:
+                raise
         except Exception as e:
             logger.warning("Could not auto-load config for HistoryReader: %s", e)
 
@@ -154,21 +167,20 @@ def create_mcp_server(
 
     ledger_cache: Dict[str, Optional[OutboundLedger]] = {"instance": outbound_ledger}
 
+    def _resolve_ledger_path() -> Optional[Path]:
+        if demo_mode:
+            if config is not None and config.runtime_dir is not None:
+                return (Path(config.runtime_dir) / "outbound.sqlite").resolve()
+            return None
+        env_override = os.environ.get("WECHAT_SEND_LEDGER")
+        if env_override:
+            return Path(env_override).expanduser().resolve()
+        return resolve_outbound_ledger_path(config=config)
+
     def _get_outbound_ledger(create: bool = False) -> Optional[OutboundLedger]:
         if ledger_cache["instance"] is not None:
             return ledger_cache["instance"]
-        env_override = None if demo_mode else os.environ.get("WECHAT_SEND_LEDGER")
-        if env_override:
-            path = Path(env_override).expanduser().resolve()
-        elif demo_mode and config is not None and config.runtime_dir is not None:
-            path = (Path(config.runtime_dir) / "outbound.sqlite").resolve()
-        elif config is not None:
-            path = resolve_outbound_ledger_path(config=config)
-        elif recall_dir is not None:
-            path = (Path(recall_dir) / "outbound.sqlite").resolve()
-        else:
-            path = None
-
+        path = _resolve_ledger_path()
         if path is None:
             return None
         if not create and not path.is_file():
@@ -201,6 +213,7 @@ def create_mcp_server(
                 or (session_db is not None and session_db.exists())
             )
             send_cfg = SendAdapterConfig() if demo_mode else SendAdapterConfig.from_env_and_config(config)
+            send_policy = SendSafetyPolicy() if demo_mode else SendSafetyPolicy.from_env_and_config(config)
             caps = ["history", "events"]
             if moments_reader.db_path.is_file():
                 caps.append("moments")
@@ -219,15 +232,30 @@ def create_mcp_server(
             ledger = _get_outbound_ledger(create=False)
             if ledger is not None:
                 counts = ledger.counts()
+                qstate = ledger.queue_state()
                 queue_info: Dict[str, Any] = {
-                    "paused": ledger.is_paused(),
+                    "paused": qstate["paused"],
+                    "paused_reason": (
+                        redact_sensitive(qstate["paused_reason"])
+                        if qstate["paused_reason"]
+                        else None
+                    ),
+                    "consecutive_failures": qstate["consecutive_failures"],
                     "pending": counts["pending"],
                     "sending": counts["sending"],
                     "sent": counts["sent"],
                     "failed": counts["failed"],
+                    "awaiting_approval": counts["awaiting_approval"],
+                    "rejected": counts["rejected"],
                 }
             else:
-                queue_info = {"paused": False, "pending": 0}
+                queue_info = {
+                    "paused": False,
+                    "paused_reason": None,
+                    "consecutive_failures": 0,
+                    "pending": 0,
+                    "awaiting_approval": 0,
+                }
 
             payload = {
                 "schema": "wechat.core.v1",
@@ -236,6 +264,7 @@ def create_mcp_server(
                 "wechat_version": "4.x",
                 "db_available": db_avail,
                 "send_scope": send_cfg.send_scope,
+                "send_policy": send_policy.to_summary_dict(),
                 "blocked_targets": list(send_cfg.blocked_targets),
                 "capabilities": caps,
                 "queue": queue_info,
@@ -783,12 +812,15 @@ def create_mcp_server(
                 error_type="DemoModeSendDisabled",
             )
         def _impl() -> dict:
+            existing_ledger = _get_outbound_ledger(create=False)
+            ledger_path = None if existing_ledger is not None else _resolve_ledger_path()
             return _send_text(
                 target=target,
                 body=body,
                 idempotency_key=idempotency_key,
                 config=config,
-                ledger=_get_outbound_ledger(create=True),
+                ledger=existing_ledger,
+                ledger_path=ledger_path,
             )
         return safe(_impl)
 
@@ -875,15 +907,22 @@ def create_mcp_server(
 
     @server.tool()
     def wechat_core_queue_control(paused: bool) -> dict:
-        """Pause/resume unclaimed Core requests; task intake keeps its state."""
+        """Pause/resume unclaimed Core requests; resuming clears circuit-breaker state."""
         def _impl() -> dict:
             ledger = _get_outbound_ledger(create=True)
             if ledger is None:
                 raise RuntimeError("Outbound ledger is unavailable")
             ledger.set_paused(paused)
+            qstate = ledger.queue_state()
             return {
                 "schema": "wechat.core.v1",
-                "paused": ledger.is_paused(),
+                "paused": qstate["paused"],
+                "paused_reason": (
+                    redact_sensitive(qstate["paused_reason"])
+                    if qstate["paused_reason"]
+                    else None
+                ),
+                "consecutive_failures": qstate["consecutive_failures"],
                 "counts": ledger.counts(),
             }
         return safe(_impl)

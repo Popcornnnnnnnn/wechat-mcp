@@ -22,18 +22,27 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
 from wechat_mcp import __version__
-from wechat_mcp.config import Config, discover_accounts, get_user_home, load_config
+from wechat_mcp.config import (
+    Config,
+    WeChatConfigError,
+    discover_accounts,
+    get_user_home,
+    load_config,
+    load_send_config_fallback,
+)
 from wechat_mcp.crypto.image_keys import derive_v2_image_keys
 from wechat_mcp.crypto.lldb_keys import find_wechat_pid
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
 from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.send import SendAdapterConfig
+from wechat_mcp.send import SendAdapterConfig, resolve_outbound_ledger_path
+from wechat_mcp.send_policy import SendSafetyPolicy
 
 _DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
 
@@ -550,23 +559,157 @@ def _check_multimodal_index(dec_dir: Path) -> Dict[str, Any]:
     )
 
 
+def _read_existing_outbound_state(ledger_path: Path) -> Optional[Dict[str, Any]]:
+    """Inspect an existing outbound ledger strictly read-only without creating files."""
+    if not ledger_path.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"{ledger_path.as_uri()}?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(queue_state);").fetchall()
+        }
+        paused = False
+        paused_reason: Optional[str] = None
+        consecutive_failures = 0
+        if "paused" in cols:
+            select_cols = ["paused"]
+            if "paused_reason" in cols:
+                select_cols.append("paused_reason")
+            if "consecutive_failures" in cols:
+                select_cols.append("consecutive_failures")
+            q_row = conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM queue_state WHERE id = 1;"
+            ).fetchone()
+            if q_row:
+                paused = bool(q_row["paused"])
+                if "paused_reason" in cols and q_row["paused_reason"]:
+                    paused_reason = redact_sensitive(str(q_row["paused_reason"]))
+                if "consecutive_failures" in cols:
+                    consecutive_failures = int(q_row["consecutive_failures"] or 0)
+        awaiting_approval = 0
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM outbound_ledger WHERE state = 'awaiting_approval';"
+        ).fetchone()
+        if row:
+            awaiting_approval = int(row["n"] or 0)
+        return {
+            "unreadable": False,
+            "paused": paused,
+            "paused_reason": paused_reason,
+            "consecutive_failures": consecutive_failures,
+            "awaiting_approval": awaiting_approval,
+        }
+    except sqlite3.Error as exc:
+        return {
+            "unreadable": True,
+            "error": redact_sensitive(str(exc)),
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
-    send_cfg = SendAdapterConfig.from_env_and_config(cfg)
+    try:
+        send_cfg = SendAdapterConfig.from_env_and_config(cfg)
+        policy = SendSafetyPolicy.from_env_and_config(cfg)
+    except (ValueError, WeChatConfigError) as exc:
+        return _make_check(
+            "outbound_send",
+            "Outbound Send Adapter",
+            "fail",
+            redact_sensitive(f"Invalid outbound send configuration: {exc}"),
+            hint="Fix WECHAT_SEND_* / WECHAT_REPLY_* environment variables or config.json send_* fields.",
+            details={"configured": False, "valid": False},
+        )
     configured = bool(send_cfg.api_url)
+    ledger_path = resolve_outbound_ledger_path(config=cfg)
+    ledger_state = _read_existing_outbound_state(ledger_path)
+
+    quotas = {
+        "min_target_interval_seconds": policy.min_target_interval_seconds,
+        "min_global_interval_seconds": policy.min_global_interval_seconds,
+        "max_per_minute": policy.max_per_minute,
+        "max_per_hour": policy.max_per_hour,
+        "max_per_day": policy.max_per_day,
+        "max_body_length": policy.max_body_length,
+        "dedupe_window_seconds": policy.dedupe_window_seconds,
+        "max_identical_targets_in_window": policy.max_identical_targets_in_window,
+    }
+    details: Dict[str, Any] = {
+        "configured": configured,
+        "send_scope": send_cfg.send_scope,
+        "token_configured": bool(send_cfg.token),
+        "require_allowlist": policy.require_allowlist,
+        "allowlist_count": len(policy.allowed_targets),
+        "allow_groups": policy.allow_groups,
+        "quotas": quotas,
+        "circuit_breaker_threshold": policy.circuit_breaker_threshold,
+        "approval_mode": policy.approval_mode,
+        "quiet_hours": policy.quiet_hours,
+        "ledger_exists": ledger_state is not None,
+    }
+    if ledger_state is not None and ledger_state.get("unreadable"):
+        details["ledger_unreadable"] = True
+        details["ledger_error"] = ledger_state.get("error")
+        return _make_check(
+            "outbound_send",
+            "Outbound Send Adapter",
+            "warn",
+            f"Outbound ledger exists but is unreadable ({ledger_state.get('error')})",
+            hint="Check file permissions and SQLite integrity of outbound.sqlite.",
+            details=details,
+        )
+
+    if ledger_state is not None:
+        details["paused"] = ledger_state["paused"]
+        details["paused_reason"] = ledger_state["paused_reason"]
+        details["consecutive_failures"] = ledger_state["consecutive_failures"]
+        details["awaiting_approval"] = ledger_state["awaiting_approval"]
+
+    if ledger_state is not None and ledger_state["paused"]:
+        reason = ledger_state["paused_reason"] or "manual pause"
+        return _make_check(
+            "outbound_send",
+            "Outbound Send Adapter",
+            "warn",
+            f"Outbound queue paused ({reason})",
+            hint="Inspect queue with `wechat-mcp send-queue status` and run `wechat-mcp send-queue resume` after fixing the adapter.",
+            details=details,
+        )
+
+    if configured and not policy.require_allowlist and not policy.allowed_targets:
+        return _make_check(
+            "outbound_send",
+            "Outbound Send Adapter",
+            "warn",
+            f"Configured ({send_cfg.send_scope}, allowlist disabled and empty)",
+            hint="Set WECHAT_SEND_REQUIRE_ALLOWLIST=1 or configure WECHAT_SEND_ALLOWED_TARGETS to restrict recipients.",
+            details=details,
+        )
+
+    if configured:
+        return _make_check(
+            "outbound_send",
+            "Outbound Send Adapter",
+            "ok",
+            (
+                f"Configured ({send_cfg.send_scope}, "
+                f"allowlist={'required' if policy.require_allowlist else 'optional'}, "
+                f"token={'yes' if send_cfg.token else 'no'})"
+            ),
+            details=details,
+        )
+
     return _make_check(
         "outbound_send",
         "Outbound Send Adapter",
-        "ok" if configured else "info",
-        (
-            f"Configured ({send_cfg.send_scope}, token={'yes' if send_cfg.token else 'no'})"
-            if configured
-            else "Not configured (read-only mode)"
-        ),
-        details={
-            "configured": configured,
-            "send_scope": send_cfg.send_scope,
-            "token_configured": bool(send_cfg.token),
-        },
+        "info",
+        "Not configured (read-only mode)",
+        details=details,
     )
 
 
@@ -659,14 +802,41 @@ def run_doctor(
         except Exception as exc:
             cfg = None
             err_msg = str(exc)
-            if explicit_cfg and "No WeChat accounts found" not in err_msg:
+            if "No WeChat accounts found" in err_msg:
+                try:
+                    cfg = load_send_config_fallback(config_file=config_file)
+                except Exception as fb_exc:
+                    cfg = None
+                    fb_msg = str(fb_exc)
+                    if (
+                        (target_cfg_path is not None or explicit_cfg)
+                        and "WECHAT_SEND_" not in fb_msg
+                        and "WECHAT_REPLY_" not in fb_msg
+                        and "ONEBOT_" not in fb_msg
+                    ):
+                        pre_checks.append(
+                            _make_check(
+                                "config_file",
+                                "Config File",
+                                "fail",
+                                redact_sensitive(f"Invalid configuration: {fb_msg}"),
+                                hint="Verify config.json fields (`db_dir`, `wxid`, `keys_file`, `decrypted_dir`, `send_*`).",
+                                details={"exists": True, "parse_ok": True, "load_ok": False},
+                            )
+                        )
+            elif (
+                (explicit_cfg or (target_cfg_path is not None and target_cfg_path.is_file()))
+                and "WECHAT_SEND_" not in err_msg
+                and "WECHAT_REPLY_" not in err_msg
+                and "ONEBOT_" not in err_msg
+            ):
                 pre_checks.append(
                     _make_check(
                         "config_file",
                         "Config File",
                         "fail",
                         redact_sensitive(f"Invalid configuration: {err_msg}"),
-                        hint="Verify config.json fields (`db_dir`, `wxid`, `keys_file`, `decrypted_dir`).",
+                        hint="Verify config.json fields (`db_dir`, `wxid`, `keys_file`, `decrypted_dir`, `send_*`).",
                         details={"exists": True, "parse_ok": True, "load_ok": False},
                     )
                 )
