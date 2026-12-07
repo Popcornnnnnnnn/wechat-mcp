@@ -36,6 +36,7 @@ from wechat_mcp.db.media_crypto import (
 
 _KVCOMM_UIN_RE = re.compile(r"^key_(-?\d+)_.*\.statistic$")
 _WXID_HASH_SUFFIX_RE = re.compile(r"^(.+)_[0-9a-fA-F]{4}$")
+_MAX_SAMPLE_BYTES = 4 * 1024 * 1024
 
 
 def verify_v2_image_aes_key(dat_bytes: bytes, aes_key: Union[str, bytes]) -> bool:
@@ -97,6 +98,7 @@ def collect_v2_dat_samples(
     wechat_base_dir: Path,
     max_samples: int = 5,
     max_scan: int = 400,
+    max_dirs: int = 200,
 ) -> List[bytes]:
     """Bounded read-only scan for local V2 DAT image files without following symlinks."""
     base = Path(wechat_base_dir)
@@ -108,7 +110,11 @@ def collect_v2_dat_samples(
 
     samples: List[bytes] = []
     scanned = 0
+    dirs_visited = 0
     for root, dirs, files in os.walk(search_root, followlinks=False):
+        dirs_visited += 1
+        if dirs_visited > max_dirs:
+            return samples
         dirs[:] = sorted(d for d in dirs if not (Path(root) / d).is_symlink())
         for name in sorted(files):
             if not name.endswith(".dat"):
@@ -121,7 +127,7 @@ def collect_v2_dat_samples(
                 continue
             try:
                 sz = fp.stat().st_size
-                if sz < 128 or sz > MAX_MEDIA_BYTES:
+                if sz < 128 or sz > _MAX_SAMPLE_BYTES:
                     continue
                 with fp.open("rb") as fh:
                     head = fh.read(len(V2_MAGIC))
@@ -250,20 +256,25 @@ def derive_v2_image_keys(
                 continue
 
             xor_key: Optional[int] = None
+            xor_key_source = "none"
             for sample in v2_samples:
                 tail_xk = _extract_v2_tail_xor(sample, key_hex16)
                 if tail_xk is not None:
                     xor_key = tail_xk
+                    xor_key_source = "tail_detected"
                     break
             if xor_key is None:
                 try:
                     xor_key = int(u) & 0xFF
+                    xor_key_source = "uin_low_byte"
                 except ValueError:
                     xor_key = None
+                    xor_key_source = "none"
 
             return {
                 "image_aes_key": key_hex16,
                 "image_xor_key": xor_key,
+                "xor_key_source": xor_key_source,
                 "source": "kvcomm_md5",
                 "verified_samples": verified,
             }

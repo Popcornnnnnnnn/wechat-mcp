@@ -108,10 +108,18 @@ def _check_full_disk_access(home: Path, cfg: Optional[Config]) -> Dict[str, Any]
             details={"platform": sys.platform},
         )
 
+    container_root = home / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+    resolved_container = container_root.expanduser().resolve()
+
     candidates: List[Path] = []
     if cfg is not None and cfg.db_dir:
-        candidates.append(cfg.db_dir)
-    candidates.append(home / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
+        db_resolved = cfg.db_dir.expanduser().resolve()
+        in_container = (
+            db_resolved == resolved_container or resolved_container in db_resolved.parents
+        )
+        if cfg.db_dir.name == "db_storage" or in_container:
+            candidates.append(cfg.db_dir)
+    candidates.append(container_root)
 
     seen: set[Path] = set()
     for target in candidates:
@@ -121,14 +129,44 @@ def _check_full_disk_access(home: Path, cfg: Optional[Config]) -> Dict[str, Any]
         try:
             if not target.exists():
                 continue
-            os.listdir(target)
-            accounts = discover_accounts()
+            entries = os.listdir(target)
+            target_resolved = target.expanduser().resolve()
+            target_in_container = (
+                target_resolved == resolved_container
+                or resolved_container in target_resolved.parents
+            )
+            if target_in_container:
+                accounts = discover_accounts()
+                if accounts:
+                    return _make_check(
+                        "full_disk_access",
+                        "Full Disk Access",
+                        "ok",
+                        f"Container readable ({len(accounts)} account(s) discovered)",
+                        details={"readable": True, "account_count": len(accounts)},
+                    )
+                return _make_check(
+                    "full_disk_access",
+                    "Full Disk Access",
+                    "warn",
+                    "WeChat container directory is readable, but no WeChat 4.x accounts were discovered",
+                    hint="Launch and sign into WeChat 4.x once, or pass --db-dir pointing to db_storage.",
+                    details={"readable": True, "account_count": 0},
+                )
+            if entries:
+                return _make_check(
+                    "full_disk_access",
+                    "Full Disk Access",
+                    "ok",
+                    "Explicit db_storage directory readable",
+                    details={"readable": True, "explicit_db_storage": True},
+                )
             return _make_check(
                 "full_disk_access",
                 "Full Disk Access",
-                "ok",
-                f"Container readable ({len(accounts)} account(s) discovered)",
-                details={"readable": True, "account_count": len(accounts)},
+                "warn",
+                "Explicit db_storage directory is empty",
+                details={"readable": True, "explicit_db_storage": True, "empty": True},
             )
         except PermissionError:
             return _make_check(
@@ -170,6 +208,7 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
     csr_text = ""
     dev_text = ""
     sip_enabled: Optional[bool] = None
+    sip_debugging_relaxed: Optional[bool] = None
     dev_enabled: Optional[bool] = None
 
     csr_bin = shutil.which("csrutil") or "/usr/bin/csrutil"
@@ -178,10 +217,19 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
             res = subprocess.run([csr_bin, "status"], capture_output=True, text=True, timeout=5, check=False)
             csr_text = (res.stdout or res.stderr or "").strip()
             low = csr_text.lower()
-            if "debugging restrictions: disabled" in low or "status: disabled" in low:
+            if "status: disabled" in low:
                 sip_enabled = False
+                sip_debugging_relaxed = True
             elif "status: enabled" in low:
                 sip_enabled = True
+                if "debugging restrictions: disabled" in low:
+                    sip_debugging_relaxed = True
+                elif "debugging restrictions: enabled" in low or "custom configuration" not in low:
+                    sip_debugging_relaxed = False
+            elif "debugging restrictions: disabled" in low:
+                sip_debugging_relaxed = True
+            elif "debugging restrictions: enabled" in low:
+                sip_debugging_relaxed = False
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -202,6 +250,7 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
     lldb_avail = Path(lldb_bin).is_file()
     details = {
         "sip_enabled": sip_enabled,
+        "sip_debugging_relaxed": sip_debugging_relaxed,
         "devtools_enabled": dev_enabled,
         "lldb_available": lldb_avail,
     }
@@ -216,10 +265,26 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
             details=details,
         )
 
-    sip_str = "enabled" if sip_enabled is True else ("disabled" if sip_enabled is False else "unknown")
+    if sip_enabled is False:
+        sip_str = "disabled"
+    elif sip_enabled is True and sip_debugging_relaxed is True:
+        sip_str = "enabled (debugging relaxed)"
+    elif sip_enabled is True:
+        sip_str = "enabled"
+    else:
+        sip_str = "unknown"
     dev_str = "enabled" if dev_enabled is True else ("disabled" if dev_enabled is False else "unknown")
 
-    if sip_enabled is True or dev_enabled is False:
+    if sip_debugging_relaxed is True and dev_enabled is True:
+        return _make_check(
+            "sip_and_lldb",
+            "SIP & LLDB",
+            "ok",
+            f"SIP={sip_str} and DevToolsSecurity=enabled for key extraction",
+            details=details,
+        )
+
+    if sip_debugging_relaxed is False or dev_enabled is False:
         return _make_check(
             "sip_and_lldb",
             "SIP & LLDB",
@@ -232,8 +297,9 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
     return _make_check(
         "sip_and_lldb",
         "SIP & LLDB",
-        "ok",
-        "SIP debugging relaxed and DevToolsSecurity enabled for key extraction",
+        "info",
+        f"Could not determine SIP/DevToolsSecurity status (SIP={sip_str}, DevToolsSecurity={dev_str})",
+        hint="Run `csrutil status` and `DevToolsSecurity -status` manually before running `wechat-mcp keys`.",
         details=details,
     )
 
@@ -243,14 +309,34 @@ def _check_keys_file(
     cfg: Optional[Config],
     wechat_base_dir: Optional[Path],
 ) -> Dict[str, Any]:
+    has_env_or_cfg_img = bool(
+        (cfg is not None and cfg.image_aes_key)
+        or os.environ.get("WECHAT_IMAGE_AES_KEY")
+    )
     if not keys_path.is_file():
+        derived_img = (
+            derive_v2_image_keys(wechat_base_dir, wxid=cfg.wxid if cfg else None)
+            if (not has_env_or_cfg_img and wechat_base_dir is not None)
+            else None
+        )
+        image_keys_available = has_env_or_cfg_img or bool(derived_img)
+        img_source = (
+            "configured"
+            if has_env_or_cfg_img
+            else ("derivable_offline" if derived_img else "not_found")
+        )
         return _make_check(
             "keys_file",
             "Encryption Keys",
             "warn",
-            "keys.json not found yet",
+            f"keys.json not found yet (V2 image keys: {img_source})",
             hint="Run `wechat-mcp keys` (for DB keys) or `wechat-mcp keys --image-keys-only` (offline V2 image keys).",
-            details={"exists": False, "db_key_count": 0, "image_keys_available": False},
+            details={
+                "exists": False,
+                "db_key_count": 0,
+                "image_keys_available": image_keys_available,
+                "image_key_source": img_source,
+            },
         )
 
     try:
@@ -492,20 +578,92 @@ def run_doctor(
 ) -> Dict[str, Any]:
     """Run all read-only environment, permission, key, and decoder checks."""
     home = get_user_home()
-    cfg: Optional[Config] = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception:
-        cfg = None
+    explicit_cfg = config_file or os.environ.get("WECHAT_CONFIG_FILE")
+    pre_checks: List[Dict[str, Any]] = []
+    json_cfg: Dict[str, Any] = {}
+    config_invalid = False
 
-    keys_path = (
-        cfg.keys_file
+    if explicit_cfg:
+        cfg_path = Path(explicit_cfg).expanduser()
+        if not cfg_path.is_file():
+            pre_checks.append(
+                _make_check(
+                    "config_file",
+                    "Config File",
+                    "fail",
+                    "Specified config file not found",
+                    hint="Pass an existing JSON file to --config or omit --config to use defaults.",
+                    details={"exists": False, "parse_ok": False},
+                )
+            )
+            config_invalid = True
+        else:
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    json_cfg = loaded
+                else:
+                    pre_checks.append(
+                        _make_check(
+                            "config_file",
+                            "Config File",
+                            "fail",
+                            "Specified config file is not a JSON object",
+                            hint="Fix the config JSON object or omit --config to use defaults.",
+                            details={"exists": True, "parse_ok": False},
+                        )
+                    )
+                    config_invalid = True
+            except (OSError, ValueError):
+                pre_checks.append(
+                    _make_check(
+                        "config_file",
+                        "Config File",
+                        "fail",
+                        "Specified config file could not be read or parsed as JSON",
+                        hint="Fix the config file syntax/permissions or omit --config.",
+                        details={"exists": True, "parse_ok": False},
+                    )
+                )
+                config_invalid = True
+
+    cfg: Optional[Config] = None
+    if not config_invalid:
+        try:
+            cfg = load_config(config_file=config_file, db_dir=db_dir)
+        except Exception as exc:
+            cfg = None
+            err_msg = str(exc)
+            if explicit_cfg and "No WeChat accounts found" not in err_msg:
+                pre_checks.append(
+                    _make_check(
+                        "config_file",
+                        "Config File",
+                        "fail",
+                        redact_sensitive(f"Invalid configuration: {err_msg}"),
+                        hint="Verify config.json fields (`db_dir`, `wxid`, `keys_file`, `decrypted_dir`).",
+                        details={"exists": True, "parse_ok": True, "load_ok": False},
+                    )
+                )
+
+    raw_keys = (
+        str(cfg.keys_file)
         if cfg is not None
+        else (os.environ.get("WECHAT_KEYS_FILE") or json_cfg.get("keys_file"))
+    )
+    keys_path = (
+        Path(raw_keys).expanduser().resolve()
+        if raw_keys
         else (home / ".config/wechat-mcp/keys.json").resolve()
     )
-    dec_dir = (
-        cfg.decrypted_dir
+    raw_dec = (
+        str(cfg.decrypted_dir)
         if cfg is not None
+        else (os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir"))
+    )
+    dec_dir = (
+        Path(raw_dec).expanduser().resolve()
+        if raw_dec
         else (home / ".local/share/wechat-mcp/decrypted").resolve()
     )
     wechat_base_dir: Optional[Path] = cfg.wechat_base_dir if cfg is not None else None
@@ -518,7 +676,7 @@ def run_doctor(
             if accounts:
                 wechat_base_dir = accounts[0].account_dir
 
-    checks = [
+    checks = pre_checks + [
         _check_wechat_app(wechat_app_path),
         _check_full_disk_access(home, cfg),
         _check_sip_and_lldb(),

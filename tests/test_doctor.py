@@ -99,3 +99,157 @@ def test_doctor_cli_json_and_strict_exit_code(tmp_path: Path, monkeypatch: pytes
     res_strict = runner.invoke(main, ["doctor", "--strict"])
     assert res_strict.exit_code == 1
     assert "[FAIL]" in res_strict.output
+
+
+def test_doctor_sip_unknown_and_relaxed_wording(monkeypatch: pytest.MonkeyPatch):
+    """Unknown csrutil/DevToolsSecurity never claims ok, and custom SIP keeps enabled wording."""
+    import subprocess
+    from wechat_mcp.doctor import _check_sip_and_lldb
+
+    monkeypatch.setattr("wechat_mcp.doctor.sys.platform", "darwin")
+    monkeypatch.setattr("wechat_mcp.doctor.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("wechat_mcp.doctor.Path.is_file", lambda _self: True)
+
+    # Empty output -> info "Could not determine", not ok
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr=""),
+    )
+    chk_unknown = _check_sip_and_lldb()
+    assert chk_unknown["status"] == "info"
+    assert "Could not determine" in chk_unknown["summary"]
+
+    # Custom Configuration (SIP enabled + Debugging Restrictions disabled)
+    def _fake_run(cmd, **_kw):
+        if "csrutil" in str(cmd[0]):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "System Integrity Protection status: enabled (Custom Configuration).\n\n"
+                    "Configuration:\n\tDebugging Restrictions: disabled\n"
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="Developer mode is currently enabled.\n", stderr="")
+
+    monkeypatch.setattr("wechat_mcp.doctor.subprocess.run", _fake_run)
+    chk_relaxed = _check_sip_and_lldb()
+    assert chk_relaxed["status"] == "ok"
+    assert chk_relaxed["details"]["sip_enabled"] is True
+    assert chk_relaxed["details"]["sip_debugging_relaxed"] is True
+    assert "enabled (debugging relaxed)" in chk_relaxed["summary"]
+
+
+def test_doctor_skips_update_cache_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """doctor never writes update-check.json even under an interactive TTY cache dir."""
+    import io
+    from wechat_mcp import update
+
+    class _TTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    assert update.should_check_updates("doctor", env={}, stderr=_TTY()) is False
+
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv("WECHAT_MCP_CACHE_DIR", str(cache_dir))
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.run_doctor",
+        lambda config_file=None, db_dir=None: {
+            "schema": "wechat.core.doctor.v1",
+            "version": "0.2.0",
+            "overall": "ok",
+            "counts": {"ok": 1, "warn": 0, "fail": 0, "info": 0},
+            "checks": [],
+        },
+    )
+    res = CliRunner().invoke(main, ["doctor", "--json"])
+    assert res.exit_code == 0
+    assert not (cache_dir / "update-check.json").exists()
+
+
+def test_doctor_fda_ignores_decrypted_db_dir_and_warns_on_empty_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Passing --db-dir pointing to decrypted snapshots never falsifies Full Disk Access."""
+    from wechat_mcp.config import Config
+    from wechat_mcp.doctor import _check_full_disk_access
+
+    monkeypatch.setattr("wechat_mcp.doctor.sys.platform", "darwin")
+    home = tmp_path / "home"
+    dec_dir = tmp_path / "decrypted"
+    dec_dir.mkdir(parents=True)
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_test_dec",
+    )
+
+    # Absent container -> warn, not ok
+    monkeypatch.setattr("wechat_mcp.doctor.discover_accounts", lambda: [])
+    chk_missing = _check_full_disk_access(home, cfg)
+    assert chk_missing["status"] == "warn"
+    assert chk_missing["details"]["readable"] is False
+
+    # Readable empty container with 0 accounts -> warn, not ok
+    container = home / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files"
+    container.mkdir(parents=True)
+    chk_empty = _check_full_disk_access(home, cfg)
+    assert chk_empty["status"] == "warn"
+    assert chk_empty["details"]["account_count"] == 0
+
+
+def test_doctor_invalid_config_and_offline_keys_without_keys_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Missing/corrupt --config produces a failing check; missing keys.json still reports derivable V2 keys."""
+    import hashlib
+    import struct
+    from Crypto.Cipher import AES
+    from wechat_mcp.db import media_crypto
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("wechat_mcp.doctor.discover_accounts", lambda: [])
+
+    missing_cfg = tmp_path / "missing.json"
+    rep_missing = run_doctor(config_file=str(missing_cfg), wechat_app_path=tmp_path / "NoApp.app")
+    assert rep_missing["overall"] == "fail"
+    by_id = {c["id"]: c for c in rep_missing["checks"]}
+    assert by_id["config_file"]["status"] == "fail"
+    assert by_id["config_file"]["details"]["exists"] is False
+
+    corrupt_cfg = tmp_path / "bad.json"
+    corrupt_cfg.write_text("{not-valid-json", encoding="utf-8")
+    res_strict = CliRunner().invoke(main, ["doctor", "--strict", "--config", str(corrupt_cfg)])
+    assert res_strict.exit_code == 1
+    assert "Config File" in res_strict.output
+
+    # Without keys.json, offline kvcomm + V2 sample derivation is still detected
+    docs_root = tmp_path / "Documents"
+    kv_dir = docs_root / "app_data" / "net" / "kvcomm"
+    kv_dir.mkdir(parents=True)
+    uin = "778899"
+    wxid = "wxid_test_nolldb"
+    acct_dir = docs_root / "xwechat_files" / wxid
+    db_dir = acct_dir / "db_storage"
+    (acct_dir / "msg" / "attach").mkdir(parents=True)
+    db_dir.mkdir(parents=True)
+    (kv_dir / f"key_{uin}_0.statistic").write_bytes(b"\x00")
+    aes_hex = hashlib.md5(f"{uin}{wxid}".encode("utf-8")).hexdigest()[:16]
+    plain_head = b"\xff\xd8\xff\xe0\x00\x10JFIF" + (b"\x11" * 1014)
+    enc_head = AES.new(aes_hex.encode("latin-1"), AES.MODE_ECB).encrypt(plain_head + (b"\x10" * 16))
+    (acct_dir / "msg" / "attach" / "s.dat").write_bytes(
+        media_crypto.V2_MAGIC + struct.pack("<II", 1024, 0) + b"\x01" + enc_head + b"\xff\xd9"
+    )
+    rep_no_keys = run_doctor(db_dir=str(db_dir), wechat_app_path=tmp_path / "NoApp.app")
+    kf = {c["id"]: c for c in rep_no_keys["checks"]}["keys_file"]
+    assert kf["status"] == "warn"
+    assert kf["details"]["image_keys_available"] is True
+    assert kf["details"]["image_key_source"] == "derivable_offline"

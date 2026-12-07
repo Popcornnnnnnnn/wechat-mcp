@@ -476,3 +476,23 @@ def test_cli_keys_image_keys_only_preserves_db_keys_and_redacts_output(cli_runne
     assert stored["_image_aes_key"] == expected_hex16
     assert stored["_image_xor_key"] == (int(uin) & 0xFF)
     assert keys_out.stat().st_mode & 0o777 == 0o600
+
+    # Refusing to overwrite a corrupt keys.json
+    corrupt_keys = tmp_path / "corrupt_keys.json"
+    corrupt_keys.write_text("{broken json", encoding="utf-8")
+    res_corrupt = cli_runner.invoke(
+        main,
+        ["keys", "--image-keys-only", "--db-dir", str(db_dir), "--output", str(corrupt_keys)],
+    )
+    assert res_corrupt.exit_code != 0
+    assert corrupt_keys.read_text(encoding="utf-8") == "{broken json"
+
+    # Exiting non-zero when no V2 samples exist
+    empty_db = tmp_path / "empty_acct" / "db_storage"
+    empty_db.mkdir(parents=True)
+    res_missing = cli_runner.invoke(
+        main,
+        ["keys", "--image-keys-only", "--db-dir", str(empty_db), "--output", str(tmp_path / "unused.json")],
+    )
+    assert res_missing.exit_code == 1
+    assert not (tmp_path / "unused.json").exists()

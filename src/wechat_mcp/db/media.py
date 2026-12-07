@@ -173,7 +173,7 @@ class MediaManager:
             return derived["image_aes_key"]
         return None
 
-    def _resolve_xor_key(self) -> Optional[int]:
+    def _resolve_explicit_xor_key(self) -> Optional[int]:
         if self.image_xor_key is not None:
             return self.image_xor_key & 0xFF
         raw = os.environ.get("WECHAT_IMAGE_XOR_KEY")
@@ -182,6 +182,12 @@ class MediaManager:
                 return int(raw.strip(), 0) & 0xFF
             except ValueError as exc:
                 raise MediaDecodeError("Invalid WECHAT_IMAGE_XOR_KEY environment value") from exc
+        return None
+
+    def _resolve_xor_key(self) -> Optional[int]:
+        explicit = self._resolve_explicit_xor_key()
+        if explicit is not None:
+            return explicit
         data = self._read_keys_json()
         raw_json_xor = data.get("_image_xor_key")
         if raw_json_xor is None:
@@ -798,10 +804,21 @@ class MediaManager:
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
         raw_bytes = self._read_resource_bytes(chosen)
 
+        container_hint = detect_dat_container(raw_bytes)
+        if container_hint == "dat_v2":
+            aes_key = self._resolve_aes_key()
+            xor_key = self._resolve_xor_key()
+        elif container_hint in ("dat_v1", "dat_xor"):
+            aes_key = None
+            xor_key = self._resolve_explicit_xor_key()
+        else:
+            aes_key = None
+            xor_key = None
+
         decoded_bytes, container = decode_dat_bytes(
             raw_bytes,
-            aes_key=self._resolve_aes_key(),
-            xor_key=self._resolve_xor_key(),
+            aes_key=aes_key,
+            xor_key=xor_key,
         )
         fmt, width, height = parse_image_format_and_dimensions(decoded_bytes)
         ext = _format_extension(fmt)

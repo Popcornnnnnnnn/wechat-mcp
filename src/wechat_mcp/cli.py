@@ -154,13 +154,18 @@ def keys(
         if not derived:
             return None
         existing: dict = {}
-        if target_output.is_file():
+        if target_output.exists():
             try:
                 loaded = json.loads(target_output.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except (OSError, ValueError):
-                existing = {}
+            except (OSError, ValueError) as exc:
+                raise click.ClickException(
+                    f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise click.ClickException(
+                    f"Refusing to overwrite non-object JSON keys file: {target_output}"
+                )
+            existing = loaded
         existing["_image_aes_key"] = derived["image_aes_key"]
         if derived.get("image_xor_key") is not None:
             existing["_image_xor_key"] = derived["image_xor_key"]
@@ -175,9 +180,9 @@ def keys(
                 f"Derived and verified V2 image keys ({derived['verified_samples']} sample(s)) -> {target_output}",
                 fg="green",
             )
-        else:
-            click.secho("No verifiable V2 image keys found in local WeChat container.", fg="yellow")
-        return
+            return
+        click.secho("No verifiable V2 image keys found in local WeChat container.", fg="yellow", err=True)
+        sys.exit(1)
 
     target_pid = pid or find_wechat_pid()
 
