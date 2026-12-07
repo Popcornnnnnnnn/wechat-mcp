@@ -23,7 +23,7 @@ import logging
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 import unicodedata
 
 from wechat_mcp.db.decompress import decompress_content
