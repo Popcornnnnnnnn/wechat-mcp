@@ -94,4 +94,4 @@ To preserve a compact **40-tool** schema (or **30** with `--core-only`), offline
   - `pre_meeting_brief(contact, days=90)`
   - `search_multimodal_recall(query)`
   - `group_digest(group, limit=50)`
-- **CLI Commands**: `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.
+- **CLI Commands**: `wechat-mcp doctor`, `wechat-mcp keys --image-keys-only`, `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.

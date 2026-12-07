@@ -45,6 +45,7 @@ def test_cli_help_lists_all_subcommands(cli_runner: CliRunner):
     expected_commands = [
         "api",
         "decrypt",
+        "doctor",
         "dossier",
         "favorites",
         "find",
@@ -432,3 +433,46 @@ def test_cli_dossier_favorites_index_and_find(cli_runner: CliRunner, tmp_path: P
     found = json.loads(r_find.output)
     assert len(found["index"]) == 1
     assert len(found["favorites"]) == 1
+
+
+def test_cli_keys_image_keys_only_preserves_db_keys_and_redacts_output(cli_runner: CliRunner, tmp_path: Path):
+    """wechat-mcp keys --image-keys-only merges verified V2 keys without echoing secrets."""
+    import hashlib
+    import struct
+    from Crypto.Cipher import AES
+    from wechat_mcp.db import media_crypto
+
+    docs_root = tmp_path / "Documents"
+    kv_dir = docs_root / "app_data" / "net" / "kvcomm"
+    kv_dir.mkdir(parents=True)
+    uin = "987654321"
+    base_wxid = "wxid_cliuser"
+    acct_dir = docs_root / "xwechat_files" / base_wxid
+    db_dir = acct_dir / "db_storage"
+    (acct_dir / "msg" / "attach").mkdir(parents=True)
+    db_dir.mkdir(parents=True)
+    (kv_dir / f"key_{uin}_0.statistic").write_bytes(b"\x00")
+
+    expected_hex16 = hashlib.md5(f"{uin}{base_wxid}".encode("utf-8")).hexdigest()[:16]
+    plain_head = b"\xff\xd8\xff\xe0\x00\x10JFIF" + (b"\x11" * 1014)
+    padded = plain_head + (b"\x10" * 16)
+    enc_head = AES.new(expected_hex16.encode("latin-1"), AES.MODE_ECB).encrypt(padded)
+    dat_bytes = media_crypto.V2_MAGIC + struct.pack("<II", 1024, 0) + b"\x01" + enc_head + b"\xff\xd9"
+    (acct_dir / "msg" / "attach" / "img.dat").write_bytes(dat_bytes)
+
+    keys_out = tmp_path / "keys.json"
+    keys_out.write_text(json.dumps({"message/message_0.db": {"enc_key": "aa" * 32}}), encoding="utf-8")
+
+    result = cli_runner.invoke(
+        main,
+        ["keys", "--image-keys-only", "--db-dir", str(db_dir), "--output", str(keys_out)],
+    )
+    assert result.exit_code == 0
+    assert "Derived and verified V2 image keys" in result.output
+    assert expected_hex16 not in result.output
+
+    stored = json.loads(keys_out.read_text(encoding="utf-8"))
+    assert stored["message/message_0.db"]["enc_key"] == "aa" * 32
+    assert stored["_image_aes_key"] == expected_hex16
+    assert stored["_image_xor_key"] == (int(uin) & 0xFF)
+    assert keys_out.stat().st_mode & 0o777 == 0o600

@@ -34,6 +34,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
+from wechat_mcp.crypto.image_keys import derive_v2_image_keys
 from wechat_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
@@ -125,6 +126,24 @@ class MediaManager:
         self.image_aes_key = image_aes_key
         self.image_xor_key = image_xor_key
         self.keys_file = Path(keys_file).expanduser() if keys_file else None
+        self._derived_image_keys_loaded = False
+        self._derived_image_keys: Optional[Dict[str, Any]] = None
+
+    def _get_derived_image_keys(self) -> Optional[Dict[str, Any]]:
+        if not self._derived_image_keys_loaded:
+            self._derived_image_keys_loaded = True
+            self._derived_image_keys = derive_v2_image_keys(self.wechat_base_dir)
+        return self._derived_image_keys
+
+    def _read_keys_json(self) -> Dict[str, Any]:
+        if self.keys_file and self.keys_file.is_file():
+            try:
+                data = json.loads(self.keys_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+        return {}
 
     def _hardlink_db_path(self) -> Optional[Path]:
         if self._db_dir is None:
@@ -145,15 +164,13 @@ class MediaManager:
         env_key = os.environ.get("WECHAT_IMAGE_AES_KEY")
         if env_key:
             return env_key
-        if self.keys_file and self.keys_file.is_file():
-            try:
-                data = json.loads(self.keys_file.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    val = data.get("_image_aes_key") or data.get("image_aes_key")
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-            except (OSError, ValueError):
-                pass
+        data = self._read_keys_json()
+        val = data.get("_image_aes_key") or data.get("image_aes_key")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        derived = self._get_derived_image_keys()
+        if derived and isinstance(derived.get("image_aes_key"), str):
+            return derived["image_aes_key"]
         return None
 
     def _resolve_xor_key(self) -> Optional[int]:
@@ -165,6 +182,18 @@ class MediaManager:
                 return int(raw.strip(), 0) & 0xFF
             except ValueError as exc:
                 raise MediaDecodeError("Invalid WECHAT_IMAGE_XOR_KEY environment value") from exc
+        data = self._read_keys_json()
+        raw_json_xor = data.get("_image_xor_key")
+        if raw_json_xor is None:
+            raw_json_xor = data.get("image_xor_key")
+        if raw_json_xor is not None and raw_json_xor != "":
+            try:
+                return int(str(raw_json_xor).strip(), 0) & 0xFF
+            except ValueError as exc:
+                raise MediaDecodeError("Invalid keys.json image_xor_key value") from exc
+        derived = self._get_derived_image_keys()
+        if derived and derived.get("image_xor_key") is not None:
+            return int(derived["image_xor_key"]) & 0xFF
         return None
 
     @staticmethod
