@@ -442,7 +442,7 @@ class MomentsReader:
                 if new_req is not None and new_host != old_host:
                     for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
                         for hkey in list(hdr_dict.keys()):
-                            if hkey.lower() in ("authorization", "cookie"):
+                            if hkey.lower() in ("authorization", "cookie", "proxy-authorization"):
                                 hdr_dict.pop(hkey, None)
                 return new_req
 
@@ -454,7 +454,12 @@ class MomentsReader:
         for base in candidates:
             target = base
             if token:
-                target += ("&" if "?" in base else "?") + f"token={urllib.parse.quote(str(token), safe='')}&idx=1"
+                b_parts = urllib.parse.urlsplit(base)
+                tok_q = f"token={urllib.parse.quote(str(token), safe='')}&idx=1"
+                new_q = f"{b_parts.query}&{tok_q}" if b_parts.query else tok_q
+                target = urllib.parse.urlunsplit(
+                    (b_parts.scheme, b_parts.netloc, b_parts.path, new_q, b_parts.fragment)
+                )
             request = urllib.request.Request(
                 target,
                 headers={

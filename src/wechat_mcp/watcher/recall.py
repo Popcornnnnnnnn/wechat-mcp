@@ -27,7 +27,7 @@ import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.reader import HistoryReader
 
-from wechat_mcp.private_files import prepare_private_database
+from wechat_mcp.private_files import _reject_path_symlinks, prepare_private_database
 
 logger = logging.getLogger("wechat_mcp.watcher.recall")
 
@@ -58,17 +58,17 @@ class RecallArchive:
         archive_path: Optional[Union[str, Path]] = None,
         reader: Optional[Any] = None,
     ):
-        self.db_dir = Path(db_dir).resolve()
+        raw_db_dir = Path(db_dir)
+        _reject_path_symlinks(raw_db_dir, check_leaf=True)
+        self.db_dir = raw_db_dir.resolve()
         if reader is not None:
             self.reader = reader
         else:
             self.reader = HistoryReader(self.db_dir)
 
-        self.archive_path = (
-            Path(archive_path).resolve()
-            if archive_path
-            else (self.db_dir / "recall-archive.sqlite")
-        )
+        raw_archive = Path(archive_path) if archive_path else (self.db_dir / "recall-archive.sqlite")
+        _reject_path_symlinks(raw_archive, check_leaf=True)
+        self.archive_path = raw_archive.resolve()
         self._indexed_msgs: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._archived_server_ids: Set[int] = set()
         self._processed_tip_ids: Set[int] = set()
@@ -410,13 +410,13 @@ class RecallArchive:
             return
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        self._processed_tip_ids.add(tip_server_id)
         with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
             with db:
                 db.execute(
                     "INSERT OR IGNORE INTO processed_tips(tip_server_id) VALUES(?)",
                     (tip_server_id,),
                 )
+        self._processed_tip_ids.add(tip_server_id)
 
     def list_recalls(
         self,

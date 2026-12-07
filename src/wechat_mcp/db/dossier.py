@@ -410,8 +410,8 @@ class DossierBuilder:
                     if authored:
                         latest = authored[-1]
                         grp["latest_contact_message"] = {
-                            "create_time": latest.get("create_time") or 0,
-                            "content": str(latest.get("content") or "")[:160],
+                            "create_time": _safe_int(latest.get("create_time"), 0),
+                            "content": _coerce_text(latest.get("content"))[:160],
                         }
                 except Exception:
                     continue

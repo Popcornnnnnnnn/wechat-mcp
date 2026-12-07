@@ -74,27 +74,33 @@ def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
 
     curr = allowed_root
     for part in parts:
-        if not isinstance(part, str) or not part:
+        if not isinstance(part, str) or not part or "\x00" in part:
             return None
-        if part.startswith(("/", "\\")) or "\\" in part or Path(part).is_absolute():
+        try:
+            if part.startswith(("/", "\\")) or "\\" in part or Path(part).is_absolute():
+                return None
+            rel = Path(part)
+        except (ValueError, OSError):
             return None
-        rel = Path(part)
         if ".." in rel.parts:
             return None
         for seg in rel.parts:
             if seg in ("", "."):
                 continue
             curr = curr / seg
-            if curr.is_symlink():
+            try:
+                if curr.is_symlink():
+                    return None
+            except (ValueError, OSError):
                 return None
 
     try:
         resolved = curr.resolve()
-    except OSError:
-        return None
-    if not resolved.is_relative_to(root_resolved):
-        return None
-    if curr.is_symlink() or not curr.is_file():
+        if not resolved.is_relative_to(root_resolved):
+            return None
+        if curr.is_symlink() or not curr.is_file():
+            return None
+    except (ValueError, OSError):
         return None
     return curr
 

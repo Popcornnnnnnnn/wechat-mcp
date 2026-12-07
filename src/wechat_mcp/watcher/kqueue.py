@@ -299,6 +299,7 @@ class VnodeWatch:
             return False
 
         changed = False
+        dir_changed = False
         pending_events: List[Tuple[Path, VnodeFlags]] = []
 
         with self._lock:
@@ -312,6 +313,8 @@ class VnodeWatch:
 
                 if path != self.path:
                     changed = True
+                else:
+                    dir_changed = True
 
                 vflags = VnodeFlags(0)
                 if e.fflags & getattr(select, "KQ_NOTE_WRITE", 0):
@@ -333,18 +336,18 @@ class VnodeWatch:
                         self.watches.pop(path, None)
                         self._last_event_time.pop(path, None)
 
-                if path == self.path:
-                    # Directory change: newly rotated DB/WAL files appeared
-                    before = set(self.handles)
-                    self.rescan()
-                    changed |= bool(set(self.handles) - before)
-
                 pending_events.append((path, vflags or VnodeFlags.NOTE_WRITE))
-
-            self.rescan()
 
         for path, ev_flags in pending_events:
             self.emit_event(path, ev_flags)
+
+        with self._lock:
+            if self._closed or self._queue is None:
+                return changed
+            before = set(self.handles)
+            self.rescan()
+            if dir_changed:
+                changed |= bool(set(self.handles) - before)
 
         return changed
 

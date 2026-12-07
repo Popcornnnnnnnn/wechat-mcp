@@ -24,7 +24,7 @@ import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Union
 
-from wechat_mcp.private_files import prepare_private_database
+from wechat_mcp.private_files import _reject_path_symlinks, prepare_private_database
 
 logger = logging.getLogger("wechat_mcp.watcher.journal")
 
@@ -49,7 +49,9 @@ class EventJournal:
         busy_timeout_ms: int = 5000,
         max_retries: int = 5,
     ):
-        self.db_path = Path(db_path).resolve()
+        raw_path = Path(db_path)
+        _reject_path_symlinks(raw_path, check_leaf=True)
+        self.db_path = raw_path.resolve()
         self.busy_timeout_ms = max(1, int(busy_timeout_ms))
         self.max_retries = max(1, min(int(max_retries), 100))
         self._init_db()

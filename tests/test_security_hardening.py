@@ -98,11 +98,68 @@ def test_invoking_user_owner_validation(monkeypatch):
         monkeypatch.setenv("SUDO_GID", "bad_gid")
         assert private_files.invoking_user_owner() is None
 
+        monkeypatch.setenv("SUDO_GID", "4294967296")
+        assert private_files.invoking_user_owner() is None
+
         monkeypatch.setenv("SUDO_GID", "20")
         with patch("wechat_mcp.private_files.pwd.getpwuid") as lookup:
             lookup.return_value.pw_uid = 501
             lookup.return_value.pw_gid = 99
             assert private_files.invoking_user_owner() == (501, 20)
+
+
+def test_sudo_open_private_input_and_lldb_merge_user_owned_keys(tmp_path: Path, monkeypatch):
+    keys_file = tmp_path / "keys.json"
+    keys_file.write_text(json.dumps({"_image_aes_key": "0123456789abcdef"}), encoding="utf-8")
+    os.chmod(keys_file, 0o644)
+
+    db_dir = tmp_path / "db_storage"
+    db_dir.mkdir()
+    key_bytes = b"\x22" * 32
+    generate_synthetic_encrypted_db(key_bytes, sql_script="CREATE TABLE t(x);", output_path=db_dir / "chat.db")
+
+    monkeypatch.setenv("SUDO_UID", "501")
+    monkeypatch.setenv("SUDO_GID", "20")
+
+    user_stat = os.stat_result((0o100644, 1, 1, 1, 501, 20, keys_file.stat().st_size, 0, 0, 0))
+    other_stat = os.stat_result((0o100644, 1, 1, 1, 502, 20, keys_file.stat().st_size, 0, 0, 0))
+
+    with (
+        patch("wechat_mcp.private_files.os.geteuid", return_value=0),
+        patch("wechat_mcp.private_files.pwd.getpwuid") as lookup,
+        patch("wechat_mcp.private_files.os.fchown"),
+        patch("wechat_mcp.private_files.os.chown"),
+    ):
+        lookup.return_value.pw_uid = 501
+        lookup.return_value.pw_gid = 20
+
+        with patch("wechat_mcp.private_files.os.fstat", return_value=user_stat):
+            with private_files.open_private_input(keys_file, require_owner=True) as fh:
+                assert json.load(fh)["_image_aes_key"] == "0123456789abcdef"
+
+        with patch("wechat_mcp.private_files.os.fstat", return_value=other_stat):
+            with pytest.raises(PermissionError):
+                with private_files.open_private_input(keys_file, require_owner=True):
+                    pass
+
+        def fake_capture(_pid, _db_dir, _targets, staged_keys, _timeout):
+            staged_keys.write_text(json.dumps({"chat.db": {"enc_key": key_bytes.hex()}}), encoding="utf-8")
+
+        orig_fstat = os.fstat
+
+        def fstat_for_501(fd: int):
+            st = orig_fstat(fd)
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, 501, 20, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+
+        with (
+            patch("wechat_mcp.crypto.lldb_keys._capture_lldb_keys", side_effect=fake_capture),
+            patch("wechat_mcp.private_files.os.fstat", side_effect=fstat_for_501),
+        ):
+            extracted = lldb_keys.run_lldb_extraction(db_dir, keys_file, pid=1234)
+        assert extracted == {"chat.db": key_bytes.hex()}
+        merged = json.loads(keys_file.read_text(encoding="utf-8"))
+        assert merged["_image_aes_key"] == "0123456789abcdef"
+        assert merged["chat.db"]["enc_key"] == key_bytes.hex()
 
 
 def test_private_files_rejects_symlinks_and_never_chmods_shared_dirs(tmp_path: Path, monkeypatch):
@@ -409,7 +466,10 @@ def test_vm_scan_resource_cleanup_and_page_aligned_overlap(tmp_path: Path):
     fake_libc.mach_vm_read.side_effect = fake_vm_read
     fake_libc.mach_vm_deallocate.return_value = 0
 
-    with patch("wechat_mcp.crypto.vm_scan.ctypes.CDLL", return_value=fake_libc):
+    with (
+        patch("wechat_mcp.crypto.vm_scan.sys.platform", "darwin"),
+        patch("wechat_mcp.crypto.vm_scan.ctypes.CDLL", return_value=fake_libc),
+    ):
         with vm_scan.MachVMScanner(1234) as scanner:
             found = scanner.scan_for_raw_keys()
 
@@ -466,6 +526,20 @@ def test_decompress_zlib_and_zstd_bombs_and_utf8_truncation():
         multi_bad = cctx.compress(b"ok") + cctx.compress(b"bad" * 50)[:-4]
         assert decompress_content(multi_bad, wc_ct=WCDB_CT_ZSTD) == "[Decompression Failed]"
 
+        # Multi-frame valid stream <= cap preserves all frames
+        multi_ok = cctx.compress(b"hello ") + cctx.compress(b"world!")
+        assert decompress_content(multi_ok, wc_ct=WCDB_CT_ZSTD, max_bytes=128) == "hello world!"
+
+        # Multi-frame bomb: [small frame] + [large bomb frame] capped cleanly without OOM
+        bomb_buf = io.BytesIO()
+        with cctx.stream_writer(bomb_buf, closefd=False) as bwriter:
+            bwriter.write(b"B" * (512 * 1024))
+        multi_bomb = cctx.compress(b"head ") + bomb_buf.getvalue()
+        res_bomb = decompress_content(multi_bomb, wc_ct=WCDB_CT_ZSTD, max_bytes=64)
+        assert res_bomb.startswith("head BBB")
+        assert res_bomb.endswith("... [TRUNCATED]")
+        assert len(res_bomb.encode("utf-8")) <= 64 + 16
+
     # 3. UTF-8 byte truncation never splits multi-byte codepoints or exceeds max_bytes
     cjk = "你" * 50  # 150 UTF-8 bytes
     trunc = truncate_utf8_bytes(cjk, 10)
@@ -473,6 +547,14 @@ def test_decompress_zlib_and_zstd_bombs_and_utf8_truncation():
     assert trunc == "你你你"  # 9 bytes
     res_str = decompress_content(cjk, max_bytes=10)
     assert res_str == "你你你... [TRUNCATED]"
+
+    # Pre-sliced incomplete UTF-8 tail does not expand past cap via errors="replace"
+    presliced = b"a\xe4\xbd"
+    trunc_pre = truncate_utf8_bytes(presliced, 3)
+    assert trunc_pre == "a"
+    assert len(trunc_pre.encode("utf-8")) <= 3
+    binary_tail = b"\xff\xff\xff\xff"
+    assert len(truncate_utf8_bytes(binary_tail, 4).encode("utf-8")) <= 4
 
 
 # ---------------------------------------------------------------------------
@@ -544,9 +626,28 @@ def test_moments_ssrf_redirect_gzip_and_malformed_rows(tmp_path: Path, monkeypat
         "wechat_mcp.db.moments.socket.getaddrinfo",
         return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     ):
-        data = MomentsReader._fetch("https://cdn1.example.com/pic", token="secret_tok")
+        data = MomentsReader._fetch("https://cdn1.example.com/pic#frag", token="secret_tok")
     assert data == b"ok-bytes"
+    assert any("token=secret_tok&idx=1#frag" in u for u in seen_targets)
     assert any("token=leakme" not in u and "keep=1" in u for u in seen_targets)
+
+    # Relative/protocol-relative redirect to private IP is blocked
+    class RelRedirectOpener:
+        def __init__(self, handler):
+            self.handler = handler
+
+        def open(self, req, timeout=30):
+            return self.handler.redirect_request(
+                req, None, 302, "Found", http.client.HTTPMessage(), "//127.0.0.1/internal"
+            )
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda h: RelRedirectOpener(h))
+    with patch(
+        "wechat_mcp.db.moments.socket.getaddrinfo",
+        return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    ):
+        with pytest.raises(ValueError, match="Blocked non-global"):
+            MomentsReader._fetch("https://cdn1.example.com/pic")
 
     # Gzip bomb bounded at MAX_MOMENTS_BYTES
     import wechat_mcp.db.moments as moments_mod
@@ -849,6 +950,38 @@ def test_kqueue_watcher_cloexec_delete_purge_and_concurrent_close(tmp_path: Path
         assert watcher.handles == {}
         assert watcher.watches == {}
 
+    # Atomic file replacement (os.replace) keeps replaced DB watched after wait()
+    target_db = tmp_path / "message_0.db"
+    target_db.write_bytes(b"v1")
+    with VnodeWatch(tmp_path, auto_rescan=True, debounce_interval_ms=0.0) as awatcher:
+        if awatcher._queue is not None:
+            assert target_db.resolve() in awatcher.handles
+            old_inode = target_db.stat().st_ino
+            staged = tmp_path / "message_0.db.tmp"
+            staged.write_bytes(b"v2-replaced")
+            os.replace(staged, target_db)
+            assert target_db.stat().st_ino != old_inode
+            assert awatcher.wait(timeout=0.5) is True
+            assert target_db.resolve() in awatcher.watches
+            assert target_db.resolve() in awatcher.handles
+
+            # Subsequent write on new inode is still detected
+            with target_db.open("ab") as fh:
+                fh.write(b"-more")
+            assert awatcher.wait(timeout=0.5) is True
+
+
+def test_recall_and_journal_reject_direct_symlinks(tmp_path: Path):
+    real_db = tmp_path / "real.sqlite"
+    real_db.write_bytes(b"")
+    sym_db = tmp_path / "sym.sqlite"
+    sym_db.symlink_to(real_db)
+
+    with pytest.raises(OSError):
+        EventJournal(sym_db)
+    with pytest.raises(OSError):
+        RecallArchive(tmp_path, archive_path=sym_db)
+
 
 def test_recall_and_journal_closing_and_none_create_time(tmp_path: Path):
     # Spy on sqlite3.connect to ensure every connection is closed cleanly
@@ -969,9 +1102,26 @@ def test_api_server_hardening(tmp_path: Path):
             assert client.get("/api/chats/wxid_alice/messages?since_time=9223372036854775808").status_code == 422
             assert client.get("/api/chats/wxid_alice/messages?limit=9223372036854775808").status_code == 422
 
+            # Out-of-int64-range /api/favorites?type=... returns clean 200 empty (never 500)
+            fav_dir = dec_dir / "favorite"
+            fav_dir.mkdir(exist_ok=True)
+            with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+                fdb.execute("CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, content TEXT);")
+                fdb.commit()
+            fav_over = client.get("/api/favorites?type=99999999999999999999")
+            assert fav_over.status_code == 200
+            assert fav_over.json()["total"] == 0
+
             res = client.post("/api/sync")
             assert res.status_code == 200
             log_text = " ".join(res.json()["log"])
             assert fake_wxid not in log_text
             assert "developer_name" not in log_text
             assert "token=abc" not in log_text
+
+    # Lifespan closes reader.shards on TestClient exit
+    close_spy = MagicMock(wraps=app_reader.shards.close)
+    app_reader.shards.close = close_spy
+    with authenticated_api_client(app):
+        pass
+    close_spy.assert_called_once()

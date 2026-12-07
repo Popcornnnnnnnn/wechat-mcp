@@ -26,6 +26,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 logger = logging.getLogger("wechat_mcp.db.favorites")
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 FAV_TYPE_NAMES: Dict[int, str] = {
     1: "text",
@@ -308,10 +310,15 @@ class FavoritesReader:
         if type_filter is None or isinstance(type_filter, bool) or type_filter == "":
             return None
         if isinstance(type_filter, int):
-            return type_filter
+            return type_filter if (_INT64_MIN <= type_filter <= _INT64_MAX) else None
         raw = _coerce_text(type_filter).strip().lower()
-        if raw.isascii() and raw.isdigit():
-            return int(raw)
+        digits = raw[1:] if raw[:1] in ("+", "-") else raw
+        if digits and digits.isascii() and digits.isdigit():
+            try:
+                val = int(raw)
+            except ValueError:
+                return None
+            return val if (_INT64_MIN <= val <= _INT64_MAX) else None
         return _FAV_NAME_TO_TYPE.get(raw)
 
     def _resolve_name(self, username: str) -> str:
@@ -457,6 +464,14 @@ class FavoritesReader:
                     params.append(resolved_type)
                 since_int = _safe_int(since)
                 until_int = _safe_int(until)
+                if since_int is not None:
+                    if since_int > _INT64_MAX:
+                        return True, []
+                    since_int = max(_INT64_MIN, since_int)
+                if until_int is not None:
+                    if until_int < _INT64_MIN:
+                        return True, []
+                    until_int = min(_INT64_MAX, until_int)
                 if since_int is not None and "update_time" in existing_cols:
                     where.append("update_time >= ?")
                     params.append(since_int)

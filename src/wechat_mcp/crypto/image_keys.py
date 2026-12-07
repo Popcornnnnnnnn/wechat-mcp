@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 from pathlib import Path
 import re
@@ -177,9 +178,12 @@ def collect_v2_dat_samples(
                 continue
             try:
                 fh = os.fdopen(fd, "rb")
-            except BaseException:
+            except Exception:
                 os.close(fd)
                 continue
+            except BaseException:
+                os.close(fd)
+                raise
             try:
                 with fh:
                     info = os.fstat(fh.fileno())
@@ -305,7 +309,7 @@ def derive_v2_image_keys(
     if base.is_symlink() or not base.is_dir():
         return None
 
-    v2_samples = list(samples)[:16] if samples is not None else collect_v2_dat_samples(base)
+    v2_samples = list(itertools.islice(samples, 16)) if samples is not None else collect_v2_dat_samples(base)
     if not v2_samples:
         return None
 

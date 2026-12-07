@@ -51,16 +51,41 @@ class ContentDecodeError(ValueError):
     pass
 
 
+def _drop_incomplete_utf8_tail(raw: bytes) -> bytes:
+    if not raw:
+        return raw
+    n = len(raw)
+    start = max(0, n - 4)
+    i = n - 1
+    while i >= start and (raw[i] & 0xC0) == 0x80:
+        i -= 1
+    if i < start:
+        return raw
+    lead = raw[i]
+    if lead < 0x80:
+        return raw
+    if (lead & 0xE0) == 0xC0:
+        expected = 2
+    elif (lead & 0xF0) == 0xE0:
+        expected = 3
+    elif (lead & 0xF8) == 0xF0:
+        expected = 4
+    else:
+        return raw
+    if n - i < expected:
+        return raw[:i]
+    return raw
+
+
 def truncate_utf8_bytes(value: str | bytes, max_bytes: int) -> str:
     """Truncate text or UTF-8 bytes to at most *max_bytes* UTF-8 bytes safely."""
     cap = max(1, int(max_bytes))
     raw = value.encode("utf-8", errors="replace") if isinstance(value, str) else value
-    if len(raw) <= cap:
-        return raw.decode("utf-8", errors="replace")
-    cut = cap
-    while cut > 0 and (raw[cut] & 0xC0) == 0x80 and (cap - cut) < 4:
-        cut -= 1
-    return raw[:cut].decode("utf-8", errors="replace")
+    sliced = _drop_incomplete_utf8_tail(raw[:cap])
+    decoded = sliced.decode("utf-8", errors="replace")
+    while decoded and len(decoded.encode("utf-8")) > cap:
+        decoded = decoded[:-1]
+    return decoded
 
 
 def _decompress_zlib_bounded(payload: bytes, cap: int, wbits: int) -> Tuple[bytes, bool]:
@@ -84,32 +109,53 @@ def _decompress_zlib_with_fallback(payload: bytes, cap: int) -> Tuple[bytes, boo
         return _decompress_zlib_bounded(payload, cap, -15)
 
 
+def _validate_zstd_frames_bounded(
+    dctx: "zstandard.ZstdDecompressor", payload: bytes, cap: int
+) -> None:
+    remaining = payload
+    total = 0
+    slice_sz = 4096
+    while remaining:
+        dobj = dctx.decompressobj()
+        offset = 0
+        while offset < len(remaining):
+            chunk = remaining[offset : offset + slice_sz]
+            offset += len(chunk)
+            out = dobj.decompress(chunk)
+            total += len(out)
+            if total > cap:
+                raise ContentOverflowError("Decompressed zstd stream exceeds bounded cap")
+            if dobj.eof:
+                remaining = dobj.unused_data + remaining[offset:]
+                break
+        else:
+            if not dobj.eof:
+                raise zstandard.ZstdError("Incomplete zstandard frame")
+            remaining = dobj.unused_data
+        if remaining and not remaining.startswith(ZSTD_MAGIC):
+            raise zstandard.ZstdError("Unexpected trailing data after zstandard frame")
+
+
 def _decompress_zstd_bounded(payload: bytes, cap: int) -> Tuple[bytes, bool]:
     dctx = zstandard.ZstdDecompressor()
     chunks: list[bytes] = []
     total = 0
     truncated = False
-    for chunk in dctx.read_to_iter(io.BytesIO(payload), write_size=_ZSTD_READ_CHUNK):
-        if total + len(chunk) > cap:
-            needed = cap - total
-            if needed > 0:
-                chunks.append(chunk[:needed])
-            truncated = True
-            break
-        chunks.append(chunk)
-        total += len(chunk)
+    with dctx.stream_reader(io.BytesIO(payload), read_across_frames=True) as reader:
+        while True:
+            chunk = reader.read(min(_ZSTD_READ_CHUNK, cap + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                truncated = True
+                break
 
     if not truncated:
-        remaining = payload
-        while remaining:
-            dobj = dctx.decompressobj()
-            dobj.decompress(remaining)
-            if not dobj.eof:
-                raise zstandard.ZstdError("Incomplete zstandard frame")
-            remaining = dobj.unused_data
-            if remaining and not remaining.startswith(ZSTD_MAGIC):
-                break
-    return b"".join(chunks), truncated
+        _validate_zstd_frames_bounded(dctx, payload, cap)
+        return b"".join(chunks), False
+    return b"".join(chunks)[:cap], True
 
 
 def decompress_content(

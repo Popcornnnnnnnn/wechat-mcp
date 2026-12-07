@@ -36,7 +36,7 @@ def invoking_user_owner() -> tuple[int, int] | None:
         uid = int(sudo_uid.strip())
     except ValueError:
         return None
-    if uid < 0:
+    if uid < 0 or uid > 0xFFFFFFFF:
         return None
 
     sudo_gid = os.environ.get("SUDO_GID")
@@ -46,7 +46,7 @@ def invoking_user_owner() -> tuple[int, int] | None:
             gid = int(sudo_gid.strip())
         except ValueError:
             return None
-        if gid < 0:
+        if gid < 0 or gid > 0xFFFFFFFF:
             return None
 
     try:
@@ -240,7 +240,13 @@ def open_private_input(path: Path, *, require_owner: bool = False):
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise OSError("Expected a regular file for private input")
-        if info.st_uid == os.geteuid():
+        euid = os.geteuid()
+        allowed_uids = {euid}
+        if euid == 0:
+            sudo_owner = invoking_user_owner()
+            if sudo_owner is not None:
+                allowed_uids.add(sudo_owner[0])
+        if info.st_uid in allowed_uids:
             mode = stat.S_IMODE(info.st_mode)
             target_mode = mode & 0o600
             if mode != target_mode:
