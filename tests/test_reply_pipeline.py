@@ -9,11 +9,14 @@ import sys
 import threading
 import time
 
+import urllib.request
+
 import pytest
 
 from wechat_mcp.reply import (
     CommandTransport,
     DeliveryState,
+    HttpSendTransport,
     IncomingMessage,
     ListSource,
     NoopTransport,
@@ -387,8 +390,8 @@ def test_command_transport_rejects_empty_or_stateless_output():
     assert stateless.send(OutboundRequest("k_nostate", "t", "b")).state == DeliveryState.FAILED
 
 
-def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path):
-    """ReplyEngine._deliver_one persists STAGED and AWAITING_APPROVAL without tripping circuit breaker."""
+def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path, monkeypatch):
+    """ReplyEngine._deliver_one persists STAGED and scopes bridge_approval_required to HttpSendTransport."""
     led = OutboundLedger(tmp_path / "q.sqlite")
     rs = RuleSet([ReplyRule("r", "hi", match="any")])
 
@@ -407,7 +410,7 @@ def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path):
     assert row_staged is not None and row_staged["state"] == "staged"
     assert row_staged["last_error"] is None
 
-    # 2. AWAITING_APPROVAL transport result marks bridge_approval_required without counting failure
+    # 2. Non-HTTP transport returning AWAITING_APPROVAL stays locally approvable
     led2 = OutboundLedger(tmp_path / "q2.sqlite")
     eng_ap = ReplyEngine(
         led2,
@@ -422,4 +425,32 @@ def test_flush_handles_staged_and_bridge_awaiting_approval(tmp_path):
     assert led2.queue_state()["consecutive_failures"] == 0
     row_ap = led2.get("reply:wxid_alice:202")
     assert row_ap is not None and row_ap["state"] == "awaiting_approval"
-    assert led2.approve("reply:wxid_alice:202")["status"] == "bridge_approval_required"
+    assert led2.approve("reply:wxid_alice:202")["updated"] is True
+
+    # 3. HttpSendTransport HTTP 202 sets bridge_approval_required and blocks local re-approve
+    class _Fake202:
+        status = 202
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def read(self):
+            return b'{"status":"approval_required","approval_id":"apr_eng"}'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_kw: _Fake202())
+    led3 = OutboundLedger(tmp_path / "q3.sqlite")
+    eng_bridge = ReplyEngine(
+        led3,
+        rs,
+        self_wxid="me",
+        transport=HttpSendTransport("http://127.0.0.1:19999/send", allowed_targets=["wxid_alice"]),
+    )
+    eng_bridge.ingest([_msg(msg_id=203)])
+    br_stats = eng_bridge.flush()
+    assert br_stats["awaiting_approval"] == 1
+    assert br_stats["failed"] == 0
+    assert led3.queue_state()["consecutive_failures"] == 0
+    assert led3.approve("reply:wxid_alice:203")["status"] == "bridge_approval_required"

@@ -19,7 +19,7 @@ from wechat_mcp.reply.models import (
 )
 from wechat_mcp.reply.rules import RuleSet
 from wechat_mcp.reply.sources import MessageSource
-from wechat_mcp.reply.transport import NoopTransport, SendTransport
+from wechat_mcp.reply.transport import HttpSendTransport, NoopTransport, SendTransport
 from wechat_mcp.send_policy import SendSafetyPolicy, compute_reply_jitter
 
 logger = logging.getLogger("wechat_mcp.reply.engine")
@@ -150,10 +150,15 @@ class ReplyEngine:
             self.ledger.mark_staged(req.idempotency_key)
             stats["staged"] = stats.get("staged", 0) + 1
         elif result.state == DeliveryState.AWAITING_APPROVAL:
+            meta_upd = (
+                {"bridge_approval_required": True}
+                if isinstance(self.transport, HttpSendTransport)
+                else None
+            )
             self.ledger.mark_awaiting_approval(
                 req.idempotency_key,
                 result.detail,
-                metadata_update={"bridge_approval_required": True},
+                metadata_update=meta_upd,
             )
             stats["awaiting_approval"] = stats.get("awaiting_approval", 0) + 1
         elif result.state == DeliveryState.UNWIRED:

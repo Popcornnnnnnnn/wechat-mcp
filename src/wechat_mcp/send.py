@@ -201,7 +201,21 @@ def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str
             "idempotency_key already exists for a different target or body"
         )
     if status == "staged_conflict":
-        if detail.get("state") == DeliveryState.STAGED.value:
+        existing_meta: Dict[str, Any] = {}
+        raw_meta = detail.get("metadata")
+        if isinstance(raw_meta, dict):
+            existing_meta = raw_meta
+        elif isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    existing_meta = parsed
+            except json.JSONDecodeError:
+                pass
+        if (
+            detail.get("state") == DeliveryState.STAGED.value
+            and bool(existing_meta.get("draft_only"))
+        ):
             raise IdempotencyConflictError(
                 "idempotency_key is already staged as a draft; use a new idempotency_key to send for real"
             )

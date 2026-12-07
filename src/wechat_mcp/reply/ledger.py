@@ -79,6 +79,8 @@ def _check_existing_claim(
     mode_mismatch = bool(existing_meta.get("draft_only")) != is_draft
 
     if existing["state"] == DeliveryState.STAGED.value:
+        if "draft_only" in existing_meta:
+            return ("staged_conflict", existing) if mode_mismatch else ("staged", existing)
         return ("staged", existing) if is_draft else ("staged_conflict", existing)
     if (
         existing["state"] == DeliveryState.SENDING.value
@@ -344,7 +346,8 @@ class OutboundLedger:
         now = time.time()
         req_meta = _parse_metadata_dict(req.metadata)
         is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
-        meta = json.dumps(req_meta, ensure_ascii=False) if req_meta else None
+        req_meta["draft_only"] = is_draft
+        meta = json.dumps(req_meta, ensure_ascii=False)
         body_hash = normalize_body_hash(req.body)
         lease = max(1.0, float(lease_seconds))
         with contextlib.closing(self._immediate_conn()) as conn:
@@ -397,10 +400,13 @@ class OutboundLedger:
                     conn.execute("ROLLBACK;")
                     return existing_outcome
 
+                existing_meta = _parse_metadata_dict(existing.get("metadata"))
+                merged_meta = {**existing_meta, **req_meta}
+                meta_json = json.dumps(merged_meta, ensure_ascii=False)
                 conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, body_hash = ?, updated_at = ? "
+                    "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
                     "WHERE idempotency_key = ?;",
-                    (DeliveryState.SENDING.value, body_hash, now, req.idempotency_key),
+                    (DeliveryState.SENDING.value, body_hash, meta_json, now, req.idempotency_key),
                 )
                 updated = dict(
                     conn.execute(
@@ -607,7 +613,8 @@ class OutboundLedger:
         body_hash = normalize_body_hash(req.body)
         req_meta = _parse_metadata_dict(req.metadata)
         is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
-        meta = json.dumps(req_meta, ensure_ascii=False) if req_meta else None
+        req_meta["draft_only"] = is_draft
+        meta = json.dumps(req_meta, ensure_ascii=False)
 
         with contextlib.closing(self._immediate_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -716,12 +723,14 @@ class OutboundLedger:
                             ),
                         )
                     else:
+                        merged_await_meta = {**existing_meta, **req_meta}
                         conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, updated_at = ? "
+                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
                             "WHERE idempotency_key = ?;",
                             (
                                 DeliveryState.AWAITING_APPROVAL.value,
                                 body_hash,
+                                json.dumps(merged_await_meta, ensure_ascii=False),
                                 now_ts,
                                 req.idempotency_key,
                             ),

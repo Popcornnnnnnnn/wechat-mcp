@@ -361,6 +361,30 @@ def test_stage_draft_ledger_dedupe_conflict_and_quota_exemption(tmp_path, monkey
     ):
         send_mod.send_text("filehelper", "draft text", "stage_k1", draft_only=False, policy=policy)
 
+    # Symmetric check: bridge global-stage on a non-draft send deduplicates on same mode
+    # and rejects draft_only=True reuse on that same idempotency_key
+    global_calls: list[dict] = []
+
+    def fake_global_stage(request, timeout):
+        global_calls.append(json.loads(request.data.decode("utf-8")))
+        return _FakeResponse(b'{"status":"ok","state":"staged","draft_only":false}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_global_stage)
+    gs1 = send_mod.send_text("filehelper", "global staged", "stage_global_1", draft_only=False, policy=policy)
+    assert gs1["status"] == "staged"
+    assert gs1["deduplicated"] is False
+    assert json.loads(ledger.get("stage_global_1")["metadata"])["draft_only"] is False
+
+    gs_dup = send_mod.send_text("filehelper", "global staged", "stage_global_1", draft_only=False, policy=policy)
+    assert gs_dup["status"] == "staged"
+    assert gs_dup["deduplicated"] is True
+    assert len(global_calls) == 1
+
+    with pytest.raises(send_mod.IdempotencyConflictError, match="different draft_only mode"):
+        send_mod.send_text("filehelper", "global staged", "stage_global_1", draft_only=True, policy=policy)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_bridge)
+
     # Staged rows must not persist raw adapter payloads in last_error
     assert row["last_error"] is None
 
