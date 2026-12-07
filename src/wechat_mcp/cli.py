@@ -317,7 +317,10 @@ def mcp(
     if demo:
         from wechat_mcp.demo import create_demo_workspace
 
-        ws = create_demo_workspace(demo_dir)
+        try:
+            ws = create_demo_workspace(demo_dir)
+        except (ValueError, OSError) as exc:
+            raise click.ClickException(str(exc)) from exc
         click.echo(
             f"Starting FastMCP DEMO server (synthetic data only) at {ws.root_dir}...",
             err=True,
@@ -973,7 +976,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
     if clean:
         try:
             removed = clean_demo_workspace(demo_dir)
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             raise click.ClickException(str(exc)) from exc
         target = str(Path(demo_dir).expanduser().resolve()) if demo_dir else str(default_demo_dir().resolve())
         if as_json:
@@ -986,7 +989,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 
     try:
         ws = create_demo_workspace(demo_dir, force=reset)
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
     payload = {
         "schema": "wechat.core.demo.v1",

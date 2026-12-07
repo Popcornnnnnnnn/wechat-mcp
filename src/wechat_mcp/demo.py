@@ -455,6 +455,13 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
     }
 
 
+def _assert_no_symlink_subpaths(base: Path) -> None:
+    for rel in _DEMO_SUBPATHS:
+        target = base / rel
+        if target.is_symlink():
+            raise ValueError(f"Refusing to traverse symlinked demo subpath: {target}")
+
+
 def create_demo_workspace(
     root_dir: Optional[Path | str] = None,
     *,
@@ -464,6 +471,8 @@ def create_demo_workspace(
     raw_base = Path(root_dir).expanduser() if root_dir else default_demo_dir()
     if raw_base.is_symlink():
         raise ValueError(f"Refusing to use symlinked demo directory: {raw_base}")
+    if raw_base.exists() and not raw_base.is_dir():
+        raise ValueError(f"Demo path exists and is not a directory: {raw_base}")
     base = raw_base.resolve()
     marker_path = base / _DEMO_MARKER
 
@@ -471,6 +480,9 @@ def create_demo_workspace(
         if not marker_path.is_file():
             raise ValueError(f"Refusing to reset non-demo directory without {_DEMO_MARKER}: {base}")
         _remove_demo_subpaths(base)
+
+    if base.exists():
+        _assert_no_symlink_subpaths(base)
 
     cfg = _build_demo_config(base)
     if marker_path.is_file() and cfg.decrypted_dir.is_dir():

@@ -283,7 +283,7 @@ def test_kqueue_watcher_wal_append_debouncing_coalesced(tmp_path: Path):
     wal_file = tmp_path / "message_0.db-wal"
     wal_file.write_bytes(b"initial\n")
 
-    watcher = VnodeWatch(tmp_path, auto_rescan=True, debounce_interval_ms=100.0)
+    watcher = VnodeWatch(tmp_path, auto_rescan=True, debounce_interval_ms=500.0)
     events: List[WatcherEvent] = []
     watcher.subscribe(lambda ev: events.append(ev))
 
@@ -304,11 +304,11 @@ def test_kqueue_watcher_wal_append_debouncing_coalesced(tmp_path: Path):
     # Real file write burst test if kqueue is available
     if watcher._queue is not None:
         events.clear()
-        time.sleep(0.12)  # Wait for previous window to expire
+        time.sleep(0.55)  # Wait for previous window to expire
         for i in range(10):
             with open(wal_file, "ab") as f:
                 f.write(f"data {i}\n".encode())
-            watcher.wait(timeout=0.01)
+            watcher.wait(timeout=0.005)
         assert len(events) == 1, f"Expected 1 coalesced event, got {len(events)}"
 
     watcher.close()

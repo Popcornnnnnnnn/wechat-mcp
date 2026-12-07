@@ -188,3 +188,31 @@ def test_demo_reset_marker_guard_reseed_and_send_isolation(
     )
     assert send_res["error_type"] == "DemoModeSendDisabled"
     assert not forbidden_ledger.exists()
+
+    # 5. Symlinked demo subpath is refused on no-force create/reseed without mutating external files
+    import shutil
+
+    ext_dir = tmp_path / "external_decrypted"
+    (ext_dir / "contact").mkdir(parents=True)
+    ext_sentinel = ext_dir / "contact" / "contact.db"
+    ext_sentinel.write_text("external-data", encoding="utf-8")
+
+    (sandbox / ".demo-ready.json").unlink()
+    shutil.rmtree(sandbox / "decrypted")
+    (sandbox / "decrypted").symlink_to(ext_dir)
+    with pytest.raises(ValueError):
+        create_demo_workspace(sandbox)
+    assert ext_sentinel.read_text(encoding="utf-8") == "external-data"
+
+    # 6. CLI handles invalid non-directory file & symlink demo-dir cleanly with ClickException
+    existing_file = tmp_path / "not_a_dir.txt"
+    existing_file.write_text("file", encoding="utf-8")
+    res_file_dir = CliRunner().invoke(main, ["demo", "--dir", str(existing_file)])
+    assert res_file_dir.exit_code != 0
+    assert res_file_dir.exception is None or isinstance(res_file_dir.exception, SystemExit)
+    assert "not a directory" in res_file_dir.output.lower()
+
+    res_mcp_symlink = CliRunner().invoke(main, ["mcp", "--demo", "--demo-dir", str(symlink_demo)])
+    assert res_mcp_symlink.exit_code != 0
+    assert res_mcp_symlink.exception is None or isinstance(res_mcp_symlink.exception, SystemExit)
+    assert "symlink" in res_mcp_symlink.output.lower()
