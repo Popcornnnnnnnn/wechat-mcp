@@ -4,6 +4,7 @@
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
 [![FastMCP Tools](https://img.shields.io/badge/FastMCP-40%20Tools-success)](https://modelcontextprotocol.io/)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 [English](README.md) | **简体中文**
 
@@ -113,3 +114,4 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 - [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 40 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
 - [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 Whisper/STT）、客户端配置与 FAQ
 - 基于 [GPL-3.0-or-later](LICENSE) 开源协议发布
+- 社区支持：[LINUX DO](https://linux.do/)

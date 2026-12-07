@@ -4,6 +4,7 @@
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
 [![FastMCP Tools](https://img.shields.io/badge/FastMCP-40%20Tools-success)](https://modelcontextprotocol.io/)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 **English** | [简体中文](README_CN.md)
 
@@ -113,3 +114,4 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 40 MCP tools, Resources & Prompts, SSE push, and REST endpoints
 - [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including Whisper/STT), client snippets, and FAQ
 - Licensed under [GPL-3.0-or-later](LICENSE)
+- Community: [LINUX DO](https://linux.do/)
