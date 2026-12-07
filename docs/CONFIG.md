@@ -121,6 +121,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_EXCLUDED_CONTACTS` | Empty | Comma-separated contact wxids, remarks, nicknames, or aliases hidden by `PrivacyPolicy` |
 | `WECHAT_EXCLUDED_GROUPS` | Empty | Comma-separated `@chatroom` IDs or group display names hidden by `PrivacyPolicy` |
 | `WECHAT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
+| `WECHAT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 38 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
 | `WECHAT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
 
 ## REST authentication and private files

@@ -811,3 +811,56 @@ def test_mcp_resources_prompts_and_include_index_preserve_48_tools(tmp_path: Pat
     assert {r["source_kind"] for r in combined["index_results"]} == {"favorite", "chat"}
     assert combined["favorite_matches"] == 1
 
+
+def test_core_only_env_var_and_serve_flag_forwarding(
+    tmp_path: Path, test_reader: HistoryReader, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WECHAT_MCP_CORE_ONLY env var and `serve --core-only` expose only the 38 core tools unless overridden."""
+    from click.testing import CliRunner
+
+    from wechat_mcp.cli import main
+
+    monkeypatch.setenv("WECHAT_MCP_CORE_ONLY", "1")
+    env_core = create_mcp_server(reader=test_reader)
+    env_tools = asyncio.run(env_core.list_tools())
+    assert len(env_tools) == 38
+    assert env_core.call_tool_sync("wechat_chats")["error_type"] == "ToolNotFound"
+
+    explicit_full = create_mcp_server(reader=test_reader, core_only=False)
+    full_tools = asyncio.run(explicit_full.list_tools())
+    assert len(full_tools) == 48
+
+    # serve --mode mcp --core-only and --mode all --core-only forward core_only=True
+    monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
+    seen_core_only: list[bool] = []
+
+    class _FakeServer:
+        def run(self, **_kwargs):
+            return None
+
+    def _fake_create(*_args, **kwargs):
+        seen_core_only.append(bool(kwargs.get("core_only")))
+        return _FakeServer()
+
+    dummy_cfg = Config(
+        db_dir=tmp_path / "db",
+        wechat_base_dir=tmp_path / "base",
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=tmp_path / "dec",
+        decoded_image_dir=tmp_path / "imgs",
+        runtime_dir=tmp_path / "rt",
+        wxid="wxid_self",
+    )
+    monkeypatch.setattr("wechat_mcp.mcp.create_mcp_server", _fake_create)
+    monkeypatch.setattr("wechat_mcp.cli._load_cli_config_strict", lambda *_a, **_kw: (dummy_cfg, None))
+    monkeypatch.setattr("wechat_mcp.cli.load_config", lambda *_a, **_kw: dummy_cfg)
+    monkeypatch.setattr("wechat_mcp.api.create_api_app", lambda *_a, **_kw: object())
+    monkeypatch.setattr("uvicorn.run", lambda *_a, **_kw: None)
+
+    res_mcp = CliRunner().invoke(main, ["serve", "--mode", "mcp", "--core-only"])
+    assert res_mcp.exit_code == 0, res_mcp.output
+    res_all = CliRunner().invoke(main, ["serve", "--mode", "all", "--core-only"])
+    assert res_all.exit_code == 0, res_all.output
+    assert seen_core_only == [True, True]
+
+

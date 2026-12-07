@@ -238,6 +238,8 @@ def send_text(
     blocked_targets: Optional[Sequence[str]] = None,
     policy: Optional[SendSafetyPolicy] = None,
     bypass_approval: bool = False,
+    draft_only: bool = False,
+    display_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send one text message through the configured optional HTTP adapter.
 
@@ -287,7 +289,9 @@ def send_text(
     # Validate adapter URL scheme before touching disk; allowlist enforcement
     # (including filehelper exemption & approval overrides) runs in claim_for_send_guarded.
     transport_allowed: Tuple[str, ...] = ()
-    if resolved_policy.require_allowlist and not bypass_approval and resolved_policy.approval_mode == "off":
+    if resolved_policy.require_allowlist and (
+        draft_only or (not bypass_approval and resolved_policy.approval_mode == "off")
+    ):
         transport_allowed = tuple(sorted(resolved_policy.effective_allowlist()))
 
     transport = HttpSendTransport(
@@ -302,16 +306,41 @@ def send_text(
         resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
     )
 
-    req = OutboundRequest(idempotency_key=key, target=clean_target, body=body)
+    meta: Dict[str, Any] = {}
+    if draft_only:
+        meta["draft_only"] = True
+    clean_display = (
+        display_name.strip() if isinstance(display_name, str) and display_name.strip() else ""
+    )
+    if clean_display:
+        meta["display_name"] = clean_display
+
+    req = OutboundRequest(
+        idempotency_key=key,
+        target=clean_target,
+        body=body,
+        metadata=meta,
+    )
     claim_status, existing = active_ledger.claim_for_send_guarded(
         req,
         resolved_policy,
         bypass_approval=bypass_approval,
+        draft_only=draft_only,
     )
     if claim_status == "sent":
         return {
             "schema": "wechat.core.v1",
             "status": "ok",
+            "target": clean_target,
+            "idempotency_key": key,
+            "deduplicated": True,
+            "result": (existing or {}).get("last_error") or "",
+        }
+    if claim_status == "staged":
+        return {
+            "schema": "wechat.core.v1",
+            "status": "staged",
+            "draft_only": True,
             "target": clean_target,
             "idempotency_key": key,
             "deduplicated": True,
@@ -351,6 +380,9 @@ def send_text(
     if outcome.state == DeliveryState.SENT:
         active_ledger.mark_sent(key)
         status = "ok"
+    elif outcome.state == DeliveryState.STAGED:
+        active_ledger.mark_staged(key, outcome.detail)
+        status = "staged"
     else:
         active_ledger.mark_failed(
             key,
@@ -359,7 +391,7 @@ def send_text(
         )
         status = "failed"
 
-    return {
+    out: Dict[str, Any] = {
         "schema": "wechat.core.v1",
         "status": status,
         "target": clean_target,
@@ -367,6 +399,9 @@ def send_text(
         "deduplicated": False,
         "result": outcome.detail,
     }
+    if status == "staged" or draft_only:
+        out["draft_only"] = True
+    return out
 
 
 def approve_and_send(

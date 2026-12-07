@@ -23,7 +23,7 @@ Package: `src/wechat_mcp/reply/`
 | Module | Role |
 |---|---|
 | `models.py` | `IncomingMessage`, `OutboundRequest`, `SendResult`, `DeliveryState` |
-| `ledger.py` | Durable idempotent outbound queue (`pending`/`sending`/`unwired`/`sent`/`failed`/`awaiting_approval`/`rejected`) |
+| `ledger.py` | Durable idempotent outbound queue (`pending`/`sending`/`staged`/`unwired`/`sent`/`failed`/`awaiting_approval`/`rejected`) |
 | `rules.py` | Declarative match + body templating |
 | `sources.py` | `ListSource`, `ReaderPollSource` (polls `HistoryReader`) |
 | `transport.py` | `NoopTransport` (default), `CommandTransport`, and `HttpSendTransport` |
@@ -108,6 +108,7 @@ Requirements / caveats:
   window is resized.
 - WeChat's login panel is Secure-Input protected, so log in manually; `wxsend` drives
   the logged-in window only.
+- **Draft-only staging (`draft_only=True` / `wechat-mcp send --stage`):** When pairing with `wechat-send-bridge` (`POST /send`), passing `draft_only=True` in `wechat_core_send_text` or `--stage` in `wechat-mcp send` pastes the draft into the WeChat composer without pressing Send, fails closed unless the adapter explicitly confirms `state="staged"` or `draft_only=true`, records `state="staged"` in `OutboundLedger` without consuming send-rate/daily quotas, and blocks reusing the same `idempotency_key` for a non-draft send.
 
 ## Safety & Outbound Guardrails
 

@@ -131,10 +131,29 @@ class HttpSendTransport:
         if self.allowed_targets and req.target not in self.allowed_targets:
             return SendResult(DeliveryState.FAILED, "target is not in allowed_targets")
 
-        payload = {
-            "user_id": req.target,
-            "message": [{"type": "text", "data": {"text": req.body}}],
-        }
+        meta = req.metadata if isinstance(req.metadata, dict) else {}
+        draft_only = bool(meta.get("draft_only"))
+        display_name = str(meta.get("display_name") or "").strip()
+        is_group = meta.get("is_group")
+
+        parsed_path = urllib.parse.urlparse(self.api_url).path.rstrip("/")
+        use_bridge_schema = draft_only or parsed_path.endswith("/send")
+        if use_bridge_schema:
+            payload: dict[str, object] = {
+                "target": req.target,
+                "text": req.body,
+                "draft_only": draft_only,
+            }
+            if display_name:
+                payload["display_name"] = display_name
+            if isinstance(is_group, bool):
+                payload["is_group"] = is_group
+        else:
+            payload = {
+                "user_id": req.target,
+                "message": [{"type": "text", "data": {"text": req.body}}],
+            }
+
         request = urllib.request.Request(
             self.api_url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -166,6 +185,20 @@ class HttpSendTransport:
 
         status_ok = str(data.get("status", "")).lower() == "ok"
         retcode_ok = "retcode" not in data or data.get("retcode") == 0
+        state_val = str(data.get("state", "")).lower()
+
+        if draft_only:
+            if status_ok and retcode_ok and (
+                state_val == "staged" or data.get("draft_only") is True
+            ):
+                return SendResult(DeliveryState.STAGED, stripped[:500])
+            return SendResult(
+                DeliveryState.FAILED,
+                f"draft_only rejected: adapter did not confirm staged state ({stripped[:400]})",
+            )
+
         if status_ok and retcode_ok:
+            if state_val == "staged":
+                return SendResult(DeliveryState.STAGED, stripped[:500])
             return SendResult(DeliveryState.SENT, stripped[:500])
         return SendResult(DeliveryState.FAILED, stripped[:500])
