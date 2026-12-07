@@ -47,7 +47,7 @@ flowchart LR
 | **聊天图片（`image_derive` 与 Apple Vision OCR）** | 自动（`V1` 固定密钥） | 自动（`V2` 离线推导） | 自动（`V2` 离线推导） | 仅处理本地已缓存文件（不从腾讯服务器拉取）。明文 / V1 / XOR 自动解码；4.1/4.2 **V2 `.dat`** 可直接依据本地 `kvcomm` 元数据离线推导并校验 AES/XOR 密钥（`wechat-mcp keys --image-keys-only`），也支持通过 `WECHAT_IMAGE_AES_KEY` 手动覆盖。 |
 | **聊天语音（`audio_derive` 与本地转文字）** | 支持 | 支持 | 支持 | SILK→WAV 解码依赖可选扩展 `wechat-mcp[media]`（`pilk`，**自 `v0.2.1` 起已随 Homebrew Bottle 内置**）；语音索引需配置本地 Whisper `ggml-*.bin` 模型（`WECHAT_WHISPER_MODEL`）或自定义 `WECHAT_TRANSCRIBE_CMD`。 |
 | **聊天视频（`media_export`）** | 支持 | 支持 | 支持 | 将本地 `msg/video/` 中已下载的 `.mp4` 原样导出为私有文件（`0600`）供 Agent 读取。需先在微信中打开/缓存视频；`wechat-mcp index` 暂不自动抽取视频帧或音轨建索引。 |
-| **发消息与自动回复（`send` / `reply`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读。** 外发能力完全委托给显式配置的外部 HTTP/命令适配器，因此具体支持的微信版本取决于所选发送后端。 |
+| **发消息与自动回复（`send` / `reply` / `send-queue`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读；启用后默认开启发送护栏。** 外发必须显式配置外部适配器，并默认启用白名单限制（仅允许 `filehelper` 与显式配置的 `WECHAT_SEND_ALLOWED_TARGETS`）、禁止群聊与 XML 载荷、正文 ≤500 字、SQLite 原子限流配额（单会话 `10s`、全局 `3s`、`3/分钟`、`25/小时`、`120/天`）、重复/群发去重、可选静默时段与人工审批队列（`send-queue`）及连续 2 次失败自动熔断暂停。护栏旨在降低误发、突发流量与失控循环风险，**并不承诺完全规避平台风控**；详见 [docs/REPLY.md](docs/REPLY.md)。 |
 
 <details>
 <summary><strong>手动安装步骤、CLI 命令与 MCP 客户端配置（供 Agent 或手动排查参考）</strong></summary>
@@ -115,6 +115,7 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 ## 文档索引与协议
 
 - [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 40 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
-- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 Whisper/STT）、客户端配置与 FAQ
+- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 Whisper/STT 与外发护栏）、客户端配置与 FAQ
+- [自动回复与外发安全护栏](docs/REPLY.md) — 规则管线、`SendSafetyPolicy` 限流配额、熔断器与 `send-queue` 审批 CLI
 - 基于 [GPL-3.0-or-later](LICENSE) 开源协议发布
 - 社区支持：[LINUX DO](https://linux.do/)

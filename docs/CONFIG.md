@@ -39,7 +39,24 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "send_api_token": null,
   "send_allowed_targets": [],
   "send_blocked_targets": [],
-  "send_timeout_seconds": 15.0
+  "send_timeout_seconds": 15.0,
+  "send_require_allowlist": true,
+  "send_allow_groups": false,
+  "send_min_target_interval_seconds": 10.0,
+  "send_min_global_interval_seconds": 3.0,
+  "send_max_per_minute": 3,
+  "send_max_per_hour": 25,
+  "send_max_per_day": 120,
+  "send_max_body_length": 500,
+  "send_block_xml_payloads": true,
+  "send_dedupe_window_seconds": 300.0,
+  "send_max_identical_targets_in_window": 2,
+  "send_quiet_hours": null,
+  "send_quiet_hours_exempt_self": true,
+  "send_circuit_breaker_threshold": 2,
+  "send_approval_mode": "off",
+  "send_reply_jitter_min_seconds": 2.0,
+  "send_reply_jitter_max_seconds": 6.0
 }
 ```
 
@@ -70,10 +87,27 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_IMAGE_XOR_KEY` | Auto-detected | Optional 1-byte XOR tail/legacy key override (e.g. `0xe5`) |
 | `WECHAT_SEND_API` | None | Optional HTTP send adapter URL (e.g. `http://127.0.0.1:<port>/send_private_msg`) |
 | `WECHAT_SEND_TOKEN` | None | Optional Bearer token for the outbound HTTP send adapter |
-| `WECHAT_SEND_ALLOWED_TARGETS` | Empty (allow all when adapter enabled) | Comma-separated session allowlist for outbound sending |
+| `WECHAT_SEND_ALLOWED_TARGETS` | Empty (`filehelper` always allowed unless blocked) | Comma-separated session allowlist for outbound sending |
 | `WECHAT_SEND_BLOCKED_TARGETS` | Empty | Comma-separated session blocklist for outbound sending |
 | `WECHAT_SEND_TIMEOUT` | `15.0` | Timeout in seconds for outbound HTTP adapter calls |
 | `WECHAT_SEND_LEDGER` | `<runtime_dir>/outbound.sqlite` | Path to the SQLite WAL outbound idempotency ledger |
+| `WECHAT_SEND_REQUIRE_ALLOWLIST` | `1` (`true`) | Require target to be in allowlist (`filehelper` exempt unless blocked); set `0` to opt out |
+| `WECHAT_SEND_ALLOW_GROUPS` | `0` (`false`) | Allow sending to `*@chatroom` group sessions when explicitly enabled |
+| `WECHAT_SEND_MIN_TARGET_INTERVAL` | `10.0` | Minimum seconds between consecutive sends to the same target |
+| `WECHAT_SEND_MIN_GLOBAL_INTERVAL` | `3.0` | Minimum seconds between any two outbound sends |
+| `WECHAT_SEND_MAX_PER_MINUTE` | `3` | Sliding 60s outbound send limit |
+| `WECHAT_SEND_MAX_PER_HOUR` | `25` | Sliding 1h outbound send quota |
+| `WECHAT_SEND_MAX_PER_DAY` | `120` | Outbound send quota since local midnight |
+| `WECHAT_SEND_MAX_BODY_LENGTH` | `500` | Maximum outbound text length in characters |
+| `WECHAT_SEND_BLOCK_XML` | `1` (`true`) | Reject raw XML / `appmsg` / `sysmsg` outbound payloads |
+| `WECHAT_SEND_DEDUPE_WINDOW_SECONDS` | `300.0` | Window in seconds for identical-body duplicate and broadcast dedupe |
+| `WECHAT_SEND_MAX_IDENTICAL_TARGETS` | `2` | Maximum other distinct targets permitted for the same normalized body within dedupe window |
+| `WECHAT_SEND_QUIET_HOURS` | None | Optional `"HH:MM-HH:MM"` quiet window (supports overnight spans like `"23:30-07:30"`) |
+| `WECHAT_SEND_QUIET_HOURS_EXEMPT_SELF` | `1` (`true`) | Exempt `filehelper` from `WECHAT_SEND_QUIET_HOURS` |
+| `WECHAT_SEND_CIRCUIT_BREAKER_THRESHOLD` | `2` | Auto-pause outbound queue after N consecutive delivery failures (`0` disables) |
+| `WECHAT_SEND_APPROVAL_MODE` | `off` | Approval gating mode: `off`, `non_allowlist`, or `all` |
+| `WECHAT_REPLY_JITTER_MIN_SECONDS` | `2.0` | Minimum human-like delay in seconds between `ReplyEngine` deliveries |
+| `WECHAT_REPLY_JITTER_MAX_SECONDS` | `6.0` | Maximum human-like delay in seconds between `ReplyEngine` deliveries |
 
 ## REST authentication and private files
 

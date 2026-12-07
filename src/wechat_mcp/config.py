@@ -24,6 +24,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from wechat_mcp.send_policy import (
+    parse_approval_mode,
+    parse_bool_flag,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_quiet_hours,
+    parse_targets,
+)
+
 
 class WeChatConfigError(Exception):
     """Raised when WeChat data paths or configuration cannot be resolved."""
@@ -86,6 +95,23 @@ class Config:
     send_allowed_targets: List[str] = field(default_factory=list)
     send_blocked_targets: List[str] = field(default_factory=list)
     send_timeout_seconds: float = 15.0
+    send_require_allowlist: bool = True
+    send_allow_groups: bool = False
+    send_min_target_interval_seconds: float = 10.0
+    send_min_global_interval_seconds: float = 3.0
+    send_max_per_minute: int = 3
+    send_max_per_hour: int = 25
+    send_max_per_day: int = 120
+    send_max_body_length: int = 500
+    send_block_xml_payloads: bool = True
+    send_dedupe_window_seconds: float = 300.0
+    send_max_identical_targets_in_window: int = 2
+    send_quiet_hours: Optional[str] = None
+    send_quiet_hours_exempt_self: bool = True
+    send_circuit_breaker_threshold: int = 2
+    send_approval_mode: str = "off"
+    send_reply_jitter_min_seconds: float = 2.0
+    send_reply_jitter_max_seconds: float = 6.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -123,6 +149,23 @@ class Config:
             "send_allowed_targets": list(self.send_allowed_targets),
             "send_blocked_targets": list(self.send_blocked_targets),
             "send_timeout_seconds": self.send_timeout_seconds,
+            "send_require_allowlist": self.send_require_allowlist,
+            "send_allow_groups": self.send_allow_groups,
+            "send_min_target_interval_seconds": self.send_min_target_interval_seconds,
+            "send_min_global_interval_seconds": self.send_min_global_interval_seconds,
+            "send_max_per_minute": self.send_max_per_minute,
+            "send_max_per_hour": self.send_max_per_hour,
+            "send_max_per_day": self.send_max_per_day,
+            "send_max_body_length": self.send_max_body_length,
+            "send_block_xml_payloads": self.send_block_xml_payloads,
+            "send_dedupe_window_seconds": self.send_dedupe_window_seconds,
+            "send_max_identical_targets_in_window": self.send_max_identical_targets_in_window,
+            "send_quiet_hours": self.send_quiet_hours,
+            "send_quiet_hours_exempt_self": self.send_quiet_hours_exempt_self,
+            "send_circuit_breaker_threshold": self.send_circuit_breaker_threshold,
+            "send_approval_mode": self.send_approval_mode,
+            "send_reply_jitter_min_seconds": self.send_reply_jitter_min_seconds,
+            "send_reply_jitter_max_seconds": self.send_reply_jitter_max_seconds,
         }
 
     @classmethod
@@ -271,6 +314,328 @@ def _read_config_file(
     except (OSError, ValueError):
         return path, {}
     return path, data if isinstance(data, dict) else {}
+
+
+def _read_config_file_strict(
+    config_file: Path | str | None = None,
+    *,
+    require_explicit: bool = False,
+) -> tuple[Path, Dict[str, Any]]:
+    """Read and validate config JSON strictly, raising WeChatConfigError on invalid JSON or missing explicit file."""
+    default = get_user_home() / ".config/wechat-mcp/config.json"
+    explicit = config_file if config_file is not None else os.environ.get("WECHAT_CONFIG_FILE")
+    path = Path(explicit if explicit is not None else default).expanduser()
+    if not path.exists():
+        if explicit is not None or require_explicit:
+            raise WeChatConfigError(f"Config file not found: {path}")
+        return path, {}
+    if not path.is_file():
+        raise WeChatConfigError(f"Config path is not a regular file: {path}")
+    try:
+        with path.open(encoding="utf-8") as source:
+            data = json.load(source)
+    except (OSError, ValueError) as exc:
+        raise WeChatConfigError(
+            f"Config file could not be read or parsed as JSON: {path}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise WeChatConfigError(f"Config file is not a JSON object: {path}")
+    bad_fields = [
+        k
+        for k in (
+            "db_dir",
+            "keys_file",
+            "decrypted_dir",
+            "decoded_image_dir",
+            "media_export_dir",
+            "audio_export_dir",
+            "runtime_dir",
+            "wxid",
+        )
+        if k in data and data[k] is not None and not isinstance(data[k], str)
+    ]
+    if bad_fields:
+        raise WeChatConfigError(
+            f"Invalid config field type for {', '.join(bad_fields)} (expected string)"
+        )
+    return path, data
+
+
+def _extract_send_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse outbound send adapter and safety policy settings from env + config JSON."""
+    send_api_url = (
+        os.environ.get("WECHAT_SEND_API")
+        or os.environ.get("ONEBOT_SEND_API")
+        or json_cfg.get("send_api_url")
+        or None
+    )
+    send_api_token = (
+        os.environ.get("WECHAT_SEND_TOKEN")
+        or os.environ.get("ONEBOT_TOKEN")
+        or json_cfg.get("send_api_token")
+        or None
+    )
+
+    raw_allowed = os.environ.get("WECHAT_SEND_ALLOWED_TARGETS")
+    send_allowed_targets = list(
+        parse_targets(
+            raw_allowed if raw_allowed is not None else json_cfg.get("send_allowed_targets")
+        )
+    )
+    raw_blocked = os.environ.get("WECHAT_SEND_BLOCKED_TARGETS")
+    send_blocked_targets = list(
+        parse_targets(
+            raw_blocked if raw_blocked is not None else json_cfg.get("send_blocked_targets")
+        )
+    )
+    env_send_timeout = os.environ.get("WECHAT_SEND_TIMEOUT")
+    env_onebot_timeout = os.environ.get("ONEBOT_SEND_TIMEOUT")
+    if env_send_timeout is not None and env_send_timeout != "":
+        send_timeout_val: Any = env_send_timeout
+        timeout_field = "WECHAT_SEND_TIMEOUT"
+    elif env_onebot_timeout is not None and env_onebot_timeout != "":
+        send_timeout_val = env_onebot_timeout
+        timeout_field = "ONEBOT_SEND_TIMEOUT"
+    elif json_cfg.get("send_timeout_seconds") is not None:
+        send_timeout_val = json_cfg["send_timeout_seconds"]
+        timeout_field = "send_timeout_seconds"
+    else:
+        send_timeout_val = 15.0
+        timeout_field = "send_timeout_seconds"
+    try:
+        send_timeout_seconds = parse_non_negative_float(
+            send_timeout_val, name=timeout_field
+        )
+    except ValueError as exc:
+        raise WeChatConfigError(str(exc)) from exc
+
+    def _cfg_value(*keys: str, default: Any = None) -> Any:
+        for k in keys:
+            if k in json_cfg and json_cfg[k] is not None:
+                return json_cfg[k]
+        return default
+
+    def _pick_source(env_name: str, *json_keys: str, default: Any) -> tuple[Any, str]:
+        raw = os.environ.get(env_name)
+        if raw is not None and raw != "":
+            return raw, env_name
+        return _cfg_value(*json_keys, default=default), json_keys[0]
+
+    def _load_bool(env_name: str, *json_keys: str, default: bool) -> bool:
+        val, field_name = _pick_source(env_name, *json_keys, default=default)
+        try:
+            return parse_bool_flag(val, name=field_name)
+        except ValueError as exc:
+            raise WeChatConfigError(str(exc)) from exc
+
+    def _load_float(env_name: str, *json_keys: str, default: float) -> float:
+        val, field_name = _pick_source(env_name, *json_keys, default=default)
+        try:
+            return parse_non_negative_float(val, name=field_name)
+        except ValueError as exc:
+            raise WeChatConfigError(str(exc)) from exc
+
+    def _load_int(env_name: str, *json_keys: str, default: int) -> int:
+        val, field_name = _pick_source(env_name, *json_keys, default=default)
+        try:
+            return parse_non_negative_int(val, name=field_name)
+        except ValueError as exc:
+            raise WeChatConfigError(str(exc)) from exc
+
+    send_require_allowlist = _load_bool(
+        "WECHAT_SEND_REQUIRE_ALLOWLIST", "send_require_allowlist", default=True
+    )
+    send_allow_groups = _load_bool(
+        "WECHAT_SEND_ALLOW_GROUPS", "send_allow_groups", default=False
+    )
+    send_min_target_interval_seconds = _load_float(
+        "WECHAT_SEND_MIN_TARGET_INTERVAL",
+        "send_min_target_interval_seconds",
+        "send_min_target_interval",
+        default=10.0,
+    )
+    send_min_global_interval_seconds = _load_float(
+        "WECHAT_SEND_MIN_GLOBAL_INTERVAL",
+        "send_min_global_interval_seconds",
+        "send_min_global_interval",
+        default=3.0,
+    )
+    send_max_per_minute = _load_int(
+        "WECHAT_SEND_MAX_PER_MINUTE", "send_max_per_minute", default=3
+    )
+    send_max_per_hour = _load_int(
+        "WECHAT_SEND_MAX_PER_HOUR", "send_max_per_hour", default=25
+    )
+    send_max_per_day = _load_int(
+        "WECHAT_SEND_MAX_PER_DAY", "send_max_per_day", default=120
+    )
+    send_max_body_length = _load_int(
+        "WECHAT_SEND_MAX_BODY_LENGTH", "send_max_body_length", default=500
+    )
+    send_block_xml_payloads = _load_bool(
+        "WECHAT_SEND_BLOCK_XML", "send_block_xml_payloads", "send_block_xml", default=True
+    )
+    send_dedupe_window_seconds = _load_float(
+        "WECHAT_SEND_DEDUPE_WINDOW_SECONDS",
+        "send_dedupe_window_seconds",
+        default=300.0,
+    )
+    send_max_identical_targets_in_window = _load_int(
+        "WECHAT_SEND_MAX_IDENTICAL_TARGETS",
+        "send_max_identical_targets_in_window",
+        "send_max_identical_targets",
+        default=2,
+    )
+
+    if "WECHAT_SEND_QUIET_HOURS" in os.environ:
+        raw_qh = os.environ["WECHAT_SEND_QUIET_HOURS"].strip() or None
+        qh_source = "WECHAT_SEND_QUIET_HOURS"
+    else:
+        cfg_qh = _cfg_value("send_quiet_hours", default=None)
+        if cfg_qh is not None and not isinstance(cfg_qh, str):
+            raise WeChatConfigError(
+                f"Invalid send_quiet_hours configuration: expected string or null, got {type(cfg_qh).__name__}"
+            )
+        raw_qh = cfg_qh.strip() or None if cfg_qh is not None else None
+        qh_source = "send_quiet_hours"
+    try:
+        parsed_qh = parse_quiet_hours(raw_qh)
+    except ValueError as exc:
+        raise WeChatConfigError(f"Invalid {qh_source}: {exc}") from exc
+    send_quiet_hours = (
+        f"{parsed_qh[0] // 60:02d}:{parsed_qh[0] % 60:02d}-"
+        f"{parsed_qh[1] // 60:02d}:{parsed_qh[1] % 60:02d}"
+        if parsed_qh is not None
+        else None
+    )
+
+    send_quiet_hours_exempt_self = _load_bool(
+        "WECHAT_SEND_QUIET_HOURS_EXEMPT_SELF",
+        "send_quiet_hours_exempt_self",
+        default=True,
+    )
+    send_circuit_breaker_threshold = _load_int(
+        "WECHAT_SEND_CIRCUIT_BREAKER_THRESHOLD",
+        "send_circuit_breaker_threshold",
+        default=2,
+    )
+
+    raw_approval = os.environ.get("WECHAT_SEND_APPROVAL_MODE")
+    if raw_approval is not None and raw_approval != "":
+        approval_source = "WECHAT_SEND_APPROVAL_MODE"
+    else:
+        raw_approval = _cfg_value("send_approval_mode", default="off")
+        approval_source = "send_approval_mode"
+    try:
+        send_approval_mode = parse_approval_mode(raw_approval)
+    except ValueError as exc:
+        raise WeChatConfigError(f"Invalid {approval_source}: {exc}") from exc
+
+    send_reply_jitter_min_seconds = _load_float(
+        "WECHAT_REPLY_JITTER_MIN_SECONDS",
+        "send_reply_jitter_min_seconds",
+        "reply_jitter_min_seconds",
+        default=2.0,
+    )
+    send_reply_jitter_max_seconds = max(
+        send_reply_jitter_min_seconds,
+        _load_float(
+            "WECHAT_REPLY_JITTER_MAX_SECONDS",
+            "send_reply_jitter_max_seconds",
+            "reply_jitter_max_seconds",
+            default=6.0,
+        ),
+    )
+
+    return {
+        "send_api_url": send_api_url,
+        "send_api_token": send_api_token,
+        "send_allowed_targets": send_allowed_targets,
+        "send_blocked_targets": send_blocked_targets,
+        "send_timeout_seconds": send_timeout_seconds,
+        "send_require_allowlist": send_require_allowlist,
+        "send_allow_groups": send_allow_groups,
+        "send_min_target_interval_seconds": send_min_target_interval_seconds,
+        "send_min_global_interval_seconds": send_min_global_interval_seconds,
+        "send_max_per_minute": send_max_per_minute,
+        "send_max_per_hour": send_max_per_hour,
+        "send_max_per_day": send_max_per_day,
+        "send_max_body_length": send_max_body_length,
+        "send_block_xml_payloads": send_block_xml_payloads,
+        "send_dedupe_window_seconds": send_dedupe_window_seconds,
+        "send_max_identical_targets_in_window": send_max_identical_targets_in_window,
+        "send_quiet_hours": send_quiet_hours,
+        "send_quiet_hours_exempt_self": send_quiet_hours_exempt_self,
+        "send_circuit_breaker_threshold": send_circuit_breaker_threshold,
+        "send_approval_mode": send_approval_mode,
+        "send_reply_jitter_min_seconds": send_reply_jitter_min_seconds,
+        "send_reply_jitter_max_seconds": send_reply_jitter_max_seconds,
+    }
+
+
+def load_send_config_fallback(
+    config_file: Optional[Union[Path, str]] = None,
+    *,
+    require_explicit: bool = False,
+) -> Config:
+    """Strictly parse config.json and outbound guardrails without WeChat account discovery."""
+    home = get_user_home()
+    target_config, json_cfg = _read_config_file_strict(
+        config_file=config_file,
+        require_explicit=require_explicit,
+    )
+    send_settings = _extract_send_settings(json_cfg)
+
+    env_dec = os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
+    resolved_dec = Path(
+        env_dec or (home / ".local/share/wechat-mcp/decrypted")
+    ).expanduser().resolve()
+
+    env_runtime = os.environ.get("WECHAT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
+    resolved_runtime = Path(
+        env_runtime or (home / ".local/share/wechat-mcp/runtime")
+    ).expanduser().resolve()
+
+    env_keys = os.environ.get("WECHAT_KEYS_FILE") or json_cfg.get("keys_file")
+    resolved_keys = Path(
+        env_keys or (home / ".config/wechat-mcp/keys.json")
+    ).expanduser().resolve()
+
+    env_img = os.environ.get("WECHAT_DECODED_IMAGE_DIR") or json_cfg.get("decoded_image_dir")
+    resolved_img = Path(
+        env_img or (home / ".local/share/wechat-mcp/decoded_images")
+    ).expanduser().resolve()
+
+    env_media_export = os.environ.get("WECHAT_MEDIA_EXPORT_DIR") or json_cfg.get("media_export_dir")
+    resolved_media_export = Path(
+        env_media_export or (home / ".local/share/wechat-mcp/media_export")
+    ).expanduser().resolve()
+
+    env_audio_export = os.environ.get("WECHAT_AUDIO_EXPORT_DIR") or json_cfg.get("audio_export_dir")
+    resolved_audio_export = Path(
+        env_audio_export or (home / ".local/share/wechat-mcp/decoded_audio")
+    ).expanduser().resolve()
+
+    raw_db = os.environ.get("WECHAT_DB_DIR") or json_cfg.get("db_dir")
+    resolved_db_dir = Path(raw_db).expanduser().resolve() if raw_db else resolved_dec
+    resolved_base_dir = (
+        resolved_db_dir.parent if resolved_db_dir.name == "db_storage" else resolved_db_dir
+    )
+    resolved_wxid = str(os.environ.get("WECHAT_WXID") or json_cfg.get("wxid") or "").strip()
+
+    return Config(
+        db_dir=resolved_db_dir,
+        wechat_base_dir=resolved_base_dir,
+        keys_file=resolved_keys,
+        decrypted_dir=resolved_dec,
+        decoded_image_dir=resolved_img,
+        runtime_dir=resolved_runtime,
+        wxid=resolved_wxid,
+        config_file=target_config if target_config.is_file() else None,
+        media_export_dir=resolved_media_export,
+        audio_export_dir=resolved_audio_export,
+        **send_settings,
+    )
 
 
 def configured_decrypted_dir(config_file: Path | str | None = None) -> Path | None:
@@ -464,42 +829,7 @@ def load_config(
         str(raw_transcribe_cmd).strip() if raw_transcribe_cmd and str(raw_transcribe_cmd).strip() else None
     )
 
-    send_api_url = (
-        os.environ.get("WECHAT_SEND_API")
-        or os.environ.get("ONEBOT_SEND_API")
-        or json_cfg.get("send_api_url")
-        or None
-    )
-    send_api_token = (
-        os.environ.get("WECHAT_SEND_TOKEN")
-        or os.environ.get("ONEBOT_TOKEN")
-        or json_cfg.get("send_api_token")
-        or None
-    )
-
-    def _parse_target_list(raw_val: Any) -> List[str]:
-        if raw_val is None:
-            return []
-        if isinstance(raw_val, str):
-            return [item.strip() for item in raw_val.split(",") if item.strip()]
-        if isinstance(raw_val, (list, tuple)):
-            return [str(item).strip() for item in raw_val if str(item).strip()]
-        return []
-
-    raw_allowed = os.environ.get("WECHAT_SEND_ALLOWED_TARGETS")
-    send_allowed_targets = _parse_target_list(
-        raw_allowed if raw_allowed is not None else json_cfg.get("send_allowed_targets")
-    )
-    raw_blocked = os.environ.get("WECHAT_SEND_BLOCKED_TARGETS")
-    send_blocked_targets = _parse_target_list(
-        raw_blocked if raw_blocked is not None else json_cfg.get("send_blocked_targets")
-    )
-    send_timeout_val = (
-        os.environ.get("WECHAT_SEND_TIMEOUT")
-        or os.environ.get("ONEBOT_SEND_TIMEOUT")
-        or json_cfg.get("send_timeout_seconds", 15.0)
-    )
-    send_timeout_seconds = float(send_timeout_val)
+    send_settings = _extract_send_settings(json_cfg)
 
     return Config(
         db_dir=resolved_db_dir,
@@ -531,9 +861,5 @@ def load_config(
         image_xor_key=image_xor_key,
         whisper_model_path=resolved_whisper_model,
         transcribe_cmd=resolved_transcribe_cmd,
-        send_api_url=send_api_url,
-        send_api_token=send_api_token,
-        send_allowed_targets=send_allowed_targets,
-        send_blocked_targets=send_blocked_targets,
-        send_timeout_seconds=send_timeout_seconds,
+        **send_settings,
     )

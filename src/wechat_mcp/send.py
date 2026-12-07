@@ -19,12 +19,13 @@ No endpoint URLs, ports, or credentials are hardcoded in this module. Callers
 must explicitly configure an adapter URL via arguments, environment variables
 (``WECHAT_SEND_API`` / ``ONEBOT_SEND_API``), or ``config.json``
 (``send_api_url``). Delivery attempts are serialized through a SQLite WAL
-:class:`~wechat_mcp.reply.ledger.OutboundLedger` with atomic idempotency claims
-and target allowlist/blocklist checks.
+:class:`~wechat_mcp.reply.ledger.OutboundLedger` with atomic idempotency claims,
+rate limits, quotas, quiet hours, circuit breaker, and human-approval gating.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import secrets
@@ -35,6 +36,11 @@ from wechat_mcp.config import Config
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.reply.models import DeliveryState, OutboundRequest
 from wechat_mcp.reply.transport import HttpSendTransport
+from wechat_mcp.send_policy import (
+    SendSafetyPolicy,
+    parse_non_negative_float,
+    parse_targets,
+)
 
 
 class SendAdapterNotConfiguredError(RuntimeError):
@@ -42,7 +48,7 @@ class SendAdapterNotConfiguredError(RuntimeError):
 
 
 class SendTargetBlockedError(PermissionError):
-    """Raised when target violates send_allowed_targets or send_blocked_targets."""
+    """Raised when target violates allowlist, blocklist, or group policy."""
 
 
 class QueuePausedError(RuntimeError):
@@ -53,14 +59,30 @@ class IdempotencyConflictError(ValueError):
     """Raised when an idempotency key is reused with a different target or body."""
 
 
+class SendRateLimitedError(RuntimeError):
+    """Raised when outbound delivery exceeds interval or per-minute rate limits."""
+
+
+class SendQuotaExceededError(RuntimeError):
+    """Raised when outbound delivery exceeds hourly or daily quotas."""
+
+
+class SendQuietHoursError(PermissionError):
+    """Raised when outbound delivery is blocked by quiet hours."""
+
+
+class SendContentBlockedError(PermissionError):
+    """Raised when message content violates length, XML, or duplicate/broadcast rules."""
+
+
+class SendApprovalRequiredError(PermissionError):
+    """Raised when an outbound request is rejected or lacks required approval."""
+
+
 def _parse_targets(raw: Any) -> Tuple[str, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str):
-        return tuple(item.strip() for item in raw.split(",") if item.strip())
-    if isinstance(raw, Iterable):
-        return tuple(str(item).strip() for item in raw if str(item).strip())
-    return ()
+    if isinstance(raw, Iterable) and not isinstance(raw, (str, bytes)):
+        return parse_targets(raw)
+    return parse_targets(raw)
 
 
 @dataclass(frozen=True)
@@ -107,14 +129,24 @@ class SendAdapterConfig:
             or None
         )
 
-        raw_timeout = (
-            timeout
-            if timeout is not None
-            else os.environ.get("WECHAT_SEND_TIMEOUT")
-            or os.environ.get("ONEBOT_SEND_TIMEOUT")
-            or (config.send_timeout_seconds if config else 15.0)
-        )
-        resolved_timeout = float(raw_timeout)
+        env_send_timeout = os.environ.get("WECHAT_SEND_TIMEOUT")
+        env_onebot_timeout = os.environ.get("ONEBOT_SEND_TIMEOUT")
+        if timeout is not None:
+            raw_timeout: Any = timeout
+            timeout_name = "timeout"
+        elif env_send_timeout is not None and env_send_timeout != "":
+            raw_timeout = env_send_timeout
+            timeout_name = "WECHAT_SEND_TIMEOUT"
+        elif env_onebot_timeout is not None and env_onebot_timeout != "":
+            raw_timeout = env_onebot_timeout
+            timeout_name = "ONEBOT_SEND_TIMEOUT"
+        elif config is not None and config.send_timeout_seconds is not None:
+            raw_timeout = config.send_timeout_seconds
+            timeout_name = "send_timeout_seconds"
+        else:
+            raw_timeout = 15.0
+            timeout_name = "send_timeout_seconds"
+        resolved_timeout = parse_non_negative_float(raw_timeout, name=timeout_name)
 
         if allowed_targets is not None:
             resolved_allowed = _parse_targets(allowed_targets)
@@ -160,11 +192,35 @@ def resolve_outbound_ledger_path(
     return (Path.home() / ".local/share/wechat-mcp/runtime/outbound.sqlite").resolve()
 
 
-def _check_target_policy(target: str, adapter: SendAdapterConfig) -> None:
-    if target in adapter.blocked_targets:
-        raise SendTargetBlockedError(f"Outbound target '{target}' is in send_blocked_targets")
-    if adapter.allowed_targets and target not in adapter.allowed_targets:
-        raise SendTargetBlockedError(f"Outbound target '{target}' is not in send_allowed_targets")
+def _raise_policy_error(status: str, info: Optional[Dict[str, Any]], target: str) -> None:
+    detail = info or {}
+    reason = str(detail.get("reason") or "")
+    if status == "conflict":
+        raise IdempotencyConflictError(
+            "idempotency_key already exists for a different target or body"
+        )
+    if status == "paused":
+        raise QueuePausedError(reason or "Outbound send queue is paused")
+    if status in ("target_blocked", "group_disabled", "not_allowlisted"):
+        raise SendTargetBlockedError(
+            reason or f"Outbound target '{target}' blocked by policy ({status})"
+        )
+    if status == "content_blocked":
+        raise SendContentBlockedError(
+            reason or "Outbound message content blocked by policy"
+        )
+    if status == "quiet_hours":
+        raise SendQuietHoursError(
+            reason or "Outbound sending blocked during quiet hours"
+        )
+    if status == "rate_limited":
+        raise SendRateLimitedError(reason or "Outbound send rate limit exceeded")
+    if status == "quota_exceeded":
+        raise SendQuotaExceededError(reason or "Outbound send quota exceeded")
+    if status == "rejected":
+        err = str(detail.get("last_error") or "rejected")
+        raise SendApprovalRequiredError(f"Outbound request was rejected: {err}")
+    raise RuntimeError(reason or f"Unexpected outbound claim status: {status}")
 
 
 def send_text(
@@ -180,11 +236,14 @@ def send_text(
     token: Optional[str] = None,
     allowed_targets: Optional[Sequence[str]] = None,
     blocked_targets: Optional[Sequence[str]] = None,
+    policy: Optional[SendSafetyPolicy] = None,
+    bypass_approval: bool = False,
 ) -> Dict[str, Any]:
     """Send one text message through the configured optional HTTP adapter.
 
     Guarantees:
-    - Refuses to send if queue is paused, target violates policy, or adapter URL is unconfigured.
+    - Refuses to send if queue is paused, target/content/rate/quota/quiet-hours policy fails,
+      or adapter URL is unconfigured.
     - Deduplicates repeated ``idempotency_key`` calls with matching ``(target, body)``.
     - Rejects reusing an existing ``idempotency_key`` for a different ``(target, body)``.
     - Atomically claims the key as ``sending`` so concurrent retries never double-send.
@@ -202,7 +261,9 @@ def send_text(
     )
 
     if ledger is not None and ledger.is_paused():
-        raise QueuePausedError("Outbound send queue is paused")
+        qstate = ledger.queue_state()
+        reason = qstate.get("paused_reason") or "Outbound send queue is paused"
+        raise QueuePausedError(reason)
 
     adapter = SendAdapterConfig.from_env_and_config(
         config=config,
@@ -217,29 +278,36 @@ def send_text(
             "Outbound send adapter is not configured. Set WECHAT_SEND_API or config.send_api_url."
         )
 
-    _check_target_policy(clean_target, adapter)
+    resolved_policy = policy or SendSafetyPolicy.from_env_and_config(
+        config,
+        allowed_targets=allowed_targets,
+        blocked_targets=blocked_targets,
+    )
 
-    # Validate adapter URL scheme before touching disk
+    # Validate adapter URL scheme before touching disk; allowlist enforcement
+    # (including filehelper exemption & approval overrides) runs in claim_for_send_guarded.
+    transport_allowed: Tuple[str, ...] = ()
+    if resolved_policy.require_allowlist and not bypass_approval and resolved_policy.approval_mode == "off":
+        transport_allowed = tuple(sorted(resolved_policy.effective_allowlist()))
+
     transport = HttpSendTransport(
         api_url=adapter.api_url,
         token=adapter.token,
         timeout=adapter.timeout,
-        allowed_targets=adapter.allowed_targets,
-        blocked_targets=adapter.blocked_targets,
+        allowed_targets=transport_allowed,
+        blocked_targets=resolved_policy.blocked_targets,
     )
 
     active_ledger = ledger or OutboundLedger(
         resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
     )
-    if active_ledger.is_paused():
-        raise QueuePausedError("Outbound send queue is paused")
 
     req = OutboundRequest(idempotency_key=key, target=clean_target, body=body)
-    claim_status, existing = active_ledger.claim_for_send(req)
-    if claim_status == "conflict":
-        raise IdempotencyConflictError(
-            "idempotency_key already exists for a different target or body"
-        )
+    claim_status, existing = active_ledger.claim_for_send_guarded(
+        req,
+        resolved_policy,
+        bypass_approval=bypass_approval,
+    )
     if claim_status == "sent":
         return {
             "schema": "wechat.core.v1",
@@ -258,18 +326,37 @@ def send_text(
             "deduplicated": True,
             "result": "delivery in progress",
         }
+    if claim_status == "awaiting_approval":
+        return {
+            "schema": "wechat.core.v1",
+            "status": "awaiting_approval",
+            "target": clean_target,
+            "idempotency_key": key,
+            "deduplicated": bool((existing or {}).get("deduplicated", False)),
+            "result": "awaiting human approval",
+        }
+    if claim_status != "claimed":
+        _raise_policy_error(claim_status, existing, clean_target)
 
     try:
         outcome = transport.send(req)
     except Exception as exc:
-        active_ledger.mark_failed(key, repr(exc)[:500])
+        active_ledger.mark_failed(
+            key,
+            repr(exc)[:500],
+            circuit_breaker_threshold=resolved_policy.circuit_breaker_threshold,
+        )
         raise
 
     if outcome.state == DeliveryState.SENT:
         active_ledger.mark_sent(key)
         status = "ok"
     else:
-        active_ledger.mark_failed(key, outcome.detail)
+        active_ledger.mark_failed(
+            key,
+            outcome.detail,
+            circuit_breaker_threshold=resolved_policy.circuit_breaker_threshold,
+        )
         status = "failed"
 
     return {
@@ -280,3 +367,56 @@ def send_text(
         "deduplicated": False,
         "result": outcome.detail,
     }
+
+
+def approve_and_send(
+    idempotency_key: str,
+    *,
+    config: Optional[Config] = None,
+    ledger: Optional[OutboundLedger] = None,
+    ledger_path: Optional[Union[Path, str]] = None,
+    api_url: Optional[str] = None,
+    token: Optional[str] = None,
+    policy: Optional[SendSafetyPolicy] = None,
+) -> Dict[str, Any]:
+    """Send a previously ``awaiting_approval`` outbound record without pre-mutating its state."""
+    key = (idempotency_key or "").strip()
+    if not key:
+        raise ValueError("idempotency_key is required")
+
+    active_ledger = ledger or OutboundLedger(
+        resolve_outbound_ledger_path(config=config, ledger_path=ledger_path)
+    )
+    row = active_ledger.get(key)
+    if row is None:
+        raise ValueError(f"Outbound request '{key}' not found")
+
+    state = row.get("state")
+    is_preapproved = False
+    if state in (DeliveryState.PENDING.value, DeliveryState.FAILED.value):
+        raw_meta = row.get("metadata")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                parsed = json.loads(raw_meta)
+                is_preapproved = bool(
+                    isinstance(parsed, dict) and parsed.get("approved")
+                )
+            except json.JSONDecodeError:
+                pass
+
+    if state != DeliveryState.AWAITING_APPROVAL.value and not is_preapproved:
+        raise SendApprovalRequiredError(
+            f"Outbound request '{key}' is in state '{state}', not awaiting_approval"
+        )
+
+    return send_text(
+        row["target"],
+        row["body"],
+        idempotency_key=row["idempotency_key"],
+        config=config,
+        ledger=active_ledger,
+        api_url=api_url,
+        token=token,
+        policy=policy,
+        bypass_approval=True,
+    )

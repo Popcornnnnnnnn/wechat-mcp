@@ -88,6 +88,9 @@ def test_send_text_posts_dedupes_and_uses_configured_token(tmp_path, monkeypatch
         send_mod.send_text("filehelper", "different", "k1")
     with pytest.raises(send_mod.IdempotencyConflictError):
         send_mod.send_text("wxid_other", "hello", "k1")
+    # Fresh key to an unlisted target is blocked by default require_allowlist=True
+    with pytest.raises(send_mod.SendTargetBlockedError):
+        send_mod.send_text("wxid_other", "hello", "k_unlisted")
     assert len(calls) == 1
 
 
@@ -142,10 +145,10 @@ def test_send_text_paused_queue_refuses_delivery(tmp_path, monkeypatch):
 
 
 def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch):
-    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "outbound.sqlite"))
     monkeypatch.setenv("WECHAT_SEND_API", "http://127.0.0.1:19999/send_private_msg")
 
     # Non-JSON string containing '"ok"' must NOT be treated as success
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "badjson.sqlite"))
     monkeypatch.setattr(
         urllib.request,
         "urlopen",
@@ -155,6 +158,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
     assert bad_json["status"] == "failed"
 
     # Non-zero retcode in JSON must fail even if status == "ok"
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "badrc.sqlite"))
     monkeypatch.setattr(
         urllib.request,
         "urlopen",
@@ -164,6 +168,7 @@ def test_send_text_strict_json_parsing_and_network_failure(tmp_path, monkeypatch
     assert bad_rc["status"] == "failed"
 
     # Connection error must report failed cleanly
+    monkeypatch.setenv("WECHAT_SEND_LEDGER", str(tmp_path / "netfail.sqlite"))
     def boom(request, timeout):
         raise ConnectionRefusedError("no listener")
 

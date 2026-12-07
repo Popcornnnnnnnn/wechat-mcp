@@ -23,11 +23,12 @@ Package: `src/wechat_mcp/reply/`
 | Module | Role |
 |---|---|
 | `models.py` | `IncomingMessage`, `OutboundRequest`, `SendResult`, `DeliveryState` |
-| `ledger.py` | Durable idempotent outbound queue (states `pending`/`unwired`/`sent`/`failed`) |
+| `ledger.py` | Durable idempotent outbound queue (`pending`/`sending`/`unwired`/`sent`/`failed`/`awaiting_approval`/`rejected`) |
 | `rules.py` | Declarative match + body templating |
 | `sources.py` | `ListSource`, `ReaderPollSource` (polls `HistoryReader`) |
-| `transport.py` | `NoopTransport` (default) and `CommandTransport` (external helper) |
-| `engine.py` | `ReplyEngine`: ingest -> match -> enqueue -> flush |
+| `transport.py` | `NoopTransport` (default), `CommandTransport`, and `HttpSendTransport` |
+| `engine.py` | `ReplyEngine`: ingest -> match -> enqueue -> guarded flush with jitter |
+| `../send_policy.py` | `SendSafetyPolicy`: allowlist, group block, rate/quota limits, dedupe, quiet hours, breaker, approvals |
 
 ## CLI
 
@@ -108,10 +109,29 @@ Requirements / caveats:
 - WeChat's login panel is Secure-Input protected, so log in manually; `wxsend` drives
   the logged-in window only.
 
-## Safety
+## Safety & Outbound Guardrails
 
-- Rules are deterministic — no LLM, no unbounded chatter.
-- Replies are deduped by `reply:<session>:<msg_id>` (idempotency key).
-- `OutboundLedger.set_paused(True)` stops delivery while still accepting new requests.
-- During testing, target a self chat (文件传输助手) and whitelist the session in the
-  rules; do not point `--transport-cmd` at a real transport until validated.
+> [!IMPORTANT]
+> Outbound guardrails reduce accidental bursts, unwanted recipients, XML/appmsg leaks, and retry storms, but **no client-side guardrail can guarantee zero platform enforcement or zero account risk**. Keep outbound disabled unless needed, start with `filehelper` only, and use conservative limits.
+
+By default (`SendSafetyPolicy`), both `wechat-mcp send` / `wechat_core_send_text` and `wechat-mcp reply` enforce atomic SQLite-backed guardrails (`BEGIN IMMEDIATE`) before claiming any outbound message:
+
+- **Allowlist-first (`require_allowlist=True`)**: Only `filehelper` and explicitly listed `WECHAT_SEND_ALLOWED_TARGETS` are permitted unless you opt out (`WECHAT_SEND_REQUIRE_ALLOWLIST=0`). `WECHAT_SEND_BLOCKED_TARGETS` always wins (including against `filehelper`).
+- **Group chats disabled by default (`allow_groups=False`)**: `*@chatroom` and `*@im.chatroom` targets are blocked unless `WECHAT_SEND_ALLOW_GROUPS=1` is set.
+- **Content checks**: Plain text is capped at `max_body_length=500` (`WECHAT_SEND_MAX_BODY_LENGTH`), and XML / `appmsg` / `sysmsg` envelopes are blocked (`WECHAT_SEND_BLOCK_XML=1`).
+- **Rate limits & sliding-window quotas**:
+  - Minimum `10s` per target (`WECHAT_SEND_MIN_TARGET_INTERVAL`) and `3s` global spacing (`WECHAT_SEND_MIN_GLOBAL_INTERVAL`)
+  - `3/min` (`WECHAT_SEND_MAX_PER_MINUTE`), `25/hour` (`WECHAT_SEND_MAX_PER_HOUR`), `120/day` since local midnight (`WECHAT_SEND_MAX_PER_DAY`)
+  - Normalized duplicate/broadcast dedupe within `300s` (`WECHAT_SEND_DEDUPE_WINDOW_SECONDS`, max `2` other distinct targets via `WECHAT_SEND_MAX_IDENTICAL_TARGETS`)
+- **Quiet hours & jitter**: Optional `WECHAT_SEND_QUIET_HOURS="HH:MM-HH:MM"` (supports overnight spans such as `"23:30-07:30"`, with `filehelper` exempt when `WECHAT_SEND_QUIET_HOURS_EXEMPT_SELF=1`). `ReplyEngine` also applies bounded human-like spacing (`WECHAT_REPLY_JITTER_MIN_SECONDS=2.0` to `WECHAT_REPLY_JITTER_MAX_SECONDS=6.0`) between deliveries and defers remaining `pending` rows cleanly without failing them if a rate/quota/quiet-hours/pause gate hits.
+- **Circuit breaker**: `2` consecutive delivery failures (`WECHAT_SEND_CIRCUIT_BREAKER_THRESHOLD=2`) automatically pause the queue (`paused=1`, `paused_reason="circuit_breaker: ..."`). Inspect and clear with `wechat-mcp send-queue resume` or `wechat_core_queue_control(paused=False)`.
+- **Optional human approval queue (`WECHAT_SEND_APPROVAL_MODE`)**: `"off"` (default), `"non_allowlist"`, or `"all"`. Pending approvals are managed via CLI:
+  ```bash
+  wechat-mcp send-queue status
+  wechat-mcp send-queue list
+  wechat-mcp send-queue approve <idempotency_key>
+  wechat-mcp send-queue reject <idempotency_key> --reason "..."
+  wechat-mcp send-queue pause --reason "maintenance"
+  wechat-mcp send-queue resume
+  ```
+- Rules in `ReplyEngine` remain deterministic — no LLM, no unbounded chatter, and replies are deduped by `reply:<session>:<msg_id>`.

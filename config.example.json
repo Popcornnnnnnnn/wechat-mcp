@@ -34,5 +34,22 @@
   "send_api_token": null,
   "send_allowed_targets": [],
   "send_blocked_targets": [],
-  "send_timeout_seconds": 15.0
+  "send_timeout_seconds": 15.0,
+  "send_require_allowlist": true,
+  "send_allow_groups": false,
+  "send_min_target_interval_seconds": 10.0,
+  "send_min_global_interval_seconds": 3.0,
+  "send_max_per_minute": 3,
+  "send_max_per_hour": 25,
+  "send_max_per_day": 120,
+  "send_max_body_length": 500,
+  "send_block_xml_payloads": true,
+  "send_dedupe_window_seconds": 300.0,
+  "send_max_identical_targets_in_window": 2,
+  "send_quiet_hours": null,
+  "send_quiet_hours_exempt_self": true,
+  "send_circuit_breaker_threshold": 2,
+  "send_approval_mode": "off",
+  "send_reply_jitter_min_seconds": 2.0,
+  "send_reply_jitter_max_seconds": 6.0
 }

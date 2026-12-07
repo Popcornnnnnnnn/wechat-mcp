@@ -47,7 +47,7 @@ flowchart LR
 | **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Auto (`V2` via `kvcomm`) | Auto (`V2` via `kvcomm`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images now derive AES/XOR keys offline from local `kvcomm` metadata (`wechat-mcp keys --image-keys-only`), with `WECHAT_IMAGE_AES_KEY` as manual override. |
 | **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK→WAV requires optional `wechat-mcp[media]` (`pilk`, bundled in Homebrew bottles from `v0.2.1+`). Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
 | **Chat videos (`media_export`)** | Supported | Supported | Supported | Exports playable local `.mp4` files from `msg/video/` unchanged (`0600`). Videos must already be downloaded/opened in WeChat; `wechat-mcp index` does not auto-index video frames/audio yet. |
-| **Outbound send & auto-reply (`send` / `reply`)** | External adapter | External adapter | External adapter | **Read-only by default.** Sending delegates to an explicitly configured external HTTP/command adapter, so version compatibility depends on your chosen send backend. |
+| **Outbound send & auto-reply (`send` / `reply` / `send-queue`)** | External adapter | External adapter | External adapter | **Read-only by default; guarded when enabled.** Sending requires an explicitly configured external adapter and defaults to allowlist-only (`filehelper` + `WECHAT_SEND_ALLOWED_TARGETS`), groups blocked, XML blocked, ≤500 chars, atomic rate/quota limits (`10s`/target, `3s` global, `3/min`, `25/hr`, `120/day`), duplicate/broadcast dedupe, optional quiet hours & human approval queue (`send-queue`), and a 2-failure auto-pause circuit breaker. These safeguards reduce accidental spam/loops rather than guaranteeing account immunity; see [docs/REPLY.md](docs/REPLY.md). |
 
 <details>
 <summary><strong>Manual setup, CLI commands &amp; MCP client config (for agents or manual install)</strong></summary>
@@ -115,6 +115,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 ## Documentation & License
 
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 40 MCP tools, Resources & Prompts, SSE push, and REST endpoints
-- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including Whisper/STT), client snippets, and FAQ
+- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including Whisper/STT and outbound guardrails), client snippets, and FAQ
+- [Auto-Reply & Outbound Guardrails](docs/REPLY.md) — rule pipeline, `SendSafetyPolicy` limits, circuit breaker, and `send-queue` approval CLI
 - Licensed under [GPL-3.0-or-later](LICENSE)
 - Community: [LINUX DO](https://linux.do/)
