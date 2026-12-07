@@ -131,10 +131,29 @@ class HttpSendTransport:
         if self.allowed_targets and req.target not in self.allowed_targets:
             return SendResult(DeliveryState.FAILED, "target is not in allowed_targets")
 
-        payload = {
-            "user_id": req.target,
-            "message": [{"type": "text", "data": {"text": req.body}}],
-        }
+        meta = req.metadata if isinstance(req.metadata, dict) else {}
+        draft_only = bool(meta.get("draft_only"))
+        display_name = str(meta.get("display_name") or "").strip()
+        is_group = meta.get("is_group")
+
+        parsed_path = urllib.parse.urlparse(self.api_url).path.rstrip("/")
+        use_bridge_schema = draft_only or parsed_path.endswith("/send")
+        if use_bridge_schema:
+            payload: dict[str, object] = {
+                "target": req.target,
+                "text": req.body,
+                "draft_only": draft_only,
+            }
+            if display_name:
+                payload["display_name"] = display_name
+            if isinstance(is_group, bool):
+                payload["is_group"] = is_group
+        else:
+            payload = {
+                "user_id": req.target,
+                "message": [{"type": "text", "data": {"text": req.body}}],
+            }
+
         request = urllib.request.Request(
             self.api_url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -146,6 +165,7 @@ class HttpSendTransport:
 
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                http_status = getattr(response, "status", None)
                 raw = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace") if error.fp else str(error)
@@ -164,8 +184,37 @@ class HttpSendTransport:
         if not isinstance(data, dict):
             return SendResult(DeliveryState.FAILED, f"unexpected response payload: {stripped[:200]}")
 
-        status_ok = str(data.get("status", "")).lower() == "ok"
+        status_str = str(data.get("status", "")).strip().lower()
+        if status_str == "approval_required" or (
+            http_status == 202 and (data.get("approval_id") or status_str != "ok")
+        ):
+            approval_id = str(data.get("approval_id") or "").strip()
+            detail = (
+                f"bridge_approval_required:{approval_id}"
+                if approval_id
+                else "bridge_approval_required"
+            )
+            return SendResult(DeliveryState.AWAITING_APPROVAL, detail[:500])
+
+        status_ok = status_str == "ok"
         retcode_ok = "retcode" not in data or data.get("retcode") == 0
+        raw_state = data.get("state")
+        state_present = raw_state is not None and str(raw_state).strip() != ""
+        state_val = str(raw_state or "").strip().lower()
+
+        if draft_only:
+            confirmed_staged = (
+                state_val == "staged" if state_present else data.get("draft_only") is True
+            )
+            if status_ok and retcode_ok and confirmed_staged:
+                return SendResult(DeliveryState.STAGED, stripped[:500])
+            return SendResult(
+                DeliveryState.FAILED,
+                f"draft_only rejected: adapter did not confirm staged state ({stripped[:400]})",
+            )
+
         if status_ok and retcode_ok:
+            if state_val == "staged":
+                return SendResult(DeliveryState.STAGED, stripped[:500])
             return SendResult(DeliveryState.SENT, stripped[:500])
         return SendResult(DeliveryState.FAILED, stripped[:500])

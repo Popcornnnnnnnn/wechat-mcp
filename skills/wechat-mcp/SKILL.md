@@ -73,6 +73,7 @@ wechat-mcp sync --refresh   # also triggers Moments refresh when needed
 | **ZIP Import** | `wechat-mcp import-zip ./export.zip --json` / `wechat_core_import_zip` & `wechat_core_imported_search` | Safe, zero-SIP import and FTS5 search of WeChat 4.1.13+ merge-forward ZIP transcripts & attachments |
 | **Interactive Reports** | `wechat-mcp report daily\|favorites\|portrait\|style --redact -o report.html` | Zero-dependency interactive HTML / JSON reports with `PrivacyPolicy`, `--redact`, and `EvidenceValidator` |
 | **Private Exporters** | `wechat-mcp export obsidian\|html\|csv\|jsonl --redact -o out` | Private (`0600`/`0700`) Obsidian Markdown, offline chat-bubble HTML, formula-safe CSV, and JSONL exports |
+| **On-Demand Media & Draft Staging** | `wechat_core_image_derive(..., ocr=True)` / `wechat_core_audio_derive(..., transcribe=True)` / `wechat_core_send_text(..., draft_only=True)` | Inspect single cached images/voices via Vision OCR or Whisper without pre-indexing, and stage replies into `wechat-send-bridge` without sending (`WECHAT_MCP_CORE_ONLY=1` trims schemas to 38 core tools) |
 
 See [references/workflows.md](references/workflows.md) for Python library snippets, full flag combinations, cursor pagination, MCP client setup, and troubleshooting.
 

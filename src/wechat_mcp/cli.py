@@ -629,7 +629,7 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--core-only", is_flag=True, default=False, help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, envvar="WECHAT_MCP_CORE_ONLY", help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)")
 @click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
@@ -698,6 +698,8 @@ def mcp(
 @click.option("--api-url", default=None, help="Optional HTTP send adapter URL (overrides WECHAT_SEND_API)")
 @click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
 @click.option("--allow-target", "allowed_targets", multiple=True, help="Restrict outbound sending to listed target(s)")
+@click.option("--stage", "--draft-only", "draft_only", is_flag=True, default=False, help="Stage draft in WeChat composer via adapter without clicking Send")
+@click.option("--display-name", default=None, help="Optional UI display name hint for send-bridge header verification")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
 def send(
@@ -708,9 +710,11 @@ def send(
     api_url: str | None,
     ledger: str | None,
     allowed_targets: tuple[str, ...],
+    draft_only: bool,
+    display_name: str | None,
     config: str | None,
 ) -> None:
-    """Send one text message through the configured optional outbound adapter."""
+    """Send or stage (--stage) one text message through the configured optional outbound adapter."""
     from wechat_mcp.send import (
         IdempotencyConflictError,
         QueuePausedError,
@@ -736,6 +740,8 @@ def send(
             ledger_path=ledger,
             api_url=api_url,
             allowed_targets=allowed_targets or None,
+            draft_only=draft_only,
+            display_name=display_name,
         )
     except (
         SendAdapterNotConfiguredError,
@@ -752,7 +758,7 @@ def send(
         raise click.ClickException(str(exc)) from exc
 
     click.echo(json.dumps(result, ensure_ascii=False))
-    if result.get("status") not in ("ok", "awaiting_approval", "pending"):
+    if result.get("status") not in ("ok", "staged", "awaiting_approval", "pending"):
         raise click.ClickException("send failed: " + str(result.get("result")))
 
 
@@ -812,6 +818,7 @@ def send_queue_status(
             "counts": {
                 "pending": 0,
                 "sending": 0,
+                "staged": 0,
                 "unwired": 0,
                 "sent": 0,
                 "failed": 0,
@@ -1131,12 +1138,13 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
 @click.option("--mcp-port", type=int, default=None, help="Port to bind for FastMCP SSE server")
 @click.option("--mode", type=click.Choice(["all", "mcp", "api"]), default="all", help="Service mode to start")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
+@click.option("--core-only", is_flag=True, default=False, envvar="WECHAT_MCP_CORE_ONLY", help="Expose only the 38 wechat_core_* tools (omit 10 legacy aliases)")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
-def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int | None, mode: str, db_dir: str | None, config: str | None) -> None:
+def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int | None, mode: str, db_dir: str | None, core_only: bool, config: str | None) -> None:
     """Unified service runner hosting REST API and MCP server."""
     if mode == "mcp":
-        ctx.invoke(mcp, transport="stdio", host=host, port=mcp_port, db_dir=db_dir, config=config)
+        ctx.invoke(mcp, transport="stdio", host=host, port=mcp_port, db_dir=db_dir, config=config, core_only=core_only)
     elif mode == "api":
         ctx.invoke(api, host=host, port=port, db_dir=db_dir, config=config)
     else:
@@ -1164,7 +1172,7 @@ def serve(ctx: click.Context, host: str | None, port: int | None, mcp_port: int 
         click.echo("=" * 60)
 
         api_app = create_api_app(cfg)
-        mcp_srv = create_mcp_server(cfg)
+        mcp_srv = create_mcp_server(cfg, core_only=core_only)
 
         api_thread = threading.Thread(
             target=lambda: uvicorn.run(api_app, host=bind_host, port=api_p, log_level="warning"),

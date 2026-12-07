@@ -58,10 +58,57 @@ def _parse_metadata_dict(raw_meta: Any) -> Dict[str, Any]:
     return {}
 
 
+def _check_existing_claim(
+    existing: Dict[str, Any],
+    *,
+    target: str,
+    body: str,
+    is_draft: bool,
+    now_ts: float,
+    lease: float,
+    check_approval: bool = False,
+    bypass_approval: bool = False,
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Validate an existing ledger row before claiming or re-claiming a key."""
+    if existing["target"] != target or existing["body"] != body:
+        return "conflict", existing
+    if existing["state"] == DeliveryState.SENT.value:
+        return "sent", existing
+
+    existing_meta = _parse_metadata_dict(existing.get("metadata"))
+    mode_mismatch = bool(existing_meta.get("draft_only")) != is_draft
+
+    if existing["state"] == DeliveryState.STAGED.value:
+        if "draft_only" in existing_meta:
+            return ("staged_conflict", existing) if mode_mismatch else ("staged", existing)
+        return ("staged", existing) if is_draft else ("staged_conflict", existing)
+    if (
+        existing["state"] == DeliveryState.SENDING.value
+        and (now_ts - float(existing.get("updated_at") or 0.0)) < lease
+    ):
+        return ("staged_conflict", existing) if mode_mismatch else ("in_flight", existing)
+    if check_approval and existing["state"] == DeliveryState.REJECTED.value:
+        return "rejected", existing
+    if existing["state"] == DeliveryState.AWAITING_APPROVAL.value:
+        if mode_mismatch:
+            return "staged_conflict", existing
+        if check_approval and existing_meta.get("bridge_approval_required"):
+            if bypass_approval:
+                return "bridge_approval_required", existing
+            existing["deduplicated"] = True
+            return "awaiting_approval", existing
+        if not bypass_approval:
+            existing["deduplicated"] = True
+            return "awaiting_approval", existing
+    elif mode_mismatch:
+        return "staged_conflict", existing
+    return None
+
+
 class OutboundLedger:
     """SQLite-backed outbound queue keyed by an idempotency key.
 
-    States: pending -> sending -> sent | unwired | failed | awaiting_approval | rejected.
+    States: pending -> sending -> sent | staged | unwired | failed | awaiting_approval | rejected.
     ``unwired`` means the reply was validated and queued but no real transport exists
     yet; a later ``flush`` with a configured transport will deliver it.
     """
@@ -289,11 +336,18 @@ class OutboundLedger:
         return claimed
 
     def claim_for_send(
-        self, req: OutboundRequest, lease_seconds: float = 300.0
+        self,
+        req: OutboundRequest,
+        lease_seconds: float = 300.0,
+        *,
+        draft_only: Optional[bool] = None,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Atomically insert or transition one key to ``sending`` for single-shot send."""
         now = time.time()
-        meta = json.dumps(req.metadata, ensure_ascii=False) if req.metadata else None
+        req_meta = _parse_metadata_dict(req.metadata)
+        is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
+        req_meta["draft_only"] = is_draft
+        meta = json.dumps(req_meta, ensure_ascii=False)
         body_hash = normalize_body_hash(req.body)
         lease = max(1.0, float(lease_seconds))
         with contextlib.closing(self._immediate_conn()) as conn:
@@ -334,23 +388,25 @@ class OutboundLedger:
                     return "claimed", created
 
                 existing = dict(row)
-                if existing["target"] != req.target or existing["body"] != req.body:
+                existing_outcome = _check_existing_claim(
+                    existing,
+                    target=req.target,
+                    body=req.body,
+                    is_draft=is_draft,
+                    now_ts=now,
+                    lease=lease,
+                )
+                if existing_outcome is not None:
                     conn.execute("ROLLBACK;")
-                    return "conflict", existing
-                if existing["state"] == DeliveryState.SENT.value:
-                    conn.execute("ROLLBACK;")
-                    return "sent", existing
-                if (
-                    existing["state"] == DeliveryState.SENDING.value
-                    and (now - float(existing.get("updated_at") or 0.0)) < lease
-                ):
-                    conn.execute("ROLLBACK;")
-                    return "in_flight", existing
+                    return existing_outcome
 
+                existing_meta = _parse_metadata_dict(existing.get("metadata"))
+                merged_meta = {**existing_meta, **req_meta}
+                meta_json = json.dumps(merged_meta, ensure_ascii=False)
                 conn.execute(
-                    "UPDATE outbound_ledger SET state = ?, body_hash = ?, updated_at = ? "
+                    "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
                     "WHERE idempotency_key = ?;",
-                    (DeliveryState.SENDING.value, body_hash, now, req.idempotency_key),
+                    (DeliveryState.SENDING.value, body_hash, meta_json, now, req.idempotency_key),
                 )
                 updated = dict(
                     conn.execute(
@@ -367,6 +423,170 @@ class OutboundLedger:
                     pass
                 raise
 
+    @staticmethod
+    def _check_delivery_rate_and_dedupe(
+        conn: sqlite3.Connection,
+        *,
+        target: str,
+        body: str,
+        body_hash: str,
+        policy: SendSafetyPolicy,
+        now_ts: float,
+        tm: time.struct_time,
+        local_tm: Optional[time.struct_time],
+        lease: float,
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Evaluate quiet hours, rate limits, quotas, and dedupe for actual outbound sends."""
+        if policy.quiet_hours and not (
+            policy.quiet_hours_exempt_self and target == "filehelper"
+        ):
+            if is_in_quiet_hours(policy.quiet_hours, tm):
+                return "quiet_hours", {
+                    "code": "quiet_hours",
+                    "reason": (
+                        f"Outbound sending paused during quiet hours ({policy.quiet_hours})"
+                    ),
+                    "quiet_hours": policy.quiet_hours,
+                }
+
+        stale_cutoff = now_ts - lease
+        midnight_ts = _local_midnight_ts(now_ts, local_tm)
+        active_rows = conn.execute(
+            """
+            SELECT idempotency_key, target, body, body_hash,
+                   COALESCE(sent_at, updated_at, created_at) AS effective_ts
+            FROM outbound_ledger
+            WHERE state = 'sent'
+               OR (state = 'sending' AND updated_at > ?);
+            """,
+            (stale_cutoff,),
+        ).fetchall()
+
+        if policy.min_target_interval_seconds > 0:
+            target_times = [
+                float(r["effective_ts"])
+                for r in active_rows
+                if r["target"] == target
+            ]
+            if target_times:
+                elapsed = now_ts - max(target_times)
+                if elapsed < policy.min_target_interval_seconds:
+                    retry_after = max(0.0, policy.min_target_interval_seconds - elapsed)
+                    return "rate_limited", {
+                        "code": "min_target_interval",
+                        "reason": (
+                            f"Target send interval ({policy.min_target_interval_seconds}s) "
+                            f"not elapsed for '{target}'"
+                        ),
+                        "retry_after": round(retry_after, 3),
+                        "target": target,
+                    }
+
+        if policy.min_global_interval_seconds > 0 and active_rows:
+            last_global = max(float(r["effective_ts"]) for r in active_rows)
+            elapsed = now_ts - last_global
+            if elapsed < policy.min_global_interval_seconds:
+                retry_after = max(0.0, policy.min_global_interval_seconds - elapsed)
+                return "rate_limited", {
+                    "code": "min_global_interval",
+                    "reason": (
+                        f"Global send interval ({policy.min_global_interval_seconds}s) "
+                        "not elapsed"
+                    ),
+                    "retry_after": round(retry_after, 3),
+                }
+
+        if policy.max_per_minute > 0:
+            minute_cutoff = now_ts - 60.0
+            minute_times = [
+                float(r["effective_ts"])
+                for r in active_rows
+                if float(r["effective_ts"]) > minute_cutoff
+            ]
+            if len(minute_times) >= policy.max_per_minute:
+                retry_after = max(0.0, min(minute_times) + 60.0 - now_ts)
+                return "rate_limited", {
+                    "code": "max_per_minute",
+                    "reason": (
+                        f"Per-minute rate limit ({policy.max_per_minute}/min) exceeded"
+                    ),
+                    "limit": policy.max_per_minute,
+                    "used": len(minute_times),
+                    "retry_after": round(retry_after, 3),
+                }
+
+        if policy.max_per_hour > 0:
+            hour_cutoff = now_ts - 3600.0
+            hour_times = [
+                float(r["effective_ts"])
+                for r in active_rows
+                if float(r["effective_ts"]) > hour_cutoff
+            ]
+            if len(hour_times) >= policy.max_per_hour:
+                retry_after = max(0.0, min(hour_times) + 3600.0 - now_ts)
+                return "quota_exceeded", {
+                    "code": "max_per_hour",
+                    "reason": (
+                        f"Hourly send quota ({policy.max_per_hour}/hr) exceeded"
+                    ),
+                    "limit": policy.max_per_hour,
+                    "used": len(hour_times),
+                    "retry_after": round(retry_after, 3),
+                }
+
+        if policy.max_per_day > 0:
+            day_times = [
+                float(r["effective_ts"])
+                for r in active_rows
+                if float(r["effective_ts"]) >= midnight_ts
+            ]
+            if len(day_times) >= policy.max_per_day:
+                retry_after = max(0.0, midnight_ts + 86400.0 - now_ts)
+                return "quota_exceeded", {
+                    "code": "max_per_day",
+                    "reason": f"Daily send quota ({policy.max_per_day}/day) exceeded",
+                    "limit": policy.max_per_day,
+                    "used": len(day_times),
+                    "retry_after": round(retry_after, 3),
+                }
+
+        if policy.dedupe_window_seconds > 0:
+            dedupe_cutoff = now_ts - policy.dedupe_window_seconds
+            matching_body = [
+                r
+                for r in active_rows
+                if float(r["effective_ts"]) > dedupe_cutoff
+                and (r["body_hash"] or normalize_body_hash(r["body"] or "")) == body_hash
+            ]
+            same_target_hits = [r for r in matching_body if r["target"] == target]
+            if same_target_hits:
+                oldest = min(float(r["effective_ts"]) for r in same_target_hits)
+                retry_after = max(0.0, oldest + policy.dedupe_window_seconds - now_ts)
+                return "content_blocked", {
+                    "code": "duplicate_body",
+                    "reason": (
+                        f"Identical message already sent to '{target}' within "
+                        f"{policy.dedupe_window_seconds}s dedupe window"
+                    ),
+                    "target": target,
+                    "retry_after": round(retry_after, 3),
+                }
+            if policy.max_identical_targets_in_window > 0:
+                other_targets = {r["target"] for r in matching_body if r["target"] != target}
+                if len(other_targets) >= policy.max_identical_targets_in_window:
+                    oldest = min(float(r["effective_ts"]) for r in matching_body)
+                    retry_after = max(0.0, oldest + policy.dedupe_window_seconds - now_ts)
+                    return "content_blocked", {
+                        "code": "broadcast_dedupe",
+                        "reason": (
+                            f"Identical message already sent to {len(other_targets)} "
+                            f"other target(s) within {policy.dedupe_window_seconds}s window"
+                        ),
+                        "distinct_targets": len(other_targets),
+                        "retry_after": round(retry_after, 3),
+                    }
+        return None
+
     def claim_for_send_guarded(
         self,
         req: OutboundRequest,
@@ -376,6 +596,7 @@ class OutboundLedger:
         local_tm: Optional[time.struct_time] = None,
         bypass_approval: bool = False,
         lease_seconds: float = 300.0,
+        draft_only: Optional[bool] = None,
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """Atomically evaluate ``SendSafetyPolicy`` and claim ``req`` inside ``BEGIN IMMEDIATE``."""
         target = (req.target or "").strip() if isinstance(req.target, str) else ""
@@ -391,7 +612,9 @@ class OutboundLedger:
         lease = max(1.0, float(lease_seconds))
         body_hash = normalize_body_hash(req.body)
         req_meta = _parse_metadata_dict(req.metadata)
-        meta = json.dumps(req_meta, ensure_ascii=False) if req_meta else None
+        is_draft = bool(req_meta.get("draft_only")) if draft_only is None else bool(draft_only)
+        req_meta["draft_only"] = is_draft
+        meta = json.dumps(req_meta, ensure_ascii=False)
 
         with contextlib.closing(self._immediate_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -403,28 +626,19 @@ class OutboundLedger:
                 ).fetchone()
                 existing: Optional[Dict[str, Any]] = dict(row) if row is not None else None
                 if existing is not None:
-                    if existing["target"] != target or existing["body"] != req.body:
+                    existing_outcome = _check_existing_claim(
+                        existing,
+                        target=target,
+                        body=req.body,
+                        is_draft=is_draft,
+                        now_ts=now_ts,
+                        lease=lease,
+                        check_approval=True,
+                        bypass_approval=bypass_approval,
+                    )
+                    if existing_outcome is not None:
                         conn.execute("ROLLBACK;")
-                        return "conflict", existing
-                    if existing["state"] == DeliveryState.SENT.value:
-                        conn.execute("ROLLBACK;")
-                        return "sent", existing
-                    if (
-                        existing["state"] == DeliveryState.SENDING.value
-                        and (now_ts - float(existing.get("updated_at") or 0.0)) < lease
-                    ):
-                        conn.execute("ROLLBACK;")
-                        return "in_flight", existing
-                    if existing["state"] == DeliveryState.REJECTED.value:
-                        conn.execute("ROLLBACK;")
-                        return "rejected", existing
-                    if (
-                        existing["state"] == DeliveryState.AWAITING_APPROVAL.value
-                        and not bypass_approval
-                    ):
-                        conn.execute("ROLLBACK;")
-                        existing["deduplicated"] = True
-                        return "awaiting_approval", existing
+                        return existing_outcome
 
                 # 2. Check queue_state.paused
                 q_row = conn.execute(
@@ -509,12 +723,14 @@ class OutboundLedger:
                             ),
                         )
                     else:
+                        merged_await_meta = {**existing_meta, **req_meta}
                         conn.execute(
-                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, updated_at = ? "
+                            "UPDATE outbound_ledger SET state = ?, body_hash = ?, metadata = ?, updated_at = ? "
                             "WHERE idempotency_key = ?;",
                             (
                                 DeliveryState.AWAITING_APPROVAL.value,
                                 body_hash,
+                                json.dumps(merged_await_meta, ensure_ascii=False),
                                 now_ts,
                                 req.idempotency_key,
                             ),
@@ -529,12 +745,18 @@ class OutboundLedger:
                     stored["deduplicated"] = False
                     return "awaiting_approval", stored
 
-                if policy.approval_mode == "all" and not bypass_approval and not bool(existing_meta.get("approved")):
+                if (
+                    policy.approval_mode == "all"
+                    and not is_draft
+                    and not bypass_approval
+                    and not bool(existing_meta.get("approved"))
+                ):
                     return _store_awaiting_approval()
 
                 if target not in effective_allowlist:
                     if (
                         policy.approval_mode == "non_allowlist"
+                        and not is_draft
                         and not bypass_approval
                         and not bool(existing_meta.get("approved"))
                     ):
@@ -551,181 +773,22 @@ class OutboundLedger:
                             "target": target,
                         }
 
-                # 6. Check quiet hours
-                if policy.quiet_hours and not (
-                    policy.quiet_hours_exempt_self and target == "filehelper"
-                ):
-                    if is_in_quiet_hours(policy.quiet_hours, tm):
+                # 6-7. Quiet hours, rate limits, quotas & dedupe (real sends only)
+                if not is_draft:
+                    gate = self._check_delivery_rate_and_dedupe(
+                        conn,
+                        target=target,
+                        body=req.body,
+                        body_hash=body_hash,
+                        policy=policy,
+                        now_ts=now_ts,
+                        tm=tm,
+                        local_tm=local_tm,
+                        lease=lease,
+                    )
+                    if gate is not None:
                         conn.execute("ROLLBACK;")
-                        return "quiet_hours", {
-                            "code": "quiet_hours",
-                            "reason": (
-                                f"Outbound sending paused during quiet hours ({policy.quiet_hours})"
-                            ),
-                            "quiet_hours": policy.quiet_hours,
-                        }
-
-                # 7. Sliding-window rate limits, quotas & duplicate/broadcast dedupe
-                stale_cutoff = now_ts - lease
-                midnight_ts = _local_midnight_ts(now_ts, local_tm)
-                active_rows = conn.execute(
-                    """
-                    SELECT idempotency_key, target, body, body_hash,
-                           COALESCE(sent_at, updated_at, created_at) AS effective_ts
-                    FROM outbound_ledger
-                    WHERE state = 'sent'
-                       OR (state = 'sending' AND updated_at > ?);
-                    """,
-                    (stale_cutoff,),
-                ).fetchall()
-
-                if policy.min_target_interval_seconds > 0:
-                    target_times = [
-                        float(r["effective_ts"])
-                        for r in active_rows
-                        if r["target"] == target
-                    ]
-                    if target_times:
-                        elapsed = now_ts - max(target_times)
-                        if elapsed < policy.min_target_interval_seconds:
-                            retry_after = max(
-                                0.0, policy.min_target_interval_seconds - elapsed
-                            )
-                            conn.execute("ROLLBACK;")
-                            return "rate_limited", {
-                                "code": "min_target_interval",
-                                "reason": (
-                                    f"Target send interval ({policy.min_target_interval_seconds}s) "
-                                    f"not elapsed for '{target}'"
-                                ),
-                                "retry_after": round(retry_after, 3),
-                                "target": target,
-                            }
-
-                if policy.min_global_interval_seconds > 0 and active_rows:
-                    last_global = max(float(r["effective_ts"]) for r in active_rows)
-                    elapsed = now_ts - last_global
-                    if elapsed < policy.min_global_interval_seconds:
-                        retry_after = max(
-                            0.0, policy.min_global_interval_seconds - elapsed
-                        )
-                        conn.execute("ROLLBACK;")
-                        return "rate_limited", {
-                            "code": "min_global_interval",
-                            "reason": (
-                                f"Global send interval ({policy.min_global_interval_seconds}s) "
-                                "not elapsed"
-                            ),
-                            "retry_after": round(retry_after, 3),
-                        }
-
-                if policy.max_per_minute > 0:
-                    minute_cutoff = now_ts - 60.0
-                    minute_times = [
-                        float(r["effective_ts"])
-                        for r in active_rows
-                        if float(r["effective_ts"]) > minute_cutoff
-                    ]
-                    if len(minute_times) >= policy.max_per_minute:
-                        retry_after = max(0.0, min(minute_times) + 60.0 - now_ts)
-                        conn.execute("ROLLBACK;")
-                        return "rate_limited", {
-                            "code": "max_per_minute",
-                            "reason": (
-                                f"Per-minute rate limit ({policy.max_per_minute}/min) exceeded"
-                            ),
-                            "limit": policy.max_per_minute,
-                            "used": len(minute_times),
-                            "retry_after": round(retry_after, 3),
-                        }
-
-                if policy.max_per_hour > 0:
-                    hour_cutoff = now_ts - 3600.0
-                    hour_times = [
-                        float(r["effective_ts"])
-                        for r in active_rows
-                        if float(r["effective_ts"]) > hour_cutoff
-                    ]
-                    if len(hour_times) >= policy.max_per_hour:
-                        retry_after = max(0.0, min(hour_times) + 3600.0 - now_ts)
-                        conn.execute("ROLLBACK;")
-                        return "quota_exceeded", {
-                            "code": "max_per_hour",
-                            "reason": (
-                                f"Hourly send quota ({policy.max_per_hour}/hr) exceeded"
-                            ),
-                            "limit": policy.max_per_hour,
-                            "used": len(hour_times),
-                            "retry_after": round(retry_after, 3),
-                        }
-
-                if policy.max_per_day > 0:
-                    day_times = [
-                        float(r["effective_ts"])
-                        for r in active_rows
-                        if float(r["effective_ts"]) >= midnight_ts
-                    ]
-                    if len(day_times) >= policy.max_per_day:
-                        retry_after = max(0.0, midnight_ts + 86400.0 - now_ts)
-                        conn.execute("ROLLBACK;")
-                        return "quota_exceeded", {
-                            "code": "max_per_day",
-                            "reason": (
-                                f"Daily send quota ({policy.max_per_day}/day) exceeded"
-                            ),
-                            "limit": policy.max_per_day,
-                            "used": len(day_times),
-                            "retry_after": round(retry_after, 3),
-                        }
-
-                if policy.dedupe_window_seconds > 0:
-                    dedupe_cutoff = now_ts - policy.dedupe_window_seconds
-                    matching_body = [
-                        r
-                        for r in active_rows
-                        if float(r["effective_ts"]) > dedupe_cutoff
-                        and (r["body_hash"] or normalize_body_hash(r["body"] or ""))
-                        == body_hash
-                    ]
-                    same_target_hits = [
-                        r for r in matching_body if r["target"] == target
-                    ]
-                    if same_target_hits:
-                        oldest = min(float(r["effective_ts"]) for r in same_target_hits)
-                        retry_after = max(
-                            0.0, oldest + policy.dedupe_window_seconds - now_ts
-                        )
-                        conn.execute("ROLLBACK;")
-                        return "content_blocked", {
-                            "code": "duplicate_body",
-                            "reason": (
-                                f"Identical message already sent to '{target}' within "
-                                f"{policy.dedupe_window_seconds}s dedupe window"
-                            ),
-                            "target": target,
-                            "retry_after": round(retry_after, 3),
-                        }
-                    if policy.max_identical_targets_in_window > 0:
-                        other_targets = {
-                            r["target"] for r in matching_body if r["target"] != target
-                        }
-                        if len(other_targets) >= policy.max_identical_targets_in_window:
-                            oldest = min(
-                                float(r["effective_ts"]) for r in matching_body
-                            )
-                            retry_after = max(
-                                0.0, oldest + policy.dedupe_window_seconds - now_ts
-                            )
-                            conn.execute("ROLLBACK;")
-                            return "content_blocked", {
-                                "code": "broadcast_dedupe",
-                                "reason": (
-                                    f"Identical message already sent to {len(other_targets)} "
-                                    f"other target(s) within {policy.dedupe_window_seconds}s window"
-                                ),
-                                "distinct_targets": len(other_targets),
-                                "retry_after": round(retry_after, 3),
-                            }
+                        return gate
 
                 # 8. Claim as sending (persist approved=True in metadata if bypassing from approval)
                 if existing is None:
@@ -759,7 +822,7 @@ class OutboundLedger:
                         ),
                     )
                 else:
-                    merged_meta = dict(existing_meta)
+                    merged_meta = {**existing_meta, **req_meta}
                     if bypass_approval and existing_was_awaiting:
                         merged_meta["approved"] = True
                         merged_meta.setdefault("approved_at", now_ts)
@@ -834,6 +897,78 @@ class OutboundLedger:
                     pass
                 raise
 
+    def mark_staged(
+        self,
+        key: str,
+        *,
+        now: Optional[float] = None,
+    ) -> None:
+        """Record a staged (draft-only) result without burning outbound send quotas."""
+        now_ts = float(now if now is not None else time.time())
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                    "last_error = NULL, updated_at = ? WHERE idempotency_key = ?;",
+                    (DeliveryState.STAGED.value, now_ts, key),
+                )
+                conn.execute(
+                    "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def mark_awaiting_approval(
+        self,
+        key: str,
+        detail: Optional[str] = None,
+        *,
+        metadata_update: Optional[Dict[str, Any]] = None,
+        now: Optional[float] = None,
+    ) -> None:
+        """Record an external-approval pause without counting a transport failure."""
+        now_ts = float(now if now is not None else time.time())
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if metadata_update:
+                    row = conn.execute(
+                        "SELECT metadata FROM outbound_ledger WHERE idempotency_key = ?;",
+                        (key,),
+                    ).fetchone()
+                    existing_meta = _parse_metadata_dict(
+                        row["metadata"] if row is not None else None
+                    )
+                    existing_meta.update(metadata_update)
+                    meta_json = json.dumps(existing_meta, ensure_ascii=False)
+                    conn.execute(
+                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                        "last_error = ?, metadata = ?, updated_at = ? WHERE idempotency_key = ?;",
+                        (DeliveryState.AWAITING_APPROVAL.value, detail, meta_json, now_ts, key),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                        "last_error = ?, updated_at = ? WHERE idempotency_key = ?;",
+                        (DeliveryState.AWAITING_APPROVAL.value, detail, now_ts, key),
+                    )
+                conn.execute(
+                    "UPDATE queue_state SET consecutive_failures = 0 WHERE id = 1;"
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
     def mark_failed(
         self,
         key: str,
@@ -884,6 +1019,7 @@ class OutboundLedger:
         counts: Dict[str, int] = {
             "pending": 0,
             "sending": 0,
+            "staged": 0,
             "unwired": 0,
             "sent": 0,
             "failed": 0,
@@ -1012,6 +1148,14 @@ class OutboundLedger:
                         "record": existing,
                     }
                 meta = _parse_metadata_dict(existing.get("metadata"))
+                if meta.get("bridge_approval_required"):
+                    conn.execute("ROLLBACK;")
+                    return {
+                        "status": "bridge_approval_required",
+                        "idempotency_key": key,
+                        "updated": False,
+                        "record": existing,
+                    }
                 meta["approved"] = True
                 meta["approved_at"] = now_ts
                 conn.execute(

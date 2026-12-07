@@ -15,6 +15,7 @@ class DeliveryState(str, Enum):
 
     PENDING = "pending"
     SENDING = "sending"
+    STAGED = "staged"
     SENT = "sent"
     FAILED = "failed"
     UNWIRED = "unwired"  # queued correctly, but no real send transport is configured

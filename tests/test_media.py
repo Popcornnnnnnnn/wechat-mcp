@@ -344,3 +344,143 @@ def test_media_manager_end_to_end(tmp_path: Path):
     assert (wav_out.stat().st_mode & 0o777) == 0o600
     assert derived_wav["sample_rate"] == 16000
     assert derived_wav["duration_ms"] >= 150
+
+
+def test_mcp_image_and_audio_derive_on_demand_ocr_and_transcribe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """wechat_core_image_derive(ocr=True) and wechat_core_audio_derive(transcribe=True) inspect on demand while respecting PrivacyPolicy."""
+    from wechat_mcp.db.multimodal_index import NullOCRBackend, NullTranscriber
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    img_file = tmp_path / "decoded.png"
+    img_file.write_bytes(_make_png(200, 100))
+    wav_file = tmp_path / "decoded.wav"
+    with wave.open(str(wav_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 1600)
+
+    class _FakeMediaMgr:
+        def derive_image(self, resource_id: str, session: str, source_server_id: str):
+            return {
+                "schema": "wechat.core.media.image-derivation.v1",
+                "image_path": str(img_file),
+                "format": "PNG",
+                "width": 200,
+                "height": 100,
+                "source_container": "dat_v2",
+                "resource_id": resource_id,
+            }
+
+        def derive_audio(self, resource_id: str, session: str, source_server_id: str):
+            return {
+                "schema": "wechat.core.media.audio-derivation.v1",
+                "wav_path": str(wav_file),
+                "codec": "silk_v3",
+                "sample_rate": 16000,
+                "duration_ms": 100,
+                "resource_id": resource_id,
+            }
+
+    class _MinReader:
+        shards = None
+        contact_db = None
+        session_db = None
+        db_dir = None
+
+        def list_chats(self, limit=100, offset=0):
+            return [{"username": "wxid_alice01", "display_name": "Alice"}]
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    server = create_mcp_server(reader=_MinReader(), media_manager=_FakeMediaMgr(), core_only=True)
+
+    # Default behavior unchanged (no OCR/STT invoked)
+    base_img = server.call_tool_sync(
+        "wechat_core_image_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "1"},
+    )
+    assert "ocr_text" not in base_img
+    base_aud = server.call_tool_sync(
+        "wechat_core_audio_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "2"},
+    )
+    assert "transcript" not in base_aud
+
+    class _FakeOCR:
+        name = "vision"
+
+        def available(self) -> bool:
+            return True
+
+        def extract_batch(self, image_paths):
+            return {str(Path(p)): "Invoice #42 Total $100" for p in image_paths}
+
+    class _FakeTranscriber:
+        name = "whisper_cli"
+
+        def available(self) -> bool:
+            return True
+
+        def transcribe(self, wav_path: Path) -> str:
+            assert wav_path == wav_file
+            return "Meet at 3pm tomorrow"
+
+    monkeypatch.setattr("wechat_mcp.db.multimodal_index.select_ocr_backend", lambda *_a, **_k: _FakeOCR())
+    monkeypatch.setattr(
+        "wechat_mcp.db.multimodal_index.select_transcriber", lambda **_k: _FakeTranscriber()
+    )
+
+    ocr_res = server.call_tool_sync(
+        "wechat_core_image_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "1", "ocr": True},
+    )
+    assert ocr_res["ocr_backend"] == "vision"
+    assert ocr_res["ocr_available"] is True
+    assert ocr_res["ocr_text"] == "Invoice #42 Total $100"
+
+    stt_res = server.call_tool_sync(
+        "wechat_core_audio_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "2", "transcribe": True},
+    )
+    assert stt_res["transcriber"] == "whisper_cli"
+    assert stt_res["transcriber_available"] is True
+    assert stt_res["transcript"] == "Meet at 3pm tomorrow"
+
+    # Unavailable backends report cleanly without crashing
+    monkeypatch.setattr(
+        "wechat_mcp.db.multimodal_index.select_ocr_backend", lambda *_a, **_k: NullOCRBackend()
+    )
+    monkeypatch.setattr(
+        "wechat_mcp.db.multimodal_index.select_transcriber",
+        lambda **_k: NullTranscriber("missing model"),
+    )
+    ocr_unavail = server.call_tool_sync(
+        "wechat_core_image_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "1", "ocr": True},
+    )
+    assert ocr_unavail["ocr_available"] is False and ocr_unavail["ocr_text"] == ""
+    assert "No local OCR backend" in ocr_unavail["ocr_reason"]
+    stt_unavail = server.call_tool_sync(
+        "wechat_core_audio_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "2", "transcribe": True},
+    )
+    assert stt_unavail["transcriber_available"] is False
+    assert stt_unavail["transcriber_reason"] == "missing model"
+
+    # PrivacyPolicy blocks excluded sessions before invoking OCR or transcriber
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_alice01")
+    blocked_img = server.call_tool_sync(
+        "wechat_core_image_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "1", "ocr": True},
+    )
+    assert blocked_img["error_type"] == "PrivacyPolicyExcluded"
+    assert blocked_img["details"]["excluded"] is True
+    blocked_aud = server.call_tool_sync(
+        "wechat_core_audio_derive",
+        {"resource_id": "default", "session": "wxid_alice01", "source_server_id": "2", "transcribe": True},
+    )
+    assert blocked_aud["error_type"] == "PrivacyPolicyExcluded"
+    assert blocked_aud["details"]["excluded"] is True
+

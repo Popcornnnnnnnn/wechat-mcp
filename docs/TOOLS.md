@@ -39,9 +39,9 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 | `wechat_core_media_operation` | `operation_id: str` (req), `refresh: bool = False` | Not implemented in local-only `wechat-mcp` (returns `NotImplementedError`). | `wechat.core.error.v1` (`NotImplementedError`) |
 | `wechat_core_media_retention` | `session: str = ""`, `since: int = 0`, `until: int?`, `limit: int = 50`, `refresh: bool = False`, `retention_seconds: int = 604800` | Lists missing local originals with arrival age and `expired` / `expiring_soon` / `within_window` hints. | `items: list[dict]`, `total`, `expired` |
 | `wechat_core_media_export` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Copies unchanged local media bytes to private `media_export_dir` (`0600`). | `wechat.core.media.export.v1`, `exported_path`, `sha256`, `size` |
-| `wechat_core_audio_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Decodes local SILK v3 (`pilk`) or `OPUS_RAW_V1` (`libopus`) `VoiceInfo` audio to 16 kHz PCM WAV. | `wechat.core.media.audio-derivation.v1`, `wav_path`, `codec`, `duration_ms` |
-| `wechat_core_image_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Decodes plain, legacy XOR, V1, or V2 DAT images without mutating the source file or exposing keys. | `wechat.core.media.image-derivation.v1`, `image_path`, `format`, `width`, `height` |
-| `wechat_core_send_text` | `body: str` (req), `idempotency_key: str` (req), `target: str` (req) | Sends text via the explicitly configured outbound adapter; enforces queue pause, target policy, and SQLite idempotency. | `wechat.core.v1` (`status`, `idempotency_key`, `deduplicated`) |
+| `wechat_core_audio_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False`, `transcribe: bool = False` | Decodes local SILK v3 (`pilk`) or `OPUS_RAW_V1` (`libopus`) `VoiceInfo` audio to 16 kHz PCM WAV; optionally runs local STT (`transcribe=True`). | `wechat.core.media.audio-derivation.v1`, `wav_path`, `codec`, `duration_ms`, optional `transcript` |
+| `wechat_core_image_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False`, `ocr: bool = False`, `ocr_backend: str = "auto"` | Decodes plain, legacy XOR, V1, or V2 DAT images without mutating the source file or exposing keys; optionally runs local OCR (`ocr=True`). | `wechat.core.media.image-derivation.v1`, `image_path`, `format`, `width`, `height`, optional `ocr_text` |
+| `wechat_core_send_text` | `body: str` (req), `idempotency_key: str` (req), `target: str` (req), `draft_only: bool = False`, `display_name: str = ""` | Sends or stages (`draft_only=True`) text via the explicitly configured outbound adapter; enforces queue pause, target policy, and SQLite idempotency. | `wechat.core.v1` (`status`, `idempotency_key`, `deduplicated`, `draft_only`) |
 | `wechat_core_reply_quote` | `body: str` (req), `idempotency_key: str` (req), `source_server_id: str` (req), `target: str` (req) | Not implemented in `wechat-mcp` (returns `NotImplementedError`). | `wechat.core.error.v1` (`NotImplementedError`) |
 | `wechat_core_operation_get` | `idempotency_key: str` (req) | Reads outbound ledger state and attempts for an idempotency key without sending. | `idempotency_key`, `status`, `attempts`, `retry_unknown` |
 | `wechat_core_reconcile` | `idempotency_key: str` (req), `refresh: bool = False`, `confirm: bool = False` | Reconciles ledger record and optionally checks local chat history for matching delivered messages. | `idempotency_key`, `status`, `state_confirmed_from_local_proof` |
@@ -49,7 +49,7 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 
 > **Snapshot Cursors:** In `wechat_core_messages`, `wechat_core_search`, and `wechat_core_search_all`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both. On `wechat_core_search` with `compact=True`, duplicate `messages` is omitted in favor of `results`.
 
-Pass `--core-only` to `wechat-mcp mcp` to advertise only the 38 `wechat_core_*` tools without legacy aliases.
+Pass `--core-only` (or set `WECHAT_MCP_CORE_ONLY=1`) to `wechat-mcp mcp` or `wechat-mcp serve` to advertise only the 38 `wechat_core_*` tools without legacy aliases.
 
 ## Legacy Alias Tools (10 Tools)
 
@@ -122,8 +122,8 @@ To preserve a compact **48-tool** schema (or **38** with `--core-only`), multimo
   - `wechat-mcp info [-c/--config FILE] [--db-dir DIR] [--wxid WXID]` — show resolved config, active account, and discovered storage paths.
   - `wechat-mcp sync [-f/--force] [--refresh] [--db-dir DIR] [-k/--keys FILE] [-o/--output DIR] [-c/--config FILE]` — checkpoint WAL and decrypt database shards (`--refresh` triggers a WeChat Moments timeline fetch).
   - `wechat-mcp decrypt DB_PATH OUTPUT_PATH -k/--key KEY` — decrypt a single SQLCipher 4 database file.
-  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`48` tools, or `38` with `--core-only`).
+  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`48` tools, or `38` with `--core-only` / `WECHAT_MCP_CORE_ONLY=1`).
   - `wechat-mcp api [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE]` — run the loopback FastAPI REST service (default `127.0.0.1:8300`).
-  - `wechat-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mode all|mcp|api] [--db-dir DIR] [-c/--config FILE]` — unified service runner (`--mode all` runs REST on `:8300` and FastMCP SSE on `:8301`).
+  - `wechat-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mode all|mcp|api] [--db-dir DIR] [--core-only] [-c/--config FILE]` — unified service runner (`--mode all` runs REST on `:8300` and FastMCP SSE on `:8301`).
   - `wechat-mcp recall [-i/--interval 2.0] [-a/--archive-dir DIR] [--db-dir DIR] [-s/--session ID] [--once] [-c/--config FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).
   - `wechat-mcp upgrade [--check] [--json]` — check GitHub Releases and upgrade Homebrew / `uv` / `pipx` installations. (For outbound `send` and `reply` CLI options, see [REPLY.md](REPLY.md).)

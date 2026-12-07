@@ -118,13 +118,19 @@ def create_mcp_server(
     reader: Optional[HistoryReader] = None,
     journal: Optional[Any] = None,
     recall_archive: Optional[Any] = None,
-    core_only: bool = False,
+    core_only: Optional[bool] = None,
     outbound_ledger: Optional[OutboundLedger] = None,
     media_manager: Optional[MediaManager] = None,
     *,
     demo_mode: bool = False,
 ) -> FastMCP:
     """Create and configure the FastMCP server (48 tools by default, or 38 when core_only=True)."""
+    if core_only is None:
+        raw_core = os.environ.get("WECHAT_MCP_CORE_ONLY", "").strip().lower()
+        resolved_core_only = raw_core in ("1", "true", "yes", "on")
+    else:
+        resolved_core_only = bool(core_only)
+
     server = FastMCP("wechat")
 
     if reader is None and config is None:
@@ -852,6 +858,7 @@ def create_mcp_server(
                     "consecutive_failures": qstate["consecutive_failures"],
                     "pending": counts["pending"],
                     "sending": counts["sending"],
+                    "staged": counts.get("staged", 0),
                     "sent": counts["sent"],
                     "failed": counts["failed"],
                     "awaiting_approval": counts["awaiting_approval"],
@@ -863,6 +870,7 @@ def create_mcp_server(
                     "paused_reason": None,
                     "consecutive_failures": 0,
                     "pending": 0,
+                    "staged": 0,
                     "awaiting_approval": 0,
                 }
 
@@ -2813,19 +2821,41 @@ def create_mcp_server(
         session: str,
         source_server_id: str,
         refresh: bool = False,
+        transcribe: bool = False,
     ) -> dict:
-        """Derive bounded WAV from exact local SILK or OPUS_RAW_V1 voice; preserve original bytes, never transcribe or send."""
+        """Derive bounded WAV from exact local SILK or OPUS_RAW_V1 voice; optionally transcribe locally when transcribe=True."""
         def _impl() -> dict:
             if refresh:
                 reader.refresh()
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
-            return active_media.derive_audio(
+            res = active_media.derive_audio(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
             )
+            if not transcribe:
+                return res
+            from wechat_mcp.db.multimodal_index import select_transcriber
+
+            model_p = (config.whisper_model_path if config else None) or os.environ.get(
+                "WECHAT_WHISPER_MODEL"
+            )
+            cmd_str = (config.transcribe_cmd if config else None) or os.environ.get(
+                "WECHAT_TRANSCRIBE_CMD"
+            )
+            backend = select_transcriber(model_path=model_p, transcribe_cmd=cmd_str)
+            out_res = dict(res)
+            out_res["transcriber"] = backend.name
+            if backend.available():
+                out_res["transcriber_available"] = True
+                out_res["transcript"] = backend.transcribe(Path(res["wav_path"]))
+            else:
+                out_res["transcriber_available"] = False
+                out_res["transcript"] = ""
+                out_res["transcriber_reason"] = backend.reason()
+            return out_res
         return safe(_impl)
 
     @server.tool()
@@ -2834,26 +2864,49 @@ def create_mcp_server(
         session: str,
         source_server_id: str,
         refresh: bool = False,
+        ocr: bool = False,
+        ocr_backend: str = "auto",
     ) -> dict:
-        """Decode an exact local V1/V2/XOR DAT image; preserve the original, never expose keys."""
+        """Decode an exact local V1/V2/XOR DAT image; optionally extract text via Apple Vision/Tesseract when ocr=True."""
         def _impl() -> dict:
             if refresh:
                 reader.refresh()
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
-            return active_media.derive_image(
+            res = active_media.derive_image(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
             )
+            if not ocr:
+                return res
+            from wechat_mcp.db.multimodal_index import select_ocr_backend
+
+            backend = select_ocr_backend(ocr_backend)
+            out_res = dict(res)
+            img_p = Path(res["image_path"])
+            out_res["ocr_backend"] = backend.name
+            if backend.available():
+                out_res["ocr_available"] = True
+                extracted = backend.extract_batch([img_p])
+                out_res["ocr_text"] = extracted.get(str(img_p), "")
+            else:
+                out_res["ocr_available"] = False
+                out_res["ocr_text"] = ""
+                out_res["ocr_reason"] = "No local OCR backend available (Apple Vision or Tesseract)"
+            return out_res
         return safe(_impl)
 
     @server.tool()
     def wechat_core_send_text(
-        body: str, idempotency_key: str, target: str
+        body: str,
+        idempotency_key: str,
+        target: str,
+        draft_only: bool = False,
+        display_name: str = "",
     ) -> dict:
-        """Send one text to a resolved session via the configured send adapter; same key never sends twice."""
+        """Send or stage (draft_only=True) one text via the configured send adapter; same key never sends twice."""
         if demo_mode:
             return safe_error(
                 PermissionError("Outbound messaging is disabled in demo mode."),
@@ -2869,6 +2922,8 @@ def create_mcp_server(
                 config=config,
                 ledger=existing_ledger,
                 ledger_path=ledger_path,
+                draft_only=draft_only,
+                display_name=display_name or None,
             )
         return safe(_impl)
 
@@ -2903,7 +2958,7 @@ def create_mcp_server(
                 "idempotency_key": idempotency_key,
                 "target": rec["target"],
                 "attempts": rec["attempts"],
-                "last_error": rec["last_error"],
+                "last_error": redact_sensitive(rec["last_error"]) if rec["last_error"] else None,
                 "created_at": rec["created_at"],
                 "updated_at": rec["updated_at"],
                 "retry_unknown": False,
@@ -2979,7 +3034,7 @@ def create_mcp_server(
     # 10 Legacy Alias Tools (omitted when core_only=True)
     # -----------------------------------------------------------------------
 
-    if not core_only:
+    if not resolved_core_only:
         @server.tool()
         def wechat_stats(refresh: bool = False) -> dict:
             """Compatibility alias for local history statistics; refresh is explicit."""
@@ -3419,7 +3474,7 @@ def create_mcp_server(
     # Attach TOOL_REQUIRED and sync execution helper
     active_tool_required = (
         {k: v for k, v in TOOL_REQUIRED.items() if k.startswith("wechat_core_")}
-        if core_only
+        if resolved_core_only
         else TOOL_REQUIRED
     )
     server.TOOL_REQUIRED = active_tool_required
