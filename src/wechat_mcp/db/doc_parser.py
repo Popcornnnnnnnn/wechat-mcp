@@ -132,17 +132,25 @@ def safe_xml_fromstring(data: bytes | str) -> ET.Element:
 
 
 def validate_zip_entry_name(name: str) -> str:
-    """Validate an archive member path against traversal, absolute paths, and drives."""
+    """Validate an archive member path against traversal, absolute paths, drives, and dot-only paths."""
     if not name or "\x00" in name:
         raise ZipSafetyError("Invalid empty or NUL-containing archive entry name")
     if name.startswith(("/", "\\")):
         raise ZipSafetyError(f"Absolute path forbidden in archive entry: {name}")
     if len(name) >= 2 and name[0].isalpha() and name[1] == ":":
         raise ZipSafetyError(f"Drive-prefixed path forbidden in archive entry: {name}")
-    parts = [p for p in re.split(r"[/\\]+", name) if p and p != "."]
-    if ".." in parts:
+    raw_parts = [p for p in re.split(r"[/\\]+", name) if p]
+    if ".." in raw_parts:
         raise ZipSafetyError(f"Path traversal forbidden in archive entry: {name}")
+    parts = [p for p in raw_parts if p != "."]
+    if not parts:
+        raise ZipSafetyError(f"Empty or dot-only archive entry path forbidden: {name}")
     return "/".join(parts)
+
+
+def is_zip_entry_dir(info: zipfile.ZipInfo) -> bool:
+    """Return True if ZipInfo represents a POSIX or Windows directory entry."""
+    return info.is_dir() or info.filename.endswith("\\")
 
 
 def is_zip_entry_symlink(info: zipfile.ZipInfo) -> bool:
@@ -166,12 +174,45 @@ def validate_zip_archive(
         )
 
     total_uncompressed = 0
+    file_paths: set[str] = set()
+    dir_paths: set[str] = set()
+
     for info in infos:
-        validate_zip_entry_name(info.filename)
+        norm_name = validate_zip_entry_name(info.filename)
         if is_zip_entry_symlink(info):
             raise ZipSafetyError(f"Symlink entry forbidden in archive: {info.filename}")
         if info.file_size < 0:
             raise ZipSafetyError(f"Invalid negative file size in archive: {info.filename}")
+
+        is_dir = is_zip_entry_dir(info)
+        if is_dir and info.file_size > 0:
+            raise ZipSafetyError(
+                f"Directory entry has non-zero file size: {info.filename}"
+            )
+
+        # Detect file/directory collisions inside the ZIP before extracting anything.
+        parts = norm_name.split("/")
+        ancestors = ["/".join(parts[:i]) for i in range(1, len(parts))]
+        for anc in ancestors:
+            if anc in file_paths:
+                raise ZipSafetyError(
+                    f"Archive path collision between file and directory: {norm_name}"
+                )
+            dir_paths.add(anc)
+
+        if is_dir:
+            if norm_name in file_paths:
+                raise ZipSafetyError(
+                    f"Archive path collision between file and directory: {norm_name}"
+                )
+            dir_paths.add(norm_name)
+        else:
+            if norm_name in dir_paths:
+                raise ZipSafetyError(
+                    f"Archive path collision between file and directory: {norm_name}"
+                )
+            file_paths.add(norm_name)
+
         total_uncompressed += info.file_size
         if total_uncompressed > max_total_uncompressed:
             raise ZipSafetyError(
@@ -299,10 +340,13 @@ def _extract_docx_pages(zf: zipfile.ZipFile, member_map: Dict[str, zipfile.ZipIn
 
 
 def _extract_xlsx_pages(zf: zipfile.ZipFile, member_map: Dict[str, zipfile.ZipInfo]) -> List[str]:
+    remaining_budget = MAX_ZIP_UNCOMPRESSED
     shared_strings: List[str] = []
     ss_info = member_map.get("xl/sharedStrings.xml")
     if ss_info is not None:
-        ss_root = safe_xml_fromstring(read_zip_member_bounded(zf, ss_info))
+        raw_ss = read_zip_member_bounded(zf, ss_info, max_bytes=remaining_budget)
+        remaining_budget -= len(raw_ss)
+        ss_root = safe_xml_fromstring(raw_ss)
         for si in ss_root.iter():
             if _local_name(si.tag) != "si":
                 continue
@@ -325,10 +369,13 @@ def _extract_xlsx_pages(zf: zipfile.ZipFile, member_map: Dict[str, zipfile.ZipIn
         raise DocumentParseError("No worksheets found in .xlsx archive")
 
     pages: List[str] = []
-    remaining_budget = MAX_ZIP_UNCOMPRESSED
     for s_name in sheet_names:
+        if remaining_budget <= 0:
+            raise ZipSafetyError(
+                f"Archive uncompressed size exceeds limit ({MAX_ZIP_UNCOMPRESSED} bytes)"
+            )
         raw_sheet = read_zip_member_bounded(zf, member_map[s_name], max_bytes=remaining_budget)
-        remaining_budget = max(1, remaining_budget - len(raw_sheet))
+        remaining_budget -= len(raw_sheet)
         s_root = safe_xml_fromstring(raw_sheet)
         rows_out: List[str] = []
         for row_el in s_root.iter():
@@ -378,8 +425,12 @@ def _extract_pptx_pages(zf: zipfile.ZipFile, member_map: Dict[str, zipfile.ZipIn
     pages: List[str] = []
     remaining_budget = MAX_ZIP_UNCOMPRESSED
     for s_name in slide_names:
+        if remaining_budget <= 0:
+            raise ZipSafetyError(
+                f"Archive uncompressed size exceeds limit ({MAX_ZIP_UNCOMPRESSED} bytes)"
+            )
         raw_slide = read_zip_member_bounded(zf, member_map[s_name], max_bytes=remaining_budget)
-        remaining_budget = max(1, remaining_budget - len(raw_slide))
+        remaining_budget -= len(raw_slide)
         root = safe_xml_fromstring(raw_slide)
         lines: List[str] = []
         for p_el in root.iter():
@@ -406,7 +457,11 @@ def _extract_ooxml_pages(fh: BinaryIO, fmt: str) -> List[str]:
                 max_total_uncompressed=MAX_ZIP_UNCOMPRESSED,
                 max_compression_ratio=MAX_COMPRESSION_RATIO,
             )
-            member_map = {validate_zip_entry_name(i.filename): i for i in infos if not i.is_dir()}
+            member_map = {
+                validate_zip_entry_name(i.filename): i
+                for i in infos
+                if not is_zip_entry_dir(i)
+            }
             if fmt == "docx":
                 return _extract_docx_pages(zf, member_map)
             if fmt == "xlsx":
@@ -447,9 +502,11 @@ def _extract_pdf_via_pdftotext(path: Path) -> Optional[Tuple[str, List[str]]]:
         return None
     try:
         proc = subprocess.run(
-            [pdftotext_bin, "-enc", "UTF-8", str(path), "-"],
+            [pdftotext_bin, "-enc", "UTF-8", "--", str(path), "-"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -478,6 +535,8 @@ def _extract_pdf_via_swift(path: Path) -> Optional[Tuple[str, List[str]]]:
             input=_PDFKIT_SWIFT_SCRIPT,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )

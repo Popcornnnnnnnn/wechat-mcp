@@ -31,6 +31,7 @@ from wechat_mcp.db.favorites import _strip_sensitive_url
 logger = logging.getLogger("wechat_mcp.db.emoticons")
 
 _MAX_RECORD_DEPTH = 5
+_SQLITE_IN_BATCH = 500
 
 _MD5_COL_CANDIDATES = ("md5", "emoticon_md5", "file_md5", "full_md5")
 _DESC_COL_CANDIDATES = ("description", "desc", "caption", "meaning", "name", "title", "text")
@@ -194,14 +195,23 @@ class EmoticonResolver:
                     pending = [m for m in normalized if m not in resolved]
                     if not pending:
                         break
-                    placeholders = ",".join("?" for _ in pending)
-                    try:
-                        rows = conn.execute(
-                            f"SELECT {', '.join(select_cols)} FROM {_quote_ident(tbl)} "
-                            f"WHERE LOWER({_quote_ident(md5_col)}) IN ({placeholders});",
-                            pending,
-                        ).fetchall()
-                    except sqlite3.Error:
+                    rows: List[sqlite3.Row] = []
+                    query_failed = False
+                    for start in range(0, len(pending), _SQLITE_IN_BATCH):
+                        chunk = pending[start : start + _SQLITE_IN_BATCH]
+                        placeholders = ",".join("?" for _ in chunk)
+                        try:
+                            rows.extend(
+                                conn.execute(
+                                    f"SELECT {', '.join(select_cols)} FROM {_quote_ident(tbl)} "
+                                    f"WHERE LOWER({_quote_ident(md5_col)}) IN ({placeholders});",
+                                    chunk,
+                                ).fetchall()
+                            )
+                        except sqlite3.Error:
+                            query_failed = True
+                            break
+                    if query_failed and not rows:
                         continue
 
                     for row in rows:
@@ -341,12 +351,15 @@ def _sanitize_pagepath(path: str) -> str:
 def _classify_sysmsg(
     root: ET.Element, msg_type: int, sender_prefix: str
 ) -> Dict[str, Any]:
-    sys_type = (root.get("type") or "").strip().lower()
+    sys_root = root if root.tag == "sysmsg" else _first_found((root, ".//sysmsg"))
+    if sys_root is None:
+        sys_root = root
+    sys_type = (sys_root.get("type") or "").strip().lower()
 
     # 1. Pat (拍一拍)
-    pat_el = root.find("pat")
+    pat_el = sys_root if sys_root.tag == "pat" else sys_root.find(".//pat")
     if sys_type == "pat" or pat_el is not None:
-        node = pat_el if pat_el is not None else root
+        node = pat_el if pat_el is not None else sys_root
         from_user = (node.findtext("fromusername") or "").strip()
         patted_user = (node.findtext("pattedusername") or "").strip()
         chat_user = (node.findtext("chatusername") or "").strip()
@@ -370,9 +383,9 @@ def _classify_sysmsg(
         }
 
     # 2. Recall (撤回)
-    revoke_el = root.find(".//revokemsg")
+    revoke_el = sys_root if sys_root.tag == "revokemsg" else sys_root.find(".//revokemsg")
     if sys_type == "revokemsg" or revoke_el is not None:
-        node = revoke_el if revoke_el is not None else root
+        node = revoke_el if revoke_el is not None else sys_root
         session = (node.findtext("session") or "").strip()
         msgid = (node.findtext("msgid") or "").strip()
         newmsgid = (node.findtext("newmsgid") or "").strip()
@@ -394,9 +407,9 @@ def _classify_sysmsg(
         }
 
     # 3. Pin (置顶)
-    top_el = root.find(".//topmsg")
+    top_el = sys_root if sys_root.tag == "topmsg" else sys_root.find(".//topmsg")
     if sys_type in ("topmsg", "mmchatroomtopmsg") or top_el is not None:
-        node = top_el if top_el is not None else root
+        node = top_el if top_el is not None else sys_root
         pinned_svrid = (
             node.findtext(".//svrid")
             or node.findtext("topmsgid")
@@ -433,7 +446,7 @@ def _classify_sysmsg(
 
     # 4. VoIP multi-talk sysmsg
     if sys_type in ("voipmt", "voip"):
-        txt = "".join(t.strip() for t in root.itertext() if t and t.strip())
+        txt = "".join(t.strip() for t in sys_root.itertext() if t and t.strip())
         kind = "video_call" if ("视频" in txt or "video" in txt.lower()) else "voice_call"
         meta = {"call_kind": "video" if kind == "video_call" else "voice", "status_text": txt}
         return {
@@ -448,7 +461,7 @@ def _classify_sysmsg(
 
     # 5. PayMsg sysmsg (red packet / transfer notification)
     if sys_type == "paymsg":
-        pay_el = _first_found((root, ".//paymsg")) or root
+        pay_el = _first_found((sys_root, ".//paymsg")) or sys_root
         pay_type = (pay_el.findtext("PayMsgType") or "").strip()
         text = " ".join(t.strip() for t in pay_el.itertext() if t and t.strip())
         kind = "transfer" if ("转账" in text or "transfer" in text.lower()) else "red_packet"
@@ -473,20 +486,23 @@ def _classify_sysmsg(
         "mmchatroombarannouncememt",
         "roomtoolstips",
     }
-    if sys_type in group_sys_types or root.find(".//sysmsgtemplate") is not None:
-        tmpl = (root.findtext(".//template") or "").strip()
+    if (
+        sys_type in group_sys_types
+        or sys_root.tag == "sysmsgtemplate"
+        or sys_root.find(".//sysmsgtemplate") is not None
+    ):
+        tmpl = (sys_root.findtext(".//template") or "").strip()
         sub_type = sys_type or "group_event"
-        if root.find(".//content_template") is not None:
-            ct = root.find(".//content_template")
-            if ct is not None and ct.get("type"):
-                sub_type = str(ct.get("type"))
+        ct = sys_root.find(".//content_template")
+        if ct is not None and ct.get("type"):
+            sub_type = str(ct.get("type"))
         members: List[Dict[str, str]] = []
-        for member_el in root.findall(".//memberlist/member"):
+        for member_el in sys_root.findall(".//memberlist/member"):
             uname = (member_el.findtext("username") or "").strip()
             nick = (member_el.findtext("nickname") or "").strip()
             if uname or nick:
                 members.append({"username": uname, "nickname": nick})
-        plain = tmpl or " ".join(t.strip() for t in root.itertext() if t and t.strip())
+        plain = tmpl or " ".join(t.strip() for t in sys_root.itertext() if t and t.strip())
         meta = {
             "event_subtype": sub_type,
             "template": tmpl,
@@ -504,7 +520,7 @@ def _classify_sysmsg(
             "members": members,
         }
 
-    plain = " ".join(t.strip() for t in root.itertext() if t and t.strip())
+    plain = " ".join(t.strip() for t in sys_root.itertext() if t and t.strip())
     return {
         "kind": "group_event" if plain else "unknown",
         "msg_type": msg_type,
@@ -513,6 +529,76 @@ def _classify_sysmsg(
         "parse_error": False,
         "metadata": {"sys_type": sys_type, "sender_prefix": sender_prefix},
     }
+
+
+def _summarize_quoted_xml_node(q_root: ET.Element) -> Optional[str]:
+    if q_root.tag not in ("msg", "appmsg", "emoji", "img", "videomsg", "voicemsg", "voipmsg", "sysmsg"):
+        return None
+    if q_root.tag == "appmsg" or q_root.find(".//appmsg") is not None:
+        inner = _classify_appmsg(q_root, 49, "")
+        return inner.get("summary") or inner.get("title") or "[appmsg]"
+    if q_root.tag == "emoji" or q_root.find(".//emoji") is not None:
+        return "[sticker]"
+    if q_root.tag == "img" or q_root.find(".//img") is not None:
+        return "[image]"
+    if q_root.tag == "videomsg" or q_root.find(".//videomsg") is not None:
+        return "[video]"
+    if q_root.tag == "voicemsg" or q_root.find(".//voicemsg") is not None:
+        return "[voice]"
+    if q_root.tag == "voipmsg" or q_root.find(".//VoIPBubbleMsg") is not None:
+        return _classify_voip(q_root, "", 50).get("summary") or "[call]"
+    if q_root.tag == "sysmsg":
+        return _classify_sysmsg(q_root, 10000, "").get("summary") or "[sysmsg]"
+    plain_q = " ".join(t.strip() for t in q_root.itertext() if t and t.strip())
+    return re.sub(
+        r"https?://[^\s<>'\"]+",
+        lambda m: _strip_sensitive_url(m.group(0)),
+        plain_q,
+    )
+
+
+def _sanitize_quoted_content(content: str) -> str:
+    """Strip embedded XML credentials/CDN URLs if <refermsg><content> embeds raw XML."""
+    raw = (content or "").strip()
+    if not raw:
+        return ""
+    _, candidate = _strip_sender_prefix(raw)
+    if candidate.startswith("<"):
+        try:
+            q_root = safe_xml_fromstring(candidate)
+        except (ET.ParseError, expat.ExpatError, ValueError):
+            pass
+        else:
+            summarized = _summarize_quoted_xml_node(q_root)
+            if summarized is not None:
+                return summarized
+    if "http://" in raw.lower() or "https://" in raw.lower():
+        return re.sub(
+            r"https?://[^\s<>'\"]+",
+            lambda m: _strip_sensitive_url(m.group(0)),
+            raw,
+        )
+    return raw
+
+
+def _extract_refer_content(refer: ET.Element) -> str:
+    content_el = refer.find("content")
+    if content_el is None:
+        return ""
+    if len(content_el) > 0:
+        parts: List[str] = []
+        if (content_el.text or "").strip():
+            parts.append(_sanitize_quoted_content(content_el.text or ""))
+        for child in content_el:
+            summarized = _summarize_quoted_xml_node(child)
+            if summarized is not None:
+                parts.append(summarized)
+            else:
+                txt = " ".join(t.strip() for t in child.itertext() if t and t.strip())
+                if txt:
+                    parts.append(_sanitize_quoted_content(txt))
+        return " ".join(p for p in parts if p).strip()
+    return _sanitize_quoted_content(content_el.text or "")
 
 
 def _classify_appmsg(root: ET.Element, msg_type: int, sender_prefix: str) -> Dict[str, Any]:
@@ -535,7 +621,7 @@ def _classify_appmsg(root: ET.Element, msg_type: int, sender_prefix: str) -> Dic
             quoted_sender = (
                 refer.findtext("displayname") or refer.findtext("fromusr") or ""
             ).strip()
-            quoted_text = (refer.findtext("content") or "").strip()
+            quoted_text = _extract_refer_content(refer)
             quoted_svrid = (refer.findtext("svrid") or "").strip()
             quoted_type = (refer.findtext("type") or "").strip()
         meta = {
@@ -838,14 +924,14 @@ def _classify_plain_or_fallback(
     text = raw_text.strip()
     low = text.lower()
 
-    if msg_type == 10002 or "撤回了一条消息" in text or "recalled a message" in low:
+    if msg_type == 1 and not parse_error:
         return {
-            "kind": "recall",
+            "kind": "text",
             "msg_type": msg_type,
-            "title": "recall",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"replacemsg": text},
+            "title": "text",
+            "summary": text[:200],
+            "parse_error": False,
+            "metadata": {"text": raw_text},
         }
     if msg_type == 50:
         res = _classify_voip(None, text, msg_type)
@@ -860,70 +946,80 @@ def _classify_plain_or_fallback(
             "parse_error": parse_error,
             "metadata": {},
         }
-    if "拍了拍" in text or "tickled" in low or "patted" in low:
-        return {
-            "kind": "pat",
-            "msg_type": msg_type,
-            "title": "pat",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"template": text},
-        }
-    if "置顶了" in text or "设为了置顶" in text or "pinned a message" in low:
-        return {
-            "kind": "pin",
-            "msg_type": msg_type,
-            "title": "pin",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"summary": text},
-        }
-    if any(
-        cue in text or cue in low
-        for cue in (
-            "加入了群聊",
-            "移出了群聊",
-            "邀请",
-            "修改群名为",
-            "群公告",
-            "joined the group",
-            "invited",
-            "changed the group name",
-            "group announcement",
-        )
-    ):
-        return {
-            "kind": "group_event",
-            "msg_type": msg_type,
-            "title": "group_event",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"text": text},
-        }
-    if "微信红包" in text or ("领取了" in text and "红包" in text) or "red packet" in low:
-        return {
-            "kind": "red_packet",
-            "msg_type": msg_type,
-            "title": "red_packet",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"text": text},
-        }
-    if "微信转账" in text or "已收款" in text:
-        return {
-            "kind": "transfer",
-            "msg_type": msg_type,
-            "title": "transfer",
-            "summary": text,
-            "parse_error": parse_error,
-            "metadata": {"text": text},
-        }
 
-    kind = "text" if (msg_type == 1 and not parse_error) else "unknown"
+    if msg_type in (0, 10000, 10002):
+        if msg_type == 10002 or "撤回了一条消息" in text or "recalled a message" in low:
+            return {
+                "kind": "recall",
+                "msg_type": msg_type,
+                "title": "recall",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"replacemsg": text},
+            }
+        if "拍了拍" in text or "tickled" in low or "patted" in low:
+            return {
+                "kind": "pat",
+                "msg_type": msg_type,
+                "title": "pat",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"template": text},
+            }
+        if "置顶了" in text or "设为了置顶" in text or "pinned a message" in low:
+            return {
+                "kind": "pin",
+                "msg_type": msg_type,
+                "title": "pin",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"summary": text},
+            }
+        if any(
+            cue in text or cue in low
+            for cue in (
+                "加入了群聊",
+                "移出了群聊",
+                "邀请",
+                "修改群名为",
+                "群公告",
+                "joined the group",
+                "invited",
+                "changed the group name",
+                "group announcement",
+            )
+        ):
+            return {
+                "kind": "group_event",
+                "msg_type": msg_type,
+                "title": "group_event",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"text": text},
+            }
+        if "微信红包" in text or ("领取了" in text and "红包" in text) or "red packet" in low:
+            return {
+                "kind": "red_packet",
+                "msg_type": msg_type,
+                "title": "red_packet",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"text": text},
+            }
+        if "微信转账" in text or "已收款" in text:
+            return {
+                "kind": "transfer",
+                "msg_type": msg_type,
+                "title": "transfer",
+                "summary": text,
+                "parse_error": parse_error,
+                "metadata": {"text": text},
+            }
+
     return {
-        "kind": kind,
+        "kind": "unknown",
         "msg_type": msg_type,
-        "title": kind,
+        "title": "unknown",
         "summary": text[:200],
         "parse_error": parse_error,
         "metadata": {},
@@ -939,6 +1035,11 @@ def parse_rich_message(
     """Classify and safely extract structured metadata from WeChat XML/SysMsg messages."""
     mtype = int(msg_type or 0)
     raw = content if isinstance(content, str) else str(content or "")
+
+    # Plain text messages (type=1) must never be parsed as XML or misclassified as sysmsg.
+    if mtype == 1:
+        return _classify_plain_or_fallback(mtype, raw, parse_error=False)
+
     sender_prefix, xml_body = _strip_sender_prefix(raw)
 
     if xml_body.startswith("<"):
@@ -947,8 +1048,16 @@ def parse_rich_message(
         except (ET.ParseError, expat.ExpatError, ValueError):
             return _classify_plain_or_fallback(mtype, xml_body if mtype else raw, parse_error=True)
 
-        if root.tag == "sysmsg" or root.find("pat") is not None or root.find("revokemsg") is not None or root.find("topmsg") is not None:
-            return _classify_sysmsg(root, mtype, sender_prefix)
+        sys_node = root if root.tag == "sysmsg" else root.find(".//sysmsg")
+        if (
+            sys_node is not None
+            or root.tag in ("pat", "revokemsg", "topmsg", "sysmsgtemplate")
+            or root.find(".//pat") is not None
+            or root.find(".//revokemsg") is not None
+            or root.find(".//topmsg") is not None
+            or root.find(".//sysmsgtemplate") is not None
+        ):
+            return _classify_sysmsg(sys_node if sys_node is not None else root, mtype, sender_prefix)
 
         if (
             mtype == 50

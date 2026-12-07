@@ -25,12 +25,15 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import tempfile
 import time
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 import zipfile
+import zlib
 
 from wechat_mcp.db.doc_parser import (
     ZipSafetyError,
+    is_zip_entry_dir,
     read_zip_member_bounded,
     validate_zip_archive,
     validate_zip_entry_name,
@@ -184,8 +187,17 @@ def _match_header_line(line: str) -> Optional[Tuple[int, str, str, str]]:
             continue
         ts_epoch, time_str = ts_parsed
         body_part = m.groupdict().get("body") or ""
+        if body_part.startswith("//") and low_sender in ("http", "https", "ftp"):
+            continue
         return ts_epoch, time_str, sender, body_part
     return None
+
+
+def _body_mentions_ref(body_lower: str, ref_lower: str) -> bool:
+    if not ref_lower:
+        return False
+    pattern = rf"(?<![A-Za-z0-9_.-]){re.escape(ref_lower)}(?![A-Za-z0-9_.-])"
+    return re.search(pattern, body_lower) is not None
 
 
 def _infer_session_title(preamble_lines: List[str], txt_rel: str, zip_path: Path) -> str:
@@ -380,10 +392,56 @@ def _ensure_archive_schema(conn: sqlite3.Connection, *, prefer_trigram: bool = T
     return chosen
 
 
-def compute_dedup_key(session: str, ts: int, sender: str, body: str) -> str:
+def compute_dedup_key(
+    session: str, ts: int, sender: str, body: str, *, occurrence: int = 0
+) -> str:
     """Compute deterministic SHA-256 deduplication key for an imported message."""
-    payload = f"{session}\x1f{int(ts)}\x1f{sender}\x1f{body}".encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    base = f"{session}\x1f{int(ts)}\x1f{sender}\x1f{body}"
+    if occurrence > 0:
+        base = f"{base}\x1f#{int(occurrence)}"
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()
+
+
+def _validate_media_targets(mdir: Path, attachment_rels: List[str]) -> None:
+    """Ensure media_dir and attachment destination paths have no symlinks or file/dir collisions."""
+    try:
+        st_root = os.lstat(mdir)
+    except FileNotFoundError:
+        st_root = None
+    if st_root is not None:
+        if stat.S_ISLNK(st_root.st_mode):
+            raise ZipImportError(f"Refusing symlink media_dir: {mdir.name}")
+        if not stat.S_ISDIR(st_root.st_mode):
+            raise ZipImportError(f"media_dir collides with existing non-directory file: {mdir.name}")
+
+    for rel_name in attachment_rels:
+        parts = rel_name.split("/")
+        # Verify ancestor segments do not collide with existing regular files or symlinks.
+        for i in range(1, len(parts)):
+            anc = mdir.joinpath(*parts[:i])
+            try:
+                st_anc = os.lstat(anc)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st_anc.st_mode):
+                raise ZipImportError(f"Refusing symlink inside media_dir: {anc.name}")
+            if not stat.S_ISDIR(st_anc.st_mode):
+                raise ZipImportError(
+                    f"Directory path collides with existing file in media_dir: {'/'.join(parts[:i])}"
+                )
+
+        dest = mdir / rel_name
+        try:
+            st_dest = os.lstat(dest)
+        except FileNotFoundError:
+            st_dest = None
+        if st_dest is not None:
+            if stat.S_ISLNK(st_dest.st_mode):
+                raise ZipImportError(f"Refusing symlink destination: {dest.name}")
+            if stat.S_ISDIR(st_dest.st_mode):
+                raise ZipImportError(
+                    f"Attachment path collides with existing directory: {rel_name}"
+                )
 
 
 def import_forward_zip(
@@ -398,8 +456,15 @@ def import_forward_zip(
     dbp = Path(archive_db_path)
     mdir = Path(media_dir) if media_dir is not None else None
 
-    if dbp.is_symlink():
-        raise ZipImportError(f"Refusing symlink archive_db_path: {dbp.name}")
+    try:
+        st_db = os.lstat(dbp)
+    except FileNotFoundError:
+        st_db = None
+    if st_db is not None:
+        if stat.S_ISLNK(st_db.st_mode):
+            raise ZipImportError(f"Refusing symlink archive_db_path: {dbp.name}")
+        if not stat.S_ISREG(st_db.st_mode):
+            raise ZipImportError(f"archive_db_path must be a regular file: {dbp.name}")
     if mdir is not None and mdir.is_symlink():
         raise ZipImportError(f"Refusing symlink media_dir: {mdir.name}")
 
@@ -407,36 +472,38 @@ def import_forward_zip(
     try:
         try:
             with zipfile.ZipFile(zip_fh, "r") as zf:
-                try:
-                    infos = validate_zip_archive(
-                        zf,
-                        max_files=MAX_FILES,
-                        max_total_uncompressed=MAX_TOTAL_UNCOMPRESSED,
-                        max_compression_ratio=MAX_COMPRESSION_RATIO,
-                    )
-                except ZipSafetyError as exc:
-                    raise ZipImportError(str(exc)) from exc
+                infos = validate_zip_archive(
+                    zf,
+                    max_files=MAX_FILES,
+                    max_total_uncompressed=MAX_TOTAL_UNCOMPRESSED,
+                    max_compression_ratio=MAX_COMPRESSION_RATIO,
+                )
 
                 # Read entries into bounded memory budget only after full directory validation passes.
                 remaining_budget = MAX_TOTAL_UNCOMPRESSED
                 raw_files: Dict[str, bytes] = {}
                 for info in infos:
-                    if info.is_dir():
+                    if is_zip_entry_dir(info):
                         continue
                     rel_name = validate_zip_entry_name(info.filename)
-                    try:
-                        data = read_zip_member_bounded(
-                            zf,
-                            info,
-                            max_bytes=remaining_budget,
-                            max_compression_ratio=MAX_COMPRESSION_RATIO,
-                        )
-                    except ZipSafetyError as exc:
-                        raise ZipImportError(str(exc)) from exc
+                    data = read_zip_member_bounded(
+                        zf,
+                        info,
+                        max_bytes=remaining_budget,
+                        max_compression_ratio=MAX_COMPRESSION_RATIO,
+                    )
                     remaining_budget -= len(data)
                     raw_files[rel_name] = data
-        except zipfile.BadZipFile as exc:
-            raise ZipImportError(f"Invalid or corrupted ZIP archive: {exc}") from exc
+        except (
+            zipfile.BadZipFile,
+            ZipSafetyError,
+            RuntimeError,
+            NotImplementedError,
+            zlib.error,
+            EOFError,
+            OSError,
+        ) as exc:
+            raise ZipImportError(f"Failed reading ZIP archive: {exc}") from exc
     finally:
         zip_fh.close()
 
@@ -469,26 +536,16 @@ def import_forward_zip(
         if rel_name not in transcript_files
     }
 
-    # Safely extract attachment files if media_dir is specified.
+    # Validate media targets upfront before staging or mutating disk/DB.
     extracted_by_rel: Dict[str, Dict[str, Any]] = {}
     extracted_by_name: Dict[str, List[Dict[str, Any]]] = {}
-    if mdir is not None:
-        _ensure_private_dir_tree(mdir, mdir)
-        resolved_media_root = mdir.resolve()
+    sorted_attachments = sorted(attachment_entries.items())
 
-    for rel_name, raw_bytes in sorted(attachment_entries.items()):
-        extracted_path_str: Optional[str] = None
-        if mdir is not None:
-            dest = mdir / rel_name
-            _ensure_private_dir_tree(dest.parent, mdir)
-            if not dest.resolve().is_relative_to(resolved_media_root):
-                raise ZipImportError(f"Attachment escapes media_dir: {rel_name}")
-            if dest.is_symlink():
-                raise ZipImportError(f"Refusing symlink destination: {dest.name}")
-            with private_output(dest, "wb") as out_fh:
-                out_fh.write(raw_bytes)
-            extracted_path_str = str(dest)
+    if mdir is not None and sorted_attachments:
+        _validate_media_targets(mdir, [rel for rel, _ in sorted_attachments])
 
+    for rel_name, raw_bytes in sorted_attachments:
+        extracted_path_str = str(mdir / rel_name) if mdir is not None else None
         info_rec = {
             "zip_entry": rel_name,
             "name": Path(rel_name).name,
@@ -502,6 +559,8 @@ def import_forward_zip(
     # Resolve inline markers and prepare database rows.
     prepared_rows: List[Dict[str, Any]] = []
     sessions_touched: List[str] = []
+    batch_counts: Dict[Tuple[str, int, str, str], int] = {}
+
     for rel_name in sorted(transcript_files):
         preamble, parsed_msgs = transcript_files[rel_name]
         sess_name = (
@@ -529,7 +588,9 @@ def import_forward_zip(
                 elif attachment_entries:
                     body_lower = msg["body"].lower()
                     for att_rel, att_meta in extracted_by_rel.items():
-                        if att_rel in body_lower or att_meta["name"].lower() in body_lower:
+                        if _body_mentions_ref(body_lower, att_rel) or _body_mentions_ref(
+                            body_lower, att_meta["name"].lower()
+                        ):
                             matched = att_meta
                             ref = att_meta["name"]
                             break
@@ -542,7 +603,9 @@ def import_forward_zip(
             if not resolved_attachments and attachment_entries:
                 body_lower = msg["body"].lower()
                 for att_rel, att_meta in extracted_by_rel.items():
-                    if att_rel in body_lower or att_meta["name"].lower() in body_lower:
+                    if _body_mentions_ref(body_lower, att_rel) or _body_mentions_ref(
+                        body_lower, att_meta["name"].lower()
+                    ):
                         ext = Path(att_rel).suffix.lower()
                         inferred_kind = (
                             "image"
@@ -563,8 +626,11 @@ def import_forward_zip(
             else:
                 msg_type = "mixed"
 
+            msg_sig = (sess_name, msg["ts"], msg["sender"], msg["body"])
+            occ = batch_counts.get(msg_sig, 0)
+            batch_counts[msg_sig] = occ + 1
             dedup_key = compute_dedup_key(
-                sess_name, msg["ts"], msg["sender"], msg["body"]
+                sess_name, msg["ts"], msg["sender"], msg["body"], occurrence=occ
             )
             prepared_rows.append(
                 {
@@ -580,12 +646,33 @@ def import_forward_zip(
                 }
             )
 
-    prepare_private_database(dbp)
     now = int(time.time())
     inserted = 0
     deduplicated = 0
 
-    with contextlib.closing(sqlite3.connect(dbp)) as conn:
+    with contextlib.ExitStack() as stack:
+        staged_moves: List[Tuple[Path, Path]] = []
+        if mdir is not None:
+            _ensure_private_dir_tree(mdir, mdir)
+            if sorted_attachments:
+                resolved_media_root = mdir.resolve()
+                stage_root = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(prefix=".wechat-zip-stage-", dir=mdir)
+                    )
+                )
+                os.chmod(stage_root, 0o700)
+                for idx, (rel_name, raw_bytes) in enumerate(sorted_attachments):
+                    dest = mdir / rel_name
+                    if not dest.resolve().is_relative_to(resolved_media_root):
+                        raise ZipImportError(f"Attachment escapes media_dir: {rel_name}")
+                    staged_file = stage_root / f"item_{idx}"
+                    with private_output(staged_file, "wb") as out_fh:
+                        out_fh.write(raw_bytes)
+                    staged_moves.append((staged_file, dest))
+
+        prepare_private_database(dbp)
+        conn = stack.enter_context(contextlib.closing(sqlite3.connect(dbp)))
         tokenizer = _ensure_archive_schema(conn)
         for row in prepared_rows:
             cur = conn.execute(
@@ -643,6 +730,13 @@ def import_forward_zip(
                 """,
                 (sess_name, zp.name, int(agg[0]), int(agg[1]), int(agg[2]), now),
             )
+
+        if mdir is not None and staged_moves:
+            for staged_file, dest in staged_moves:
+                _ensure_private_dir_tree(dest.parent, mdir)
+                os.replace(staged_file, dest)
+                os.chmod(dest, 0o600)
+
         conn.commit()
 
     return {

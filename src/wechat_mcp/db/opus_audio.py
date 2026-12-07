@@ -178,7 +178,12 @@ def decode_opus_raw_to_wav(
     libopus: Any = None,
 ) -> Dict[str, Any]:
     """Decode WeChat 4.x OPUS_RAW_V1 frames to 16-bit mono PCM WAV."""
-    rate = int(sample_rate)
+    if isinstance(sample_rate, bool):
+        raise OpusDecodeError(f"Invalid Opus sample_rate: {sample_rate!r}")
+    try:
+        rate = int(sample_rate)
+    except (TypeError, ValueError) as exc:
+        raise OpusDecodeError(f"Invalid Opus sample_rate: {sample_rate!r}") from exc
     if rate not in VALID_OPUS_SAMPLE_RATES:
         raise OpusDecodeError(
             f"Unsupported Opus sample_rate {rate}; expected one of {VALID_OPUS_SAMPLE_RATES}"

@@ -17,13 +17,10 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
-import io
 import math
 from pathlib import Path
 import shutil
 import sqlite3
-import stat
 import struct
 import sys
 import types
@@ -32,7 +29,7 @@ import zipfile
 
 import pytest
 
-from wechat_mcp.db import doc_parser, emoticons, opus_audio
+from wechat_mcp.db import doc_parser, opus_audio
 from wechat_mcp.db.emoticons import EmoticonResolver, parse_rich_message
 from wechat_mcp.importers import (
     ImportedArchiveReader,
@@ -845,3 +842,219 @@ def test_parse_rich_message_all_categories_and_xxe_resilience():
     broken_xml = "<msg><appmsg><title>unclosed"
     r_broken = parse_rich_message(49, broken_xml)
     assert r_broken["parse_error"] is True
+
+
+# ---------------------------------------------------------------------------
+# 5. P1 & High-Value P2 Edge Cases
+# ---------------------------------------------------------------------------
+
+
+def test_import_forward_zip_p1_dot_windows_dir_collision_encrypted_and_corrupt(
+    tmp_path: Path, monkeypatch
+):
+    # Reject "." and "./." archive entries
+    for dot_name in (".", "./.", "./"):
+        zp = tmp_path / "dot.zip"
+        _write_zip(zp, [(dot_name, b"", None, zipfile.ZIP_STORED)])
+        with pytest.raises(ZipImportError, match="Empty or dot-only"):
+            import_forward_zip(zp, tmp_path / "dot.sqlite")
+
+    # Windows backslash directory entry "Images\\" with file_size == 0 is ignored cleanly
+    win_zp = tmp_path / "win_dir.zip"
+    _write_zip(
+        win_zp,
+        [
+            ("Images\\", b"", None, zipfile.ZIP_STORED),
+            ("Images\\1.png", b"pngbytes", None, zipfile.ZIP_STORED),
+            (
+                "chat.txt",
+                b"Alice 2026-12-01 10:00:00\nok\nAlice 2026-12-01 10:00:00\nok\n",
+                None,
+                zipfile.ZIP_STORED,
+            ),
+        ],
+    )
+    media_dir = tmp_path / "win_media"
+    db_path = tmp_path / "win.sqlite"
+    res = import_forward_zip(win_zp, db_path, media_dir=media_dir, session_label="WinSess")
+    assert res["imported"] == 2
+    assert (media_dir / "Images" / "1.png").is_file()
+    # Re-import still deduplicates both same-second messages cleanly
+    res_dup = import_forward_zip(win_zp, db_path, media_dir=media_dir, session_label="WinSess")
+    assert res_dup["imported"] == 0
+    assert res_dup["deduplicated"] == 2
+
+    # In-archive file/directory collision rejected before extraction
+    coll_zp = tmp_path / "collision.zip"
+    _write_zip(
+        coll_zp,
+        [
+            ("Images", b"file-not-dir", None, zipfile.ZIP_STORED),
+            ("Images/a.png", b"img", None, zipfile.ZIP_STORED),
+        ],
+    )
+    with pytest.raises(ZipImportError, match="collision"):
+        import_forward_zip(coll_zp, tmp_path / "coll.sqlite", media_dir=tmp_path / "coll_media")
+
+    # Encrypted ZIP entry (RuntimeError from zipfile) -> ZipImportError
+    enc_zp = tmp_path / "encrypted.zip"
+    _write_zip(enc_zp, [("chat.txt", b"secret", None, zipfile.ZIP_STORED)])
+
+    def _raise_encrypted(*_a, **_kw):
+        raise RuntimeError("File 'chat.txt' is encrypted, password required for extraction")
+
+    monkeypatch.setattr(forward_zip, "read_zip_member_bounded", _raise_encrypted)
+    with pytest.raises(ZipImportError, match="encrypted"):
+        import_forward_zip(enc_zp, tmp_path / "enc.sqlite")
+    monkeypatch.undo()
+
+    # Corrupt deflate stream (zlib.error) -> ZipImportError
+    corrupt_zp = tmp_path / "corrupt_deflate.zip"
+    _write_zip(corrupt_zp, [("chat.txt", b"2026-12-01 10:00:00 A: hi", None, zipfile.ZIP_DEFLATED)])
+    raw = bytearray(corrupt_zp.read_bytes())
+    # Corrupt payload bytes inside local file entry
+    idx = raw.find(b"chat.txt") + len(b"chat.txt")
+    raw[idx : idx + 2] = b"\xff\xff"
+    corrupt_zp.write_bytes(bytes(raw))
+    with pytest.raises(ZipImportError):
+        import_forward_zip(corrupt_zp, tmp_path / "corrupt.sqlite")
+
+
+def test_import_forward_zip_url_timestamp_line_and_ref_boundaries(tmp_path: Path):
+    txt = (
+        "Alice 2026-12-01 10:00:00\n"
+        "2026-12-01 10:05:00 https://example.com/docs\n"
+        "See 11.png for details\n"
+    ).encode("utf-8")
+    zp = tmp_path / "boundary.zip"
+    _write_zip(
+        zp,
+        [
+            ("chat.txt", txt, None, zipfile.ZIP_DEFLATED),
+            ("1.png", b"one", None, zipfile.ZIP_STORED),
+        ],
+    )
+    db_path = tmp_path / "boundary.sqlite"
+    import_forward_zip(zp, db_path, session_label="Boundary")
+    msgs = ImportedArchiveReader(db_path).get_messages("Boundary")["messages"]
+    assert len(msgs) == 1
+    assert msgs[0]["sender"] == "Alice"
+    assert "https://example.com/docs" in msgs[0]["body"]
+    # 1.png must NOT falsely match "11.png"
+    assert msgs[0]["attachments"] == []
+
+
+def test_doc_parser_non_utf8_pdftotext_dash_flag_and_xlsx_budget(tmp_path: Path, monkeypatch):
+    pdf = tmp_path / "-leading-dash.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+
+    monkeypatch.setattr(doc_parser, "_extract_pdf_via_pypdf", lambda _p: None)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/pdftotext" if name == "pdftotext" else None)
+
+    recorded_cmds = []
+    recorded_kwargs = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "Hello\ufffdPage\x0c"
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        recorded_cmds.append(cmd)
+        recorded_kwargs.append(kwargs)
+        return _FakeProc()
+
+    monkeypatch.setattr(doc_parser.subprocess, "run", _fake_run)
+    res = doc_parser.extract_document_text(pdf)
+    assert res["status"] == "ok"
+    assert "--" in recorded_cmds[0]
+    assert recorded_kwargs[0]["encoding"] == "utf-8"
+    assert recorded_kwargs[0]["errors"] == "replace"
+
+    # Non-UTF-8 stderr on failure raises DocumentParseError -> status="error"
+    class _FailProc:
+        returncode = 1
+        stdout = ""
+        stderr = "Error:\ufffdcorrupt"
+
+    monkeypatch.setattr(doc_parser.subprocess, "run", lambda *a, **kw: _FailProc())
+    fail_res = doc_parser.extract_document_text(pdf)
+    assert fail_res["status"] == "error"
+    monkeypatch.undo()
+
+    # .xlsx strict shared budget: sharedStrings consumes budget before sheet fails
+    xlsx = _make_xlsx(
+        tmp_path / "budget.xlsx",
+        ["Alpha" * 20],
+        [[[("s", "0")]]],
+    )
+    monkeypatch.setattr(doc_parser, "MAX_ZIP_UNCOMPRESSED", 150)
+    res_budget = doc_parser.extract_document_text(xlsx)
+    assert res_budget["status"] == "error"
+    assert "exceeds" in res_budget["error"]
+
+
+def test_emoticons_p1_plain_text_standalone_sysmsg_and_batch_lookup(tmp_path: Path):
+    # msg_type=1 preserves plain text without sysmsg misclassification or XML parse errors
+    for txt in ("Alice invited Bob to lunch", "<3 you", "Alice 拍了拍 Bob"):
+        r = parse_rich_message(1, txt)
+        assert r["kind"] == "text"
+        assert r["parse_error"] is False
+
+    # Standalone <revokemsg> and nested <msg><sysmsg><pat>
+    r_rev = parse_rich_message(
+        10002,
+        "<revokemsg><session>wxid_alice</session><newmsgid>77</newmsgid><replacemsg>Recalled</replacemsg></revokemsg>",
+    )
+    assert r_rev["kind"] == "recall"
+    assert r_rev["newmsgid"] == "77"
+
+    r_nested_pat = parse_rich_message(
+        10000,
+        '<msg><sysmsg type="pat"><pat><fromusername>wxid_alice</fromusername><pattedusername>wxid_bob</pattedusername><template>pat</template></pat></sysmsg></msg>',
+    )
+    assert r_nested_pat["kind"] == "pat"
+    assert r_nested_pat["from_user"] == "wxid_alice"
+
+    # Quoted XML inside <refermsg><content> (both unescaped and escaped) strips CDN URLs and AES keys
+    for inner_content in (
+        '<msg><img aeskey="leak_aes" cdnurl="https://cdn.qpic.cn/secret?token=xyz"/></msg>',
+        '&lt;msg&gt;&lt;img aeskey=&quot;leak_aes&quot; cdnurl=&quot;https://cdn.qpic.cn/secret?token=xyz&quot;/&gt;&lt;/msg&gt;',
+    ):
+        quote_nested = (
+            "<msg><appmsg><type>57</type><title>Look</title>"
+            "<refermsg><type>3</type><svrid>55</svrid><displayname>Alice</displayname>"
+            f"<content>{inner_content}</content>"
+            "</refermsg></appmsg></msg>"
+        )
+        r_qn = parse_rich_message(49, quote_nested)
+        assert r_qn["kind"] == "quote_reply"
+        assert r_qn["quoted_text"] == "[image]"
+        assert "leak_aes" not in str(r_qn)
+        assert "qpic.cn" not in str(r_qn)
+
+    # EmoticonResolver.resolve_many chunks >999 MD5s safely without SQLite variable overflow
+    db_dir = tmp_path / "batch_dec"
+    emo_dir = db_dir / "emoticon"
+    emo_dir.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(emo_dir / "emoticon.db")) as conn:
+        conn.execute(
+            "CREATE TABLE kNonStoreEmoticonTable (md5 TEXT PRIMARY KEY, desc TEXT, width INTEGER, height INTEGER);"
+        )
+        conn.executemany(
+            "INSERT INTO kNonStoreEmoticonTable VALUES (?, ?, 120, 120);",
+            [(f"md5_{i:04d}", f"Sticker {i}") for i in range(1200)],
+        )
+        conn.commit()
+    resolver = EmoticonResolver(db_dir)
+    resolved = resolver.resolve_many([f"md5_{i:04d}" for i in range(1250)])
+    assert len(resolved) == 1200
+    assert resolved["md5_1199"]["description"] == "Sticker 1199"
+
+
+def test_opus_non_numeric_sample_rate_raises_opus_decode_error():
+    stream = _build_opus_raw([b"\xf8\xff\xfe"])
+    for bad_rate in ("not_int", None, True):
+        with pytest.raises(opus_audio.OpusDecodeError, match="Invalid Opus sample_rate"):
+            opus_audio.decode_opus_raw_to_wav(stream, sample_rate=bad_rate, libopus=_FakeLibOpus())  # type: ignore[arg-type]
+
