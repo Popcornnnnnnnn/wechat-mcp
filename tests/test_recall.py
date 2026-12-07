@@ -508,3 +508,106 @@ def test_recall_user_text_chat_mentioning_recall_ignored(tmp_path: Path):
     assert detected_genuine[0]["content"] == "撤回测试消息"
 
 
+def test_recall_archive_create_if_missing_false_zero_write(tmp_path: Path):
+    """create_if_missing=False avoids creating directories/DB until scan writes."""
+    missing_dir = tmp_path / "never_created" / "decrypted"
+    session = "zero_write@chatroom"
+    msgs = [
+        {"server_id": 101, "sender": "user1", "content": "secret line", "create_time": 1000, "type": 1},
+        {"server_id": 102, "sender": "sys", "content": "user1 撤回了一条消息", "create_time": 1005, "type": 10000},
+    ]
+    reader = MockHistoryReader(messages={session: msgs})
+    archive = RecallArchive(missing_dir, reader=reader, create_if_missing=False)
+
+    assert not missing_dir.exists()
+    assert not (missing_dir / "recall-archive.sqlite").exists()
+    assert archive.list_recalls() == []
+    stats = archive.get_recall_stats()
+    assert stats["total"] == 0
+    assert stats["indexed_messages"] == 0
+    assert not missing_dir.exists()
+
+    # Explicitly scanning lazily initializes and persists
+    detected = archive.scan(session)
+    assert len(detected) == 1
+    assert (missing_dir / "recall-archive.sqlite").is_file()
+
+    # Fresh create_if_missing=False instance reads the existing file cleanly
+    ro_archive = RecallArchive(missing_dir, reader=reader, create_if_missing=False)
+    listed = ro_archive.list_recalls()
+    assert len(listed) == 1
+    assert listed[0]["content"] == "secret line"
+    assert ro_archive.get_recall_stats()["total"] == 1
+
+
+def test_recall_scans_latest_window_past_1000_and_compact_redacts_secrets(tmp_path: Path):
+    """Ensure scan/index read latest messages on >1000-msg HistoryReader and compact strips CDN/AES."""
+    from wechat_mcp.db.reader import HistoryReader
+    from wechat_mcp.db.shards import md5_table
+
+    db_dir = tmp_path / "decrypted"
+    msg_dir = db_dir / "message"
+    msg_dir.mkdir(parents=True)
+    session = "room_large@chatroom"
+    tname = md5_table(session)
+
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(2000);")
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_user1', 0);")
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        rows = [
+            (i, i, 1, i, 1, 1000 + i, 2, "", f"msg {i}", None, 0, 0)
+            for i in range(1, 1006)
+        ]
+        xml_secret = (
+            '<msg><img md5="abc" aeskey="AES_SECRET_KEY" '
+            'cdnurl="https://mmbiz.qpic.cn/mmbiz_png/x?authkey=AUTH_SECRET" width="320" height="240"/></msg>'
+        )
+        rows.append((1006, 1006, 3, 1006, 1, 2006, 2, "", xml_secret, None, 0, 0))
+        rows.append((1007, 1007, 10000, 1007, 1, 2007, 2, "", "user1 撤回了一条消息", None, 0, 0))
+        db.executemany(
+            f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+            rows,
+        )
+        db.commit()
+
+    reader = HistoryReader(db_dir)
+    archive = RecallArchive(db_dir, reader=reader)
+    detected = archive.scan(session)
+    assert len(detected) == 1
+    assert detected[0]["server_id"] == 1006
+
+    compact_rows = archive.list_recalls(compact=True)
+    assert len(compact_rows) == 1
+    assert compact_rows[0]["content"] == "[图片 320x240]"
+    assert compact_rows[0]["media_path"] is None
+    assert "AES_SECRET_KEY" not in compact_rows[0]["content"]
+
+    # Unenumerated XML shapes (contact card / unknown <status> with secret) never leak raw XML
+    card_rec = archive._sanitize_recall_record(
+        {"content": '<msg username="wxid_card99" nickname="Carol"/>', "sender_wxid": "wxid_user1", "media_path": None}
+    )
+    assert card_rec["content"] == "[名片] Carol"
+    assert "wxid_card99" not in card_rec["content"]
+
+    unk_rec = archive._sanitize_recall_record(
+        {"content": 'wxid_user1:\n<msg><status aeskey="TOPSECRET"/></msg>', "sender_wxid": "wxid_user1", "media_path": None}
+    )
+    assert unk_rec["content"] == "[类型99消息]"
+    assert "TOPSECRET" not in unk_rec["content"]
+
+
+
+
+

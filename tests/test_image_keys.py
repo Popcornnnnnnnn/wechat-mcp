@@ -249,3 +249,81 @@ def test_mixed_v2_v1_legacy_xor_and_plain_container_decode(tmp_path: Path):
         res = mgr.derive_image("default", session, str(sid))
         assert res["source_container"] == expected_kind
         assert Path(res["image_path"]).read_bytes() == plain_jpg
+
+
+def test_derive_v2_image_keys_when_net_kvcomm_has_only_zero_uin(tmp_path: Path):
+    """4.2+ logged-out net/kvcomm uin=0 falls through to app_data/ilink/kvcomm."""
+    docs_root = tmp_path / "Documents"
+    net_kv = docs_root / "app_data" / "net" / "kvcomm"
+    ilink_kv = docs_root / "app_data" / "ilink" / "kvcomm"
+    net_kv.mkdir(parents=True)
+    ilink_kv.mkdir(parents=True)
+
+    uin = "987654321"
+    base_wxid = "wxid_ilink42"
+    acct_dir = docs_root / "xwechat_files" / f"{base_wxid}_99aa"
+    (acct_dir / "msg" / "attach").mkdir(parents=True)
+
+    # Logged-out 4.2.1.12 placeholder file + matching ilink kvcomm file
+    (net_kv / "key_0_4066647093_1_1700000000_0_60_input.statistic").write_bytes(b"\x00")
+    (ilink_kv / f"key_reportnow_{uin}_4066647093_-1_1700000001_700_60_ready.statistic").write_bytes(b"\x00")
+
+    expected_hex16 = hashlib.md5(f"{uin}{base_wxid}".encode("utf-8")).hexdigest()[:16]
+    v2_bytes = _encode_v2_dat(_make_jpeg(), expected_hex16.encode("latin-1"), xor_key=int(uin) & 0xFF)
+    (acct_dir / "msg" / "attach" / "ilink.dat").write_bytes(v2_bytes)
+
+    derived = derive_v2_image_keys(acct_dir)
+    assert derived is not None
+    assert derived["image_aes_key"] == expected_hex16
+    assert derived["image_xor_key"] == (int(uin) & 0xFF)
+
+
+def test_discover_kvcomm_variants_and_crashinfo_fallback(tmp_path: Path):
+    """Supports monitor/reportnow filenames, crashinfo JSON fallback, and symlink/size guards."""
+    import json
+    from wechat_mcp.crypto.image_keys import discover_kvcomm_uins
+
+    docs_root = tmp_path / "Documents"
+    net_kv = docs_root / "app_data" / "net" / "kvcomm"
+    pending = docs_root / "app_data" / "crashinfo" / "pending"
+    net_kv.mkdir(parents=True)
+    pending.mkdir(parents=True)
+
+    base_wxid = "wxid_crashuser"
+    acct_dir = docs_root / "xwechat_files" / f"{base_wxid}_0011"
+    (acct_dir / "msg" / "attach").mkdir(parents=True)
+
+    # Ignore uin=0 and recognize reportnow/monitordata/<uin>_ variants
+    (net_kv / "key_0_0_input.statistic").write_bytes(b"\x00")
+    (net_kv / "monitordata_212121_20794").write_bytes(b"\x00")
+    (net_kv / "reportnow_343434_4066_1_input.monitor").write_bytes(b"\x00")
+    (net_kv / "565656_4066_1_input.statistic").write_bytes(b"\x00")
+
+    found_variants = discover_kvcomm_uins(acct_dir)
+    assert "0" not in found_variants
+    assert {"212121", "343434", "565656"}.issubset(set(found_variants))
+
+    # Wipe kvcomm files, populate two crashinfo pending dirs + unsafe symlink + oversized file
+    for f in net_kv.iterdir():
+        f.unlink()
+
+    (pending / "a_other").mkdir()
+    (pending / "a_other" / "context.txt").write_text(json.dumps({"uin": "777777", "username": "wxid_someone_else"}))
+    (pending / "b_match").mkdir()
+    (pending / "b_match" / "context.txt").write_text(json.dumps({"uin": "888888", "username": base_wxid}))
+    (pending / "c_huge").mkdir()
+    (pending / "c_huge" / "context.txt").write_bytes(b"{}" + b" " * 70000)
+    (pending / "d_sym").mkdir()
+    (pending / "d_sym" / "context.txt").symlink_to(pending / "b_match" / "context.txt")
+
+    expected_hex16 = hashlib.md5(f"888888{base_wxid}".encode("utf-8")).hexdigest()[:16]
+    v2_bytes = _encode_v2_dat(_make_jpeg(), expected_hex16.encode("latin-1"), xor_key=888888 & 0xFF)
+    (acct_dir / "msg" / "attach" / "crash_v2.dat").write_bytes(v2_bytes)
+
+    derived = derive_v2_image_keys(acct_dir, wxid=base_wxid)
+    assert derived is not None
+    assert derived["image_aes_key"] == expected_hex16
+    assert derived["image_xor_key"] == (888888 & 0xFF)
+    crash_uins = discover_kvcomm_uins(acct_dir, wxid=base_wxid)
+    assert crash_uins[0] == "888888"
+
