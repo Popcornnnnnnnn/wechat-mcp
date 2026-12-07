@@ -594,6 +594,20 @@ def test_recall_scans_latest_window_past_1000_and_compact_redacts_secrets(tmp_pa
     assert compact_rows[0]["media_path"] is None
     assert "AES_SECRET_KEY" not in compact_rows[0]["content"]
 
+    # Unenumerated XML shapes (contact card / unknown <status> with secret) never leak raw XML
+    card_rec = archive._sanitize_recall_record(
+        {"content": '<msg username="wxid_card99" nickname="Carol"/>', "sender_wxid": "wxid_user1", "media_path": None}
+    )
+    assert card_rec["content"] == "[名片] Carol"
+    assert "wxid_card99" not in card_rec["content"]
+
+    unk_rec = archive._sanitize_recall_record(
+        {"content": 'wxid_user1:\n<msg><status aeskey="TOPSECRET"/></msg>', "sender_wxid": "wxid_user1", "media_path": None}
+    )
+    assert unk_rec["content"] == "[类型99消息]"
+    assert "TOPSECRET" not in unk_rec["content"]
+
+
 
 
 

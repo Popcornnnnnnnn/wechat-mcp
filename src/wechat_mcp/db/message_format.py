@@ -125,16 +125,26 @@ def _safe_http_url(raw_url: str) -> str:
         return ""
     try:
         parts = urlsplit(cleaned)
-        if (parts.hostname or "").lower() == "mp.weixin.qq.com":
+        host = (parts.hostname or "").lower()
+        if not host:
+            return ""
+        try:
+            port = parts.port
+        except ValueError:
+            return ""
+        host_fmt = f"[{host}]" if ":" in host else host
+        authority = f"{host_fmt}:{port}" if port is not None else host_fmt
+        if host == "mp.weixin.qq.com":
             kept = [
                 (k, v)
                 for k, v in parse_qsl(parts.query, keep_blank_values=False)
                 if k in _WEIXIN_ARTICLE_KEEP_PARAMS
             ]
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+            return urlunsplit((parts.scheme.lower(), authority, parts.path, urlencode(kept), ""))
+        sanitized = urlunsplit((parts.scheme.lower(), authority, parts.path, parts.query, ""))
+        return _strip_sensitive_url(sanitized)
     except Exception:
-        pass
-    return _strip_sensitive_url(cleaned)
+        return ""
 
 
 def _clean_sysmsg(body: str, root: Optional[ET.Element]) -> str:

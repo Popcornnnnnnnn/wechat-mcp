@@ -459,11 +459,15 @@ class RecallArchive:
 
     @staticmethod
     def _sanitize_recall_record(rec: Dict[str, Any]) -> Dict[str, Any]:
-        from wechat_mcp.db.message_format import format_message_for_agent
+        from wechat_mcp.db.message_format import (
+            format_message_for_agent,
+            strip_group_sender_prefix,
+        )
 
         raw_content = rec.get("content") or ""
         sender_wxid = rec.get("sender_wxid")
-        low = str(raw_content).lower()
+        body = strip_group_sender_prefix(str(raw_content), sender_wxid=sender_wxid)
+        low = body.lower()
         if "<appmsg" in low or "<refermsg" in low:
             msg_type = 49
         elif "<img" in low:
@@ -480,6 +484,10 @@ class RecallArchive:
             msg_type = 10000
         elif "<voip" in low:
             msg_type = 50
+        elif "<msg" in low and ("nickname=" in low or "username=" in low):
+            msg_type = 42
+        elif body.lstrip().startswith("<"):
+            msg_type = 99
         else:
             msg_type = 1
         fmt = format_message_for_agent(raw_content, msg_type, sender_wxid=sender_wxid)

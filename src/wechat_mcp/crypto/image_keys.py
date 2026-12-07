@@ -41,7 +41,7 @@ _KVCOMM_STAT_UIN_RE = re.compile(
     r"^(?:key_)?(?:reportnow_)?(-?[0-9]{1,12})_.*\.(?:statistic|monitor)$"
 )
 _KVCOMM_MONITOR_UIN_RE = re.compile(r"^monitordata_(-?[0-9]{1,12})_[0-9]+$")
-_KVCOMM_UIN_RE = _KVCOMM_STAT_UIN_RE
+_KVCOMM_UIN_RE = _KVCOMM_STAT_UIN_RE  # Backwards-compatible alias for tests/diagnostics.
 _ASCII_INT_RE = re.compile(r"^-?[0-9]{1,12}$")
 _WXID_HASH_SUFFIX_RE = re.compile(r"^(.+)_[0-9a-fA-F]{4}$")
 _MAX_SAMPLE_BYTES = 4 * 1024 * 1024
@@ -269,9 +269,9 @@ def _discover_crashinfo_uins(
     for entry in entries:
         if dirs_checked >= max_dirs or files_read >= max_files:
             break
-        dirs_checked += 1
         if entry.is_symlink() or not entry.is_dir():
             continue
+        dirs_checked += 1
         ctx = entry / "context.txt"
         if ctx.is_symlink():
             continue

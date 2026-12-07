@@ -755,6 +755,70 @@ class HistoryReader:
             messages.append(msg_dict)
         return messages, max_server_id
 
+    def _matching_sender_ids_for_shard(
+        self, shard_tag: str, sender_raw: str, sender_low: str
+    ) -> Optional[List[int]]:
+        """Resolve matching real_sender_ids in one shard for SQL pushdown, or None to fallback."""
+        if not sender_low or sender_raw.isdigit():
+            return None
+        self.sender._ensure_loaded()
+        with self.sender._lock:
+            mapping = self.sender._name2id_cache.get(shard_tag)
+            if not mapping:
+                return None
+            items = list(mapping.items())
+        ids: List[int] = []
+        for rid, wxid in items:
+            if not wxid:
+                continue
+            disp = self.sender.resolve_display_name(wxid)
+            if _sender_matches(sender_raw, sender_low, wxid, disp):
+                ids.append(int(rid))
+                if len(ids) > 500:
+                    return None
+        return sorted(ids)
+
+    def _resolve_sender_sql_filters(
+        self,
+        in_attached: bool,
+        overflow_entries: Any,
+        sender_raw: str,
+        sender_low: str,
+    ) -> Tuple[bool, Optional[Tuple[str, List[Any]]], Dict[str, Tuple[str, List[Any]]], set[str]]:
+        """Build per-shard SQL sender predicates when all active shards can push down."""
+        att_pred: Optional[Tuple[str, List[Any]]] = None
+        ovf_preds: Dict[str, Tuple[str, List[Any]]] = {}
+        skip_shards: set[str] = set()
+
+        if in_attached:
+            or_clauses: List[str] = []
+            or_params: List[Any] = []
+            for s_key in self.shards.attached_schemas():
+                ids = self._matching_sender_ids_for_shard(s_key, sender_raw, sender_low)
+                if ids is None:
+                    return False, None, {}, set()
+                if ids:
+                    placeholders = ", ".join("?" for _ in ids)
+                    or_clauses.append(f"(_shard = ? AND real_sender_id IN ({placeholders}))")
+                    or_params.append(s_key)
+                    or_params.extend(ids)
+            if or_clauses:
+                att_pred = ("(" + " OR ".join(or_clauses) + ")", or_params)
+            else:
+                skip_shards.add("__attached__")
+
+        for shard_tag, _oconn in overflow_entries:
+            ids = self._matching_sender_ids_for_shard(shard_tag, sender_raw, sender_low)
+            if ids is None:
+                return False, None, {}, set()
+            if ids:
+                placeholders = ", ".join("?" for _ in ids)
+                ovf_preds[shard_tag] = (f"real_sender_id IN ({placeholders})", list(ids))
+            else:
+                skip_shards.add(shard_tag)
+
+        return True, att_pred, ovf_preds, skip_shards
+
     def get_messages(
         self,
         username: str,
@@ -826,7 +890,16 @@ class HistoryReader:
 
             where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
+            pushdown_ok = False
+            att_pred: Optional[Tuple[str, List[Any]]] = None
+            ovf_preds: Dict[str, Tuple[str, List[Any]]] = {}
+            skip_shards: set[str] = set()
             if sender_low:
+                pushdown_ok, att_pred, ovf_preds, skip_shards = self._resolve_sender_sql_filters(
+                    in_attached, overflow_entries, sender_raw, sender_low
+                )
+
+            if sender_low and not pushdown_ok:
                 resolve_sender = self.sender.resolve
                 matched_rows: List[Tuple[Any, str]] = []
                 if in_attached:
@@ -878,8 +951,16 @@ class HistoryReader:
                 total_count = len(matched_rows)
                 tagged_rows = matched_rows[offset : offset + limit]
             elif not overflow_entries:
+                if "__attached__" in skip_shards:
+                    return empty_result
+                att_clauses = list(where_clauses)
+                att_params = list(params)
+                if att_pred is not None:
+                    att_clauses.append(att_pred[0])
+                    att_params.extend(att_pred[1])
+                att_where_sql = ("WHERE " + " AND ".join(att_clauses)) if att_clauses else ""
                 try:
-                    count_cur = conn.execute(f'SELECT COUNT(*) FROM "v_{tname}" {where_sql};', params)
+                    count_cur = conn.execute(f'SELECT COUNT(*) FROM "v_{tname}" {att_where_sql};', att_params)
                     total_count = count_cur.fetchone()[0]
                 except Exception as e:
                     logger.debug("Error querying message count: %s", e)
@@ -890,12 +971,12 @@ class HistoryReader:
                            create_time, status, source, message_content, compress_content,
                            WCDB_CT_message_content, _shard
                     FROM "v_{tname}"
-                    {where_sql}
+                    {att_where_sql}
                     {order_sql}
                     LIMIT ? OFFSET ?;
                 """
                 try:
-                    rows = conn.execute(query, (*params, limit, offset)).fetchall()
+                    rows = conn.execute(query, (*att_params, limit, offset)).fetchall()
                 except Exception as e:
                     logger.debug("Error querying messages: %s", e)
                     return empty_result
@@ -905,10 +986,16 @@ class HistoryReader:
                 total_count = 0
                 all_rows = []
                 fetch_cap = offset + limit
-                if in_attached:
+                if in_attached and "__attached__" not in skip_shards:
+                    att_clauses = list(where_clauses)
+                    att_params = list(params)
+                    if att_pred is not None:
+                        att_clauses.append(att_pred[0])
+                        att_params.extend(att_pred[1])
+                    att_where_sql = ("WHERE " + " AND ".join(att_clauses)) if att_clauses else ""
                     try:
                         total_count += conn.execute(
-                            f'SELECT COUNT(*) FROM "v_{tname}" {where_sql};', params
+                            f'SELECT COUNT(*) FROM "v_{tname}" {att_where_sql};', att_params
                         ).fetchone()[0]
                         rows = conn.execute(
                             f"""
@@ -916,20 +1003,28 @@ class HistoryReader:
                                    create_time, status, source, message_content, compress_content,
                                    WCDB_CT_message_content, _shard
                             FROM "v_{tname}"
-                            {where_sql}
+                            {att_where_sql}
                             {order_sql}
                             LIMIT ?;
                             """,
-                            (*params, fetch_cap),
+                            (*att_params, fetch_cap),
                         ).fetchall()
                         all_rows.extend((r, r[11] or "main") for r in rows)
                     except Exception as e:
                         logger.debug("Error querying attached shard messages: %s", e)
 
                 for shard_tag, oconn in overflow_entries:
+                    if shard_tag in skip_shards:
+                        continue
+                    ov_clauses = list(where_clauses)
+                    ov_params = list(params)
+                    if shard_tag in ovf_preds:
+                        ov_clauses.append(ovf_preds[shard_tag][0])
+                        ov_params.extend(ovf_preds[shard_tag][1])
+                    ov_where_sql = ("WHERE " + " AND ".join(ov_clauses)) if ov_clauses else ""
                     try:
                         total_count += oconn.execute(
-                            f'SELECT COUNT(*) FROM "{tname}" {where_sql};', params
+                            f'SELECT COUNT(*) FROM "{tname}" {ov_where_sql};', ov_params
                         ).fetchone()[0]
                         rows = oconn.execute(
                             f"""
@@ -937,11 +1032,11 @@ class HistoryReader:
                                    create_time, status, source, message_content, compress_content,
                                    WCDB_CT_message_content, NULL
                             FROM "{tname}"
-                            {where_sql}
+                            {ov_where_sql}
                             {order_sql}
                             LIMIT ?;
                             """,
-                            (*params, fetch_cap),
+                            (*ov_params, fetch_cap),
                         ).fetchall()
                         all_rows.extend((r, shard_tag) for r in rows)
                     except Exception as e:

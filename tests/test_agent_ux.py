@@ -445,3 +445,32 @@ def test_p2_redaction_and_edge_cases(tmp_path: Path):
     mal_reader = HistoryReader(mal_dir)
     assert mal_reader.resolve_table_info(md5_table("wxid_goodts2"))["last_timestamp"] == 500
 
+    # 7. _safe_http_url drops userinfo@ authority while keeping canonical mp.weixin params
+    spoof_mp = format_message_for_agent(
+        "<msg><appmsg><title>Article</title><type>5</type>"
+        "<url>https://evil.com@mp.weixin.qq.com/s?__biz=MzA=&amp;sn=abc&amp;chksm=SECRET</url>"
+        "</appmsg></msg>",
+        49,
+    )
+    assert spoof_mp["url"] == "https://mp.weixin.qq.com/s?__biz=MzA%3D&sn=abc"
+    assert "evil.com" not in spoof_mp["url"]
+
+    spoof_gen = format_message_for_agent(
+        "<msg><appmsg><title>Site</title><type>5</type>"
+        "<url>https://user:pass@example.com/a?token=SECRET</url></appmsg></msg>",
+        49,
+    )
+    assert spoof_gen["url"] == "https://example.com/a"
+    assert "user:pass" not in spoof_gen["url"]
+
+    # 8. get_messages(sender=...) SQL pushdown pagination & nonexistent sender
+    multi_reader = _setup_multi_shard_db(tmp_path / "pushdown")
+    bob_p1 = multi_reader.get_messages("room1@chatroom", sender="Bob Eng", limit=1, offset=0, latest=True, compact=True)
+    bob_p2 = multi_reader.get_messages("room1@chatroom", sender="Bob Eng", limit=1, offset=1, latest=True, compact=True)
+    assert bob_p1["total"] == 2
+    assert bob_p1["messages"][0]["server_id"] == 105
+    assert bob_p2["messages"][0]["server_id"] == 103
+    nobody = multi_reader.get_messages("room1@chatroom", sender="NoSuchPerson")
+    assert nobody["total"] == 0 and nobody["messages"] == []
+
+
