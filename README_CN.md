@@ -9,6 +9,14 @@
 
 面向 macOS 微信（4.0 / 4.1 / 4.2）的统一 **Model Context Protocol (MCP)** 服务、纯 Python **SQLCipher 4** 解密器、多分片查询引擎、REST API（`:8300`）与防撤回监听器（`GPL-3.0-or-later`）。
 
+## 让 AI Agent 帮你安装
+
+不用手动折腾 macOS 权限、SQLCipher 密钥和 MCP 配置——直接把下面这段话发给 **Claude Code、Codex、Cursor 或任意编程 Agent**：
+
+```text
+帮我在 Mac 上安装并配置 https://github.com/Popcornnnnnnnn/wechat-mcp。按仓库里的 README_CN.md 和 docs/CONFIG.md 执行：优先通过 Homebrew 安装 wechat-mcp，接入我当前使用的 MCP 客户端，只在需要我开启「完全磁盘访问权限」或确认 sudo DevToolsSecurity 时停下来提示我，然后跑通 info / keys / sync 并验证 MCP 服务正常返回。
+```
+
 ## 系统架构
 
 ```mermaid
@@ -33,6 +41,9 @@ flowchart LR
 | **WeChat 4.0** | Mach VM 内存扫描 | `wechat_mcp.crypto.vm_scan` | `task_for_pid`（`sudo` 或开发者授权） |
 | **WeChat 4.1 / 4.2** | LLDB CommonCrypto 断点 | `wechat_mcp.crypto.lldb_keys` | `DevToolsSecurity -enable`（无需关闭 SIP） |
 | **全 4.x 版本** | SQLCipher 4 解密与查询 | `wechat_mcp.crypto.decrypt` | 运行终端/IDE 需授予完全磁盘访问权限 |
+
+<details>
+<summary><strong>手动安装步骤、CLI 命令与 MCP 客户端配置（供 Agent 或手动排查参考）</strong></summary>
 
 ## 前置权限与安装
 
@@ -86,6 +97,8 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
   }
 }
 ```
+
+</details>
 
 ## 文档索引与协议
 

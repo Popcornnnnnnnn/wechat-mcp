@@ -9,6 +9,14 @@
 
 Unified macOS WeChat (4.0 / 4.1 / 4.2) **Model Context Protocol (MCP)** server, pure-Python **SQLCipher 4** decryptor, multi-shard query engine, REST API (`:8300`), and anti-recall watcher (`GPL-3.0-or-later`).
 
+## Install with your AI agent
+
+Skip configuring macOS permissions, SQLCipher keys, and MCP JSON by hand — send this to **Claude Code, Codex, Cursor, or any coding agent**:
+
+```text
+Install and set up https://github.com/Popcornnnnnnnn/wechat-mcp on my Mac. Follow its README and docs/CONFIG.md: install wechat-mcp (Homebrew preferred), wire it into my MCP client, pause only when I need to grant Full Disk Access or approve sudo DevToolsSecurity, then run info/keys/sync and verify the MCP server responds.
+```
+
 ## Architecture
 
 ```mermaid
@@ -33,6 +41,9 @@ flowchart LR
 | **WeChat 4.0** | Mach VM memory scan | `wechat_mcp.crypto.vm_scan` | `task_for_pid` (`sudo` or entitlements) |
 | **WeChat 4.1 / 4.2** | LLDB CommonCrypto breakpoint | `wechat_mcp.crypto.lldb_keys` | `DevToolsSecurity -enable` (no SIP disable) |
 | **All 4.x** | SQLCipher 4 decrypt & query | `wechat_mcp.crypto.decrypt` | Full Disk Access for host terminal/IDE |
+
+<details>
+<summary><strong>Manual setup, CLI commands &amp; MCP client config (for agents or manual install)</strong></summary>
 
 ## Prerequisites & Install
 
@@ -86,6 +97,8 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
   }
 }
 ```
+
+</details>
 
 ## Documentation & License
 
