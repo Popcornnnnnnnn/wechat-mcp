@@ -1,0 +1,432 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Privacy hide-list policy and PII/secret text redaction helpers."""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+import os
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+import unicodedata
+
+_GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
+
+# Ordered from most specific/structural secrets down to general PII identifiers.
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----[\s\S]*?-----END\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----"
+)
+_SQLCIPHER_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])x'[0-9a-f]{16,}'")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}")
+_API_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"sk-(?:proj-|ant-|live_|test_)?[A-Za-z0-9_-]{12,}|"
+    r"gh[pousr]_[A-Za-z0-9]{16,}|"
+    r"AIza[0-9A-Za-z_-]{16,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"xox[baprs]-[0-9A-Za-z-]{10,64}"
+    r")(?![A-Za-z0-9_])"
+)
+_URL_RE = re.compile(r"https?://[^\s<>'\"\]]+")
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._-])"
+)
+_CN_ID_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?<!\d\.)"
+    r"[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[0-9Xx]"
+    r"(?!\.\d)(?![0-9A-Za-z_-])"
+)
+_CARD_OR_ACCOUNT_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?<!\d\.)"
+    r"(?:\d{13,19}|(?:\d{4,6}[ -]){2,4}\d{1,5})"
+    r"(?!\.\d)(?![0-9A-Za-z_-])"
+)
+_CN_MOBILE_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?<!\d\.)"
+    r"(?:(?:\+|00)86[\s-]?)?1[3-9]\d(?:[\s-]?\d{4}){2}"
+    r"(?!\.\d)(?![0-9A-Za-z_-])"
+)
+_INTL_PHONE_RE = re.compile(
+    r"(?<![0-9A-Za-z_-])(?:"
+    r"\+[1-9]\d{0,2}(?:[\s.-]?\(?\d{1,4}\)?){2,5}|"
+    r"\(\d{3}\)\s?\d{3}[\s-]\d{4}"
+    r")(?!\.\d)(?![0-9A-Za-z_-])"
+)
+
+_COMPACT_DT14_RE = re.compile(
+    r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$"
+)
+_MESSAGE_TEXT_FIELDS = ("content", "text", "summary", "title", "description", "snippet")
+
+
+def _normalize_text(value: Any) -> str:
+    """Normalize identifier/display text for exact case-insensitive matching."""
+    if value is None:
+        return ""
+    text = unicodedata.normalize("NFKC", str(value))
+    return " ".join(text.strip().split()).casefold()
+
+
+def _parse_entries(raw: Any) -> Tuple[str, ...]:
+    """Parse comma-separated strings or iterables into deduplicated clean entries."""
+    if raw is None:
+        return ()
+    items: List[str] = []
+    if isinstance(raw, str):
+        candidates: Iterable[Any] = raw.split(",")
+    elif isinstance(raw, Iterable):
+        candidates = raw
+    else:
+        return ()
+
+    seen_norm: set[str] = set()
+    for item in candidates:
+        cleaned = " ".join(unicodedata.normalize("NFKC", str(item)).strip().split())
+        if not cleaned:
+            continue
+        norm = cleaned.casefold()
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            items.append(cleaned)
+    return tuple(items)
+
+
+def _is_group_session_id(session_id: str) -> bool:
+    low = (session_id or "").strip().lower()
+    return low.endswith(_GROUP_SUFFIXES)
+
+
+def _looks_like_timestamp_digits(digits: str, *, has_separators: bool) -> bool:
+    """Guard 13-19 digit runs against ordinary epoch ms/us/ns or compact YYYYMMDDHHMMSS stamps."""
+    if has_separators:
+        return False
+    n = len(digits)
+    if n == 13:
+        val = int(digits)
+        if 1_400_000_000_000 <= val <= 2_200_000_000_000:
+            return True
+    elif n == 16:
+        val = int(digits)
+        if 1_400_000_000_000_000 <= val <= 2_200_000_000_000_000:
+            return True
+    elif n == 19:
+        val = int(digits)
+        if 1_400_000_000_000_000_000 <= val <= 2_200_000_000_000_000_000:
+            return True
+    elif n == 14 and _COMPACT_DT14_RE.match(digits):
+        return True
+    elif n == 17 and _COMPACT_DT14_RE.match(digits[:14]):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class PrivacyPolicy:
+    """Privacy exclusion policy hiding specified contacts, groups, or tags."""
+
+    excluded_contacts: Tuple[str, ...] = ()
+    excluded_groups: Tuple[str, ...] = ()
+    excluded_tags: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        contacts = _parse_entries(self.excluded_contacts)
+        groups = _parse_entries(self.excluded_groups)
+        tags = _parse_entries(self.excluded_tags)
+        object.__setattr__(self, "excluded_contacts", contacts)
+        object.__setattr__(self, "excluded_groups", groups)
+        object.__setattr__(self, "excluded_tags", tags)
+        object.__setattr__(self, "_contacts_norm", frozenset(_normalize_text(x) for x in contacts))
+        object.__setattr__(self, "_groups_norm", frozenset(_normalize_text(x) for x in groups))
+        object.__setattr__(self, "_tags_norm", frozenset(_normalize_text(x) for x in tags))
+
+    @classmethod
+    def from_env_and_config(
+        cls,
+        config_dict: Optional[Any] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> PrivacyPolicy:
+        """Build PrivacyPolicy using precedence: env vars > config_dict > empty defaults."""
+        env_map: Mapping[str, str] = os.environ if env is None else env
+
+        def _from_cfg(key: str) -> Any:
+            if config_dict is None:
+                return None
+            if isinstance(config_dict, Mapping):
+                if key in config_dict and config_dict[key] is not None:
+                    return config_dict[key]
+                nested = config_dict.get("privacy")
+                if isinstance(nested, Mapping) and key in nested:
+                    return nested[key]
+                return None
+            return getattr(config_dict, key, None)
+
+        def _pick(env_key: str, cfg_key: str) -> Any:
+            if env_key in env_map and env_map[env_key] is not None:
+                return env_map[env_key]
+            return _from_cfg(cfg_key)
+
+        return cls(
+            excluded_contacts=_parse_entries(_pick("WECHAT_EXCLUDED_CONTACTS", "excluded_contacts")),
+            excluded_groups=_parse_entries(_pick("WECHAT_EXCLUDED_GROUPS", "excluded_groups")),
+            excluded_tags=_parse_entries(_pick("WECHAT_EXCLUDED_TAGS", "excluded_tags")),
+        )
+
+    @property
+    def is_empty(self) -> bool:
+        """Return True when no contacts, groups, or tags are excluded."""
+        return not (self.excluded_contacts or self.excluded_groups or self.excluded_tags)
+
+    def is_excluded(
+        self,
+        session_id: str,
+        display_name: str = "",
+        remark: str = "",
+        tags: Optional[Union[str, Iterable[str]]] = None,
+        *,
+        nick_name: str = "",
+        alias: str = "",
+        is_group: Optional[bool] = None,
+    ) -> bool:
+        """Return True if the session matches excluded contacts, groups, or tags."""
+        if self.is_empty:
+            return False
+
+        contacts_norm: frozenset[str] = getattr(self, "_contacts_norm")
+        groups_norm: frozenset[str] = getattr(self, "_groups_norm")
+        tags_norm: frozenset[str] = getattr(self, "_tags_norm")
+
+        if tags_norm and tags is not None:
+            for tag in _parse_entries(tags):
+                if _normalize_text(tag) in tags_norm:
+                    return True
+
+        sid_norm = _normalize_text(session_id)
+        if sid_norm:
+            if sid_norm in contacts_norm or sid_norm in groups_norm:
+                return True
+
+        group_flag = bool(is_group) if is_group is not None else _is_group_session_id(session_id)
+        candidate_names = [
+            _normalize_text(val)
+            for val in (display_name, remark, nick_name, alias)
+            if val
+        ]
+        if group_flag:
+            return any(name in groups_norm for name in candidate_names)
+        return any(name in contacts_norm for name in candidate_names)
+
+    def filter_sessions(self, sessions: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        """Filter session dictionaries, removing any excluded by this policy."""
+        kept: List[Dict[str, Any]] = []
+        for sess in sessions:
+            sid = str(sess.get("username") or sess.get("session_id") or sess.get("session") or "")
+            display = str(sess.get("display_name") or "")
+            remark = str(sess.get("remark") or "")
+            nick_name = str(sess.get("nick_name") or sess.get("nickname") or "")
+            alias = str(sess.get("alias") or "")
+            tags = sess.get("tags") if sess.get("tags") is not None else sess.get("labels")
+            is_grp = sess.get("is_group")
+            if not self.is_excluded(
+                sid,
+                display_name=display,
+                remark=remark,
+                tags=tags,
+                nick_name=nick_name,
+                alias=alias,
+                is_group=is_grp if isinstance(is_grp, bool) else None,
+            ):
+                kept.append(dict(sess))
+        return kept
+
+    def filter_messages(
+        self,
+        messages: Iterable[Mapping[str, Any]],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter message dictionaries using message fields and optional session_meta_map."""
+        meta_lookup = session_meta_map or {}
+        kept: List[Dict[str, Any]] = []
+        for msg in messages:
+            sid = str(
+                msg.get("session")
+                or msg.get("session_id")
+                or msg.get("username")
+                or msg.get("chat")
+                or ""
+            )
+            meta = meta_lookup.get(sid) or {}
+            display = str(
+                msg.get("session_display_name")
+                or msg.get("display_name")
+                or meta.get("display_name")
+                or ""
+            )
+            remark = str(msg.get("remark") or meta.get("remark") or "")
+            nick_name = str(
+                msg.get("nick_name")
+                or msg.get("nickname")
+                or meta.get("nick_name")
+                or meta.get("nickname")
+                or ""
+            )
+            alias = str(msg.get("alias") or meta.get("alias") or "")
+            tags = msg.get("tags") if msg.get("tags") is not None else meta.get("tags")
+            is_grp = msg.get("is_group") if msg.get("is_group") is not None else meta.get("is_group")
+
+            if sid:
+                if self.is_excluded(
+                    sid,
+                    display_name=display,
+                    remark=remark,
+                    tags=tags,
+                    nick_name=nick_name,
+                    alias=alias,
+                    is_group=is_grp if isinstance(is_grp, bool) else None,
+                ):
+                    continue
+            else:
+                sender_wxid = str(msg.get("sender_wxid") or "")
+                sender_name = str(msg.get("sender") or "")
+                if (sender_wxid or sender_name) and self.is_excluded(
+                    sender_wxid,
+                    display_name=sender_name,
+                    remark=remark,
+                    tags=tags,
+                    nick_name=nick_name,
+                    alias=alias,
+                    is_group=False,
+                ):
+                    continue
+            kept.append(dict(msg))
+        return kept
+
+
+def _record_hit(counts: Dict[str, int], category: str) -> None:
+    counts[category] = counts.get(category, 0) + 1
+
+
+def redact_text(text: str, *, redact_urls: bool = False) -> Tuple[str, Dict[str, int]]:
+    """Redact PII, phones, emails, CN IDs, card/account runs, and secrets from text.
+
+    Returns ``(redacted_text, counts_by_category)``.
+    """
+    if not text:
+        return "" if text is None else text, {}
+
+    counts: Dict[str, int] = {}
+    out = str(text)
+
+    def _sub_pem(_match: re.Match[str]) -> str:
+        _record_hit(counts, "private_key")
+        return "[REDACTED_PRIVATE_KEY]"
+
+    out = _PEM_BLOCK_RE.sub(_sub_pem, out)
+
+    def _sub_sqlcipher(_match: re.Match[str]) -> str:
+        _record_hit(counts, "sqlcipher_key")
+        return "[REDACTED_KEY]"
+
+    out = _SQLCIPHER_KEY_RE.sub(_sub_sqlcipher, out)
+
+    if redact_urls:
+        def _sub_url(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            trailing = ""
+            while raw and raw[-1] in ".,;:!?)" and (raw[-1] != ")" or raw.count(")") > raw.count("(")):
+                trailing = raw[-1] + trailing
+                raw = raw[:-1]
+            _record_hit(counts, "url")
+            return "[REDACTED_URL]" + trailing
+
+        out = _URL_RE.sub(_sub_url, out)
+
+    def _sub_bearer(_match: re.Match[str]) -> str:
+        _record_hit(counts, "token")
+        return "Bearer [REDACTED_TOKEN]"
+
+    out = _BEARER_TOKEN_RE.sub(_sub_bearer, out)
+
+    def _sub_token(_match: re.Match[str]) -> str:
+        _record_hit(counts, "token")
+        return "[REDACTED_TOKEN]"
+
+    out = _API_TOKEN_RE.sub(_sub_token, out)
+
+    def _sub_email(match: re.Match[str]) -> str:
+        val = match.group(0)
+        if val.lower().endswith(".chatroom"):
+            return val
+        _record_hit(counts, "email")
+        return "[REDACTED_EMAIL]"
+
+    out = _EMAIL_RE.sub(_sub_email, out)
+
+    def _sub_cn_id(_match: re.Match[str]) -> str:
+        _record_hit(counts, "cn_id")
+        return "[REDACTED_ID]"
+
+    out = _CN_ID_RE.sub(_sub_cn_id, out)
+
+    def _sub_card(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not (13 <= len(digits) <= 19):
+            return raw
+        has_sep = any(ch in (" ", "-") for ch in raw)
+        if _looks_like_timestamp_digits(digits, has_separators=has_sep):
+            return raw
+        _record_hit(counts, "card")
+        return "[REDACTED_CARD]"
+
+    out = _CARD_OR_ACCOUNT_RE.sub(_sub_card, out)
+
+    def _sub_cn_mobile(_match: re.Match[str]) -> str:
+        _record_hit(counts, "phone")
+        return "[REDACTED_PHONE]"
+
+    out = _CN_MOBILE_RE.sub(_sub_cn_mobile, out)
+
+    def _sub_intl_phone(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not (8 <= len(digits) <= 15):
+            return raw
+        _record_hit(counts, "phone")
+        return "[REDACTED_PHONE]"
+
+    out = _INTL_PHONE_RE.sub(_sub_intl_phone, out)
+
+    return out, counts
+
+
+def redact_message(
+    msg: Mapping[str, Any],
+    *,
+    redact_urls: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """Return a deep-copied message dict with text payload fields redacted."""
+    copied: Dict[str, Any] = copy.deepcopy(dict(msg))
+    total_counts: Dict[str, int] = {}
+
+    for field_name in _MESSAGE_TEXT_FIELDS:
+        val = copied.get(field_name)
+        if isinstance(val, str) and val:
+            redacted_val, field_counts = redact_text(val, redact_urls=redact_urls)
+            copied[field_name] = redacted_val
+            for k, v in field_counts.items():
+                total_counts[k] = total_counts.get(k, 0) + v
+
+    return copied, total_counts
