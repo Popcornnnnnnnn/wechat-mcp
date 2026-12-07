@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import plistlib
 import sqlite3
 import struct
 import subprocess
@@ -44,12 +45,38 @@ from wechat_mcp.crypto.lldb_keys import (
 from wechat_mcp.crypto.passphrase_keys import (
     SHADOW_SKIP_DIRS,
     ShadowWeChatBootstrap,
+    _collect_real_db_pages,
     derive_all_db_keys_from_passphrase,
     derive_db_key_from_passphrase,
     discover_external_key_sources,
     import_external_keys,
     parse_passphrase_bytes,
 )
+
+
+def _make_synthetic_wechat_app(
+    app_dir: Path,
+    *,
+    bundle_id: str = "com.tencent.xinWeChat",
+    short_version: str = "4.1.10",
+    build_version: str = "100",
+) -> Path:
+    """Create a minimal valid synthetic WeChat.app bundle for unit tests."""
+    contents = app_dir / "Contents"
+    macos = contents / "MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    binary = macos / "WeChat"
+    binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    binary.chmod(0o755)
+    plist_data = {
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleShortVersionString": short_version,
+        "CFBundleVersion": build_version,
+        "CFBundleExecutable": "WeChat",
+    }
+    with (contents / "Info.plist").open("wb") as fh:
+        plistlib.dump(plist_data, fh)
+    return app_dir
 
 
 def _write_passphrase_encrypted_db(
@@ -134,6 +161,10 @@ def synthetic_passphrase_storage(tmp_path: Path):
     for rel, (salt, sql) in shards.items():
         expected_keys[rel] = _write_passphrase_encrypted_db(db_dir / rel, passphrase, salt, sql)
         salts[rel] = salt
+
+    # Plaintext SQLite file must be skipped by _collect_real_db_pages
+    plain_db = db_dir / "plain" / "unencrypted.db"
+    create_empty_sqlite_db_with_reserve(plain_db)
 
     # Sidecars, kvdb, sub-page files, and symlinks that must be skipped
     (db_dir / "message" / "message_0.db-wal").write_bytes(b"\x00" * PAGE_SZ)
@@ -230,7 +261,11 @@ def test_derive_all_db_keys_from_passphrase_nested_and_wrong_passphrase(
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         conn.close()
 
-    # Symlinks and sidecars must not appear
+    # Symlinks, plaintext SQLite, and sidecars must not appear
+    collected = _collect_real_db_pages(db_dir)
+    assert set(collected.keys()) == set(expected_keys.keys())
+    assert "plain/unencrypted.db" not in collected
+    assert "plain/unencrypted.db" not in derived
     assert "symlinked.db" not in derived
     assert "linked_dir/extra.db" not in derived
     assert "kv/settings.kvdb" not in derived
@@ -305,6 +340,21 @@ def test_discover_external_key_sources_presence_and_zero_leaks(tmp_path: Path):
     sym_sources = discover_external_key_sources(home=fake_home)
     gb_meta = next(s for s in sym_sources if s["source_format"] == "greenbubbles")
     assert gb_meta["exists"] is False
+
+    # Corrupt binary/non-UTF-8 file and empty/non-key JSON must be handled gracefully
+    gb_file.unlink()
+    gb_file.write_bytes(b"\xff\xfe\x00\x80\x99")
+    wcli_file.write_text(json.dumps({"not_a_db": "not_a_key"}), encoding="utf-8")
+    wxkey_file.write_text(json.dumps({secret_salt: secret_key}), encoding="utf-8")  # flat wxkey
+    bad_sources = discover_external_key_sources(home=fake_home)
+    bad_by_fmt = {s["source_format"]: s for s in bad_sources}
+    assert bad_by_fmt["greenbubbles"]["exists"] is True
+    assert bad_by_fmt["greenbubbles"]["valid_format"] is False
+    assert bad_by_fmt["greenbubbles"]["entry_count"] == 0
+    assert bad_by_fmt["wechat-cli"]["valid_format"] is False
+    assert bad_by_fmt["wechat-cli"]["entry_count"] == 0
+    assert bad_by_fmt["wxkey"]["valid_format"] is True
+    assert bad_by_fmt["wxkey"]["entry_count"] == 1
 
 
 def test_import_external_keys_all_formats_and_protections(
@@ -423,7 +473,7 @@ def test_import_external_keys_all_formats_and_protections(
         import_external_keys(wcdb_src, db_dir, corrupt_target)
     assert corrupt_target.read_text(encoding="utf-8") == "{corrupt: json"
 
-    # 7. Wrong passphrase / corrupt source / symlink rejections
+    # 7. Wrong passphrase / multi-account / secondary "key" / binary / symlink checks
     wrong_pp = bytes([b ^ 0xFF for b in passphrase])
     wrong_wcdb = tmp_path / "wrong-passphrase.json"
     wrong_wcdb.write_text(
@@ -431,11 +481,45 @@ def test_import_external_keys_all_formats_and_protections(
         encoding="utf-8",
     )
     wrong_out = tmp_path / "out" / "should_not_exist.json"
-    res_wrong = import_external_keys(wrong_wcdb, db_dir, wrong_out, source_format="wcdb-key-tool")
+    res_wrong = import_external_keys(wrong_wcdb, db_dir, wrong_out)
+    assert res_wrong["source_format"] == "wcdb-key-tool"
     assert res_wrong["derived_count"] == 0
     assert res_wrong["verified_dbs"] == []
     assert res_wrong["skipped_count"] == 4
     assert not wrong_out.exists()
+
+    # Multi-account accounts JSON auto-detected regardless of filename + invalid secondary "key" tolerated
+    multi_accounts_file = tmp_path / "custom_multi.json"
+    multi_accounts_file.write_text(
+        json.dumps(
+            {
+                "accounts": {
+                    "wxid_mock_bob": {"passphrase": wrong_pp.hex()},
+                    "wxid_mock_alice": {"passphrase": passphrase.hex(), "key": "optional-note"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_multi = import_external_keys(multi_accounts_file, db_dir)
+    assert res_multi["source_format"] == "wcdb-key-tool"
+    assert res_multi["derived_count"] == 4
+
+    # Flat multi-account dict collects ALL accounts without stopping after the first
+    flat_multi_file = tmp_path / "wechat-passphrase-flat.json"
+    flat_multi_file.write_text(
+        json.dumps({"wxid_mock_bob": wrong_pp.hex(), "wxid_mock_alice": passphrase.hex()}),
+        encoding="utf-8",
+    )
+    res_flat_multi = import_external_keys(flat_multi_file, db_dir)
+    assert res_flat_multi["source_format"] == "wcdb-key-tool"
+    assert res_flat_multi["derived_count"] == 4
+
+    # Non-UTF-8 binary source raises ValueError cleanly
+    binary_src = tmp_path / "binary_passphrase.txt"
+    binary_src.write_bytes(b"\xff\xfe\x00\x80")
+    with pytest.raises(ValueError, match="UTF-8"):
+        import_external_keys(binary_src, db_dir)
 
     symlink_src = tmp_path / "symlink_passphrase.json"
     symlink_src.symlink_to(wcdb_src)
@@ -443,7 +527,9 @@ def test_import_external_keys_all_formats_and_protections(
         import_external_keys(symlink_src, db_dir)
 
     # 8. Zero secret leaks in any returned dict or logs
-    all_returned = json.dumps([res_wxkey, res_wcli, res_wcdb, res_gb, res_native, res_wrong])
+    all_returned = json.dumps(
+        [res_wxkey, res_wcli, res_wcdb, res_gb, res_native, res_wrong, res_multi, res_flat_multi]
+    )
     assert passphrase.hex() not in all_returned
     assert passphrase.hex() not in caplog.text
     for exp_key in expected_keys.values():
@@ -583,25 +669,73 @@ def test_shadow_cleanup_and_app_safety_boundaries(tmp_path: Path):
         bootstrap.cleanup_shadow_home(link_path)
     assert outside.is_dir()
 
-    # Refuses to overwrite /Applications/WeChat.app or source_app
-    source_app = tmp_path / "SourceWeChat.app"
-    (source_app / "Contents" / "MacOS").mkdir(parents=True)
-    (source_app / "Contents" / "MacOS" / "WeChat").write_text("#!/bin/sh\n", encoding="utf-8")
+    # Refuses protected destinations, missing Info.plist, wrong bundle ID, or symlink source
+    source_app = _make_synthetic_wechat_app(tmp_path / "SourceWeChat.app")
 
-    with pytest.raises(ValueError):
-        bootstrap.prepare_shadow_app(source_app=source_app, dest_app=source_app)
-    with pytest.raises(ValueError):
+    for bad_dest in (
+        source_app,
+        source_app.parent,
+        Path("/Applications/WeChat.app"),
+        Path("/Applications"),
+        Path.home(),
+        work_root,
+    ):
+        with pytest.raises(ValueError):
+            bootstrap.prepare_shadow_app(source_app=source_app, dest_app=bad_dest)
+
+    bad_bundle = tmp_path / "NotWeChat.app"
+    _make_synthetic_wechat_app(bad_bundle, bundle_id="com.apple.TextEdit")
+    with pytest.raises(ValueError, match="CFBundleIdentifier"):
         bootstrap.prepare_shadow_app(
-            source_app=source_app,
-            dest_app=Path("/Applications/WeChat.app"),
+            source_app=bad_bundle,
+            dest_app=work_root / "shadow-app" / "NotWeChat.app",
+        )
+
+    missing_plist_app = tmp_path / "NoPlist.app"
+    (missing_plist_app / "Contents" / "MacOS").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Info.plist"):
+        bootstrap.prepare_shadow_app(
+            source_app=missing_plist_app,
+            dest_app=work_root / "shadow-app" / "NoPlist.app",
+        )
+
+    symlink_source = tmp_path / "LinkWeChat.app"
+    symlink_source.symlink_to(source_app)
+    with pytest.raises(ValueError, match="symlink"):
+        bootstrap.prepare_shadow_app(
+            source_app=symlink_source,
+            dest_app=work_root / "shadow-app" / "LinkOut.app",
         )
 
     dest_app = work_root / "shadow-app" / "WeChat.app"
     with patch("wechat_mcp.crypto.passphrase_keys.subprocess.run") as mock_run:
+        mock_run.return_value = MagicMock(returncode=0)
         bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
     cmds = [call.args[0] for call in mock_run.call_args_list]
-    assert cmds[0][:2] == ["ditto", str(source_app)]
-    assert cmds[1][:4] == ["codesign", "--force", "--deep", "--sign"]
+    assert cmds[0][:4] == ["ditto", "--noqtn", "--", str(source_app)]
+    assert cmds[1] == ["xattr", "-dr", "com.apple.quarantine", str(dest_app)]
+    assert cmds[2][:4] == ["codesign", "--force", "--deep", "--sign"]
+
+    # Cache hit requires valid codesign -v; failed codesign -v triggers rebuild
+    _make_synthetic_wechat_app(dest_app)
+    with patch(
+        "wechat_mcp.crypto.passphrase_keys.subprocess.run",
+        return_value=MagicMock(returncode=0),
+    ) as mock_verify_ok:
+        assert bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app) == dest_app
+    assert mock_verify_ok.call_args.args[0] == ["codesign", "-v", str(dest_app)]
+
+    with patch(
+        "wechat_mcp.crypto.passphrase_keys.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=1),  # codesign -v failed
+            MagicMock(returncode=0),  # ditto
+            MagicMock(returncode=0),  # xattr
+            MagicMock(returncode=0),  # codesign --sign -
+        ],
+    ) as mock_rebuild:
+        bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
+    assert mock_rebuild.call_count == 4
 
 
 def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
@@ -611,9 +745,7 @@ def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
     account_dir, _db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
     work_root = tmp_path / "work"
     bootstrap = ShadowWeChatBootstrap(work_root=work_root)
-    shadow_app = work_root / "shadow-app" / "WeChat.app"
-    (shadow_app / "Contents" / "MacOS").mkdir(parents=True)
-    (shadow_app / "Contents" / "MacOS" / "WeChat").write_text("#!/bin/sh\n", encoding="utf-8")
+    shadow_app = _make_synthetic_wechat_app(work_root / "shadow-app" / "WeChat.app")
     shadow_home = work_root / "shadow-home"
     output_keys = tmp_path / "private" / "keys.json"
 
@@ -670,14 +802,49 @@ def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
     assert output_keys.stat().st_mode & 0o777 == 0o600
     assert saved == {rel: {"enc_key": k.hex()} for rel, k in expected_keys.items()}
 
-    joined_cmd = " ".join(captured_cmds[0])
-    for sym in (
-        "CCKeyDerivationPBKDF",
-        "CCCrypt",
-        "CCCryptorCreate",
-        "CCCryptorCreateWithMode",
+    assert "--batch" in captured_cmds[0]
+    assert "--no-lldbinit" in captured_cmds[0]
+    assert "breakpoint set -n CCKeyDerivationPBKDF" in captured_cmds[0]
+    assert "breakpoint command add -F lldb_shadow_hook.bp_pbkdf_callback" in captured_cmds[0]
+    assert "breakpoint set -n CCCrypt" in captured_cmds[0]
+    assert "breakpoint command add -F lldb_shadow_hook.bp_crypt_callback" in captured_cmds[0]
+    assert "breakpoint set -n CCCryptorCreate" in captured_cmds[0]
+    assert "breakpoint set -n CCCryptorCreateWithMode" in captured_cmds[0]
+    assert "breakpoint command add -F lldb_shadow_hook.bp_mode_callback" in captured_cmds[0]
+
+    # When pid is supplied, attach without cloning WeChat.app or account_dir
+    with (
+        patch.object(bootstrap, "prepare_shadow_app", side_effect=AssertionError("should not clone app")),
+        patch.object(bootstrap, "prepare_shadow_home", side_effect=AssertionError("should not clone home")),
+        patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=selective_run),
     ):
-        assert sym in joined_cmd
+        pid_res = bootstrap.run_shadow_passphrase_capture(
+            account_dir,
+            output_keys_file=None,
+            pid=4321,
+        )
+    assert pid_res["passphrase_captured"] is True
+    assert "-p" in captured_cmds[-1]
+
+    # TimeoutExpired terminates orphaned shadow children and cleans shadow_home
+    def timeout_lldb(cmd, **kwargs):
+        if cmd and cmd[0] == "lldb":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return real_run(cmd, **kwargs)
+
+    with (
+        patch.object(bootstrap, "prepare_shadow_app", return_value=shadow_app),
+        patch.object(bootstrap, "_terminate_shadow_children") as mock_term,
+        patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=timeout_lldb),
+    ):
+        timeout_res = bootstrap.run_shadow_passphrase_capture(
+            account_dir,
+            shadow_home=shadow_home,
+            timeout_seconds=1,
+        )
+    assert timeout_res["derived_count"] == 0
+    assert not shadow_home.exists()
+    mock_term.assert_called_once()
 
     # Per-DB key fallback (no passphrase captured, e.g. CCCryptorCreateWithMode only)
     per_db_out = tmp_path / "private" / "per_db_keys.json"
@@ -798,17 +965,71 @@ def test_lldb_mode_and_pbkdf_register_extractors(synthetic_passphrase_storage):
 
     def inspect_lldb_run(cmd, **_kwargs):
         import_arg = next(a for a in cmd if a.startswith("command script import "))
-        script_path = Path(import_arg.removeprefix("command script import "))
+        script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
         script_text = script_path.read_text(encoding="utf-8")
         compile(script_text, str(script_path), "exec")
-        captured_lldb_script.append(script_text)
+        captured_lldb_script.append((script_path.stem, script_text))
         return MagicMock(returncode=0)
 
     with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=inspect_lldb_run) as mock_lldb_run:
         _capture_lldb_keys(1234, db_dir, {"contact/contact.db": contact_p1}, db_dir / "out.json", 10)
     cmd = mock_lldb_run.call_args.args[0]
-    joined = " ".join(cmd)
-    assert "breakpoint set -n CCCrypt -F bp_callback" in joined
-    assert "breakpoint set -n CCCryptorCreate -F bp_callback" in joined
-    assert "breakpoint set -n CCCryptorCreateWithMode -F bp_mode_callback" in joined
-    assert "bp_mode_callback" in captured_lldb_script[0]
+    mod_stem, script_text = captured_lldb_script[0]
+    assert "--batch" in cmd
+    assert "--no-lldbinit" in cmd
+    assert "breakpoint set -n CCCrypt" in cmd
+    assert f"breakpoint command add -F {mod_stem}.bp_callback" in cmd
+    assert "breakpoint set -n CCCryptorCreate" in cmd
+    assert "breakpoint set -n CCCryptorCreateWithMode" in cmd
+    assert f"breakpoint command add -F {mod_stem}.bp_mode_callback" in cmd
+    assert "bp_mode_callback" in script_text
+
+
+def test_lldb_breakpoint_command_syntax_real_lldb(tmp_path: Path):
+    """Verify generated LLDB breakpoint command syntax directly against /usr/bin/lldb."""
+    lldb_bin = Path("/usr/bin/lldb")
+    true_bin = Path("/usr/bin/true")
+    if not lldb_bin.is_file() or not true_bin.is_file():
+        pytest.skip("/usr/bin/lldb or /usr/bin/true unavailable")
+
+    hook_py = tmp_path / "lldb_shadow_hook.py"
+    hook_py.write_text(
+        "def bp_pbkdf_callback(frame, bp_loc, dict_):\n    return False\n"
+        "def bp_crypt_callback(frame, bp_loc, dict_):\n    return False\n"
+        "def bp_mode_callback(frame, bp_loc, dict_):\n    return False\n",
+        encoding="utf-8",
+    )
+    hook_py.chmod(0o600)
+
+    cmd = [
+        str(lldb_bin),
+        "--batch",
+        "--no-lldbinit",
+        "-o",
+        f"target create {json.dumps(str(true_bin))}",
+        "-o",
+        f"command script import {json.dumps(str(hook_py))}",
+        "-o",
+        "breakpoint set -n CCKeyDerivationPBKDF",
+        "-o",
+        f"breakpoint command add -F {hook_py.stem}.bp_pbkdf_callback",
+        "-o",
+        "breakpoint set -n CCCrypt",
+        "-o",
+        f"breakpoint command add -F {hook_py.stem}.bp_crypt_callback",
+        "-o",
+        "breakpoint set -n CCCryptorCreate",
+        "-o",
+        f"breakpoint command add -F {hook_py.stem}.bp_crypt_callback",
+        "-o",
+        "breakpoint set -n CCCryptorCreateWithMode",
+        "-o",
+        f"breakpoint command add -F {hook_py.stem}.bp_mode_callback",
+        "-o",
+        "quit",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0
+    combined = (res.stdout or "") + (res.stderr or "")
+    assert "invalid combination of options" not in combined.lower()
+    assert "error:" not in (res.stderr or "").lower()

@@ -453,88 +453,106 @@ seen_keys = set()
 output_path = Path({json.dumps(str(staged_keys))})
 
 def _record_key_from_ptr(frame, key_ptr, key_len):
-    if not key_ptr or key_len != 32:
-        return False
+    try:
+        if not key_ptr or key_len != 32:
+            return False
 
-    process = frame.GetThread().GetProcess()
-    err = lldb.SBError()
-    raw_key = process.ReadMemory(key_ptr, 32, err)
-    if not err.Success() or not raw_key or len(raw_key) != 32:
-        return False
-    key_bytes = bytes(raw_key)
-    if key_bytes in seen_keys:
-        return False
-    seen_keys.add(key_bytes)
+        process = frame.GetThread().GetProcess()
+        err = lldb.SBError()
+        raw_key = process.ReadMemory(key_ptr, 32, err)
+        if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
+            return False
+        key_bytes = bytes(raw_key)
+        if key_bytes in seen_keys:
+            return False
+        seen_keys.add(key_bytes)
 
-    for rel, p1 in db_pages.items():
-        if rel in discovered:
-            continue
-        if verify_page1(p1, key_bytes):
-            discovered[rel] = {{"enc_key": key_bytes.hex()}}
-            tmp_name = None
-            try:
-                with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
-                    tmp_name = out_f.name
-                    os.fchmod(out_f.fileno(), 0o600)
-                    json.dump(discovered, out_f, indent=2)
-                    out_f.flush()
-                Path(tmp_name).replace(output_path)
+        for rel, p1 in db_pages.items():
+            if rel in discovered:
+                continue
+            if verify_page1(p1, key_bytes):
+                discovered[rel] = {{"enc_key": key_bytes.hex()}}
                 tmp_name = None
-            finally:
-                if tmp_name is not None:
-                    Path(tmp_name).unlink(missing_ok=True)
+                try:
+                    with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
+                        tmp_name = out_f.name
+                        os.fchmod(out_f.fileno(), 0o600)
+                        json.dump(discovered, out_f, indent=2)
+                        out_f.flush()
+                    Path(tmp_name).replace(output_path)
+                    tmp_name = None
+                finally:
+                    if tmp_name is not None:
+                        Path(tmp_name).unlink(missing_ok=True)
 
-    if db_pages and len(discovered) >= len(db_pages):
-        try:
-            process.Detach()
-        except Exception:
-            pass
-        return True
-    return False
+        if db_pages and len(discovered) >= len(db_pages):
+            try:
+                process.Detach()
+            except Exception:
+                pass
+            return True
+        return False
+    except Exception:
+        return False
 
 def bp_callback(frame, bp_loc, dict_):
-    r_key = frame.FindRegister("x3")
-    r_len = frame.FindRegister("x4")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
-        r_key = frame.FindRegister("rcx")
-        r_len = frame.FindRegister("r8")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+    try:
+        r_key = frame.FindRegister("x3")
+        r_len = frame.FindRegister("x4")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            r_key = frame.FindRegister("rcx")
+            r_len = frame.FindRegister("r8")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            return False
+        return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+    except Exception:
         return False
-    return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
 
 def bp_mode_callback(frame, bp_loc, dict_):
-    r_key = frame.FindRegister("x5")
-    r_len = frame.FindRegister("x6")
-    if r_key and r_key.IsValid() and r_len and r_len.IsValid():
-        return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
-    r_key = frame.FindRegister("r9")
-    if not (r_key and r_key.IsValid()):
+    try:
+        r_key = frame.FindRegister("x5")
+        r_len = frame.FindRegister("x6")
+        if r_key and r_key.IsValid() and r_len and r_len.IsValid():
+            return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+        r_key = frame.FindRegister("r9")
+        if not (r_key and r_key.IsValid()):
+            return False
+        key_len = 32
+        r_rsp = frame.FindRegister("rsp")
+        if r_rsp and r_rsp.IsValid():
+            err = lldb.SBError()
+            raw_len = frame.GetThread().GetProcess().ReadMemory(r_rsp.GetValueAsUnsigned() + 8, 8, err)
+            if err.Success() and isinstance(raw_len, (bytes, bytearray)) and len(raw_len) == 8:
+                key_len = struct.unpack("<Q", raw_len)[0]
+        return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
+    except Exception:
         return False
-    key_len = 32
-    r_rsp = frame.FindRegister("rsp")
-    if r_rsp and r_rsp.IsValid():
-        err = lldb.SBError()
-        raw_len = frame.GetThread().GetProcess().ReadMemory(r_rsp.GetValueAsUnsigned() + 8, 8, err)
-        if err.Success() and len(raw_len) == 8:
-            key_len = struct.unpack("<Q", raw_len)[0]
-    return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
 """
         script_file.write(script_code)
         script_file_path = script_file.name
 
+    script_mod = Path(script_file_path).stem
     try:
         lldb_cmd = [
             "lldb",
+            "--batch",
+            "--no-lldbinit",
             "-p",
             str(target_pid),
             "-o",
             f"command script import {shlex.quote(str(script_file_path))}",
             "-o",
-            "breakpoint set -n CCCrypt -F bp_callback",
+            "breakpoint set -n CCCrypt",
             "-o",
-            "breakpoint set -n CCCryptorCreate -F bp_callback",
+            f"breakpoint command add -F {script_mod}.bp_callback",
             "-o",
-            "breakpoint set -n CCCryptorCreateWithMode -F bp_mode_callback",
+            "breakpoint set -n CCCryptorCreate",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_callback",
+            "-o",
+            "breakpoint set -n CCCryptorCreateWithMode",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_mode_callback",
             "-o",
             "continue",
             "-o",

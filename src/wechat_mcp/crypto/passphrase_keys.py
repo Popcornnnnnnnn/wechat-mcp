@@ -23,18 +23,21 @@ import os
 import plistlib
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 from wechat_mcp.config import get_user_home
-from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, verify_page1_hmac
+from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.private_files import _make_private_directory, invoking_user_owner, private_output
 
 logger = logging.getLogger("wechat_mcp.crypto.passphrase_keys")
 
 SQLCIPHER4_PBKDF2_ITERATIONS = 256_000
+_MAX_KEY_SOURCE_BYTES = 10 * 1024 * 1024
 SHADOW_SKIP_DIRS = frozenset(
     {"msg", "cache", "log", "temp", "Crashpad", "Backup", "Sns", "Thumb"}
 )
@@ -111,7 +114,7 @@ def _collect_real_db_pages(db_dir: Path) -> Dict[str, bytes]:
                     continue
                 with abs_p.open("rb") as fh:
                     page1 = fh.read(PAGE_SZ)
-                if len(page1) == PAGE_SZ:
+                if len(page1) == PAGE_SZ and not page1.startswith(SQLITE_HDR):
                     rel_p = abs_p.relative_to(db_dir).as_posix()
                     pages[rel_p] = page1
             except OSError:
@@ -146,10 +149,17 @@ def derive_all_db_keys_from_passphrase(
 
 
 def _read_regular_text(path: Path) -> str:
-    """Read UTF-8 text from a non-symlink regular file without mutating its permissions."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "r", encoding="utf-8-sig") as fh:
-        return fh.read()
+    """Read bounded UTF-8 text from a non-symlink regular file without mutating permissions."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected regular file: {path}")
+        raw = fh.read(_MAX_KEY_SOURCE_BYTES + 1)
+    if len(raw) > _MAX_KEY_SOURCE_BYTES:
+        raise ValueError(f"Key source file exceeds maximum allowed size: {path}")
+    return raw.decode("utf-8-sig")
 
 
 def _load_existing_keys_json(keys_file: Path) -> Dict[str, Any]:
@@ -163,7 +173,7 @@ def _load_existing_keys_json(keys_file: Path) -> Dict[str, Any]:
     try:
         raw_text = _read_regular_text(keys_file)
         data = json.loads(raw_text)
-    except (OSError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ValueError(f"Invalid JSON in existing keys file: {keys_file}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Existing keys file must contain a JSON object: {keys_file}")
@@ -182,21 +192,53 @@ def _merge_and_write_keys_json(
         json.dump(existing, out_f, indent=2)
 
 
-def _read_bundle_version(app_path: Path) -> Optional[Tuple[str, str]]:
-    """Return (CFBundleShortVersionString, CFBundleVersion) if readable from Info.plist."""
-    plist_path = app_path / "Contents" / "Info.plist"
-    if not plist_path.is_file():
-        return None
+def _validate_wechat_bundle(app_path: Path) -> Tuple[str, str, Path]:
+    """Validate that *app_path* is a non-symlink WeChat.app bundle with valid Info.plist & binary."""
+    if app_path.is_symlink() or not app_path.is_dir():
+        raise ValueError(f"Invalid WeChat bundle directory: {app_path}")
+    contents = app_path / "Contents"
+    if contents.is_symlink() or not contents.is_dir():
+        raise ValueError(f"Missing Contents directory in WeChat bundle: {app_path}")
+    plist_path = contents / "Info.plist"
+    if plist_path.is_symlink() or not plist_path.is_file():
+        raise ValueError(f"Missing Info.plist in WeChat bundle: {app_path}")
     try:
         with plist_path.open("rb") as fh:
             info = plistlib.load(fh)
-        short_ver = str(info.get("CFBundleShortVersionString") or "")
-        build_ver = str(info.get("CFBundleVersion") or "")
-        if short_ver or build_ver:
-            return short_ver, build_ver
-    except Exception:
-        return None
-    return None
+    except Exception as exc:
+        raise ValueError(f"Unreadable Info.plist in WeChat bundle: {app_path}") from exc
+    if not isinstance(info, dict) or info.get("CFBundleIdentifier") != _WECHAT_BUNDLE_ID:
+        raise ValueError(
+            f"Bundle is not {_WECHAT_BUNDLE_ID} (unexpected CFBundleIdentifier): {app_path}"
+        )
+
+    short_ver = str(info.get("CFBundleShortVersionString") or "")
+    build_ver = str(info.get("CFBundleVersion") or "")
+
+    macos_dir = contents / "MacOS"
+    if macos_dir.is_symlink() or not macos_dir.is_dir():
+        raise ValueError(f"Missing Contents/MacOS directory in WeChat bundle: {app_path}")
+
+    candidates: List[Path] = []
+    exec_name = info.get("CFBundleExecutable")
+    if isinstance(exec_name, str) and exec_name and "/" not in exec_name and "\\" not in exec_name:
+        candidates.append(macos_dir / exec_name)
+    candidates.append(macos_dir / "WeChat")
+    for child in sorted(macos_dir.iterdir()):
+        if child not in candidates:
+            candidates.append(child)
+
+    for cand in candidates:
+        try:
+            st = cand.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if os.access(cand, os.X_OK):
+            return short_ver, build_ver, cand
+
+    raise ValueError(f"No valid non-symlink executable found in {macos_dir}")
 
 
 def _subtree_has_skips_or_symlinks(root_dir: Path, skip_dirs: Iterable[str]) -> bool:
@@ -240,13 +282,13 @@ def _apfs_clone_path(src: Path, dst: Path) -> None:
     """Clone *src* to *dst* via APFS `cp -cR`, falling back to standard copy if unsupported."""
     try:
         subprocess.run(
-            ["cp", "-cR", str(src), str(dst)],
+            ["cp", "-cR", "--", str(src), str(dst)],
             check=True,
             capture_output=True,
             text=True,
         )
     except (subprocess.CalledProcessError, OSError):
-        if dst.exists():
+        if dst.exists() or dst.is_symlink():
             if dst.is_dir() and not dst.is_symlink():
                 shutil.rmtree(dst)
             else:
@@ -345,29 +387,67 @@ class ShadowWeChatBootstrap:
         source = Path(source_app).expanduser()
         dest = Path(dest_app).expanduser() if dest_app is not None else self.shadow_app_path
 
+        if ".." in dest.parts:
+            raise ValueError(f"Refusing path traversal in shadow app path: {dest}")
+        if source.is_symlink():
+            raise ValueError(f"Refusing symlink source WeChat bundle: {source}")
+        if not source.exists():
+            raise FileNotFoundError(f"Source WeChat.app not found: {source}")
+        if not source.is_dir():
+            raise ValueError(f"Source WeChat.app is not a directory: {source}")
+
         if dest.is_symlink():
             raise ValueError(f"Refusing symlink destination for shadow app: {dest}")
+        if dest.parent.is_symlink():
+            raise ValueError(f"Refusing symlink parent for shadow app: {dest.parent}")
+        if self.work_root.is_symlink():
+            raise ValueError(f"Refusing symlink work_root: {self.work_root}")
 
         src_resolved = source.resolve()
         dst_resolved = dest.resolve()
         system_wechat = _DEFAULT_SOURCE_APP.resolve()
+        user_home = get_user_home().resolve()
+        real_container = (user_home / "Library" / "Containers" / _WECHAT_BUNDLE_ID).resolve()
+        protected_exact = {
+            Path("/"),
+            Path("/Applications").resolve(),
+            Path.home().resolve(),
+            user_home,
+            self.work_root.resolve(),
+            Path(tempfile.gettempdir()).resolve(),
+            real_container,
+        }
         if (
-            dst_resolved == src_resolved
+            len(dst_resolved.parts) < 3
+            or dst_resolved in protected_exact
+            or dst_resolved == src_resolved
             or dst_resolved == system_wechat
+            or dst_resolved in system_wechat.parents
             or system_wechat in dst_resolved.parents
+            or dst_resolved in src_resolved.parents
             or src_resolved in dst_resolved.parents
+            or dst_resolved in real_container.parents
+            or real_container in dst_resolved.parents
         ):
-            raise ValueError(f"Refusing to modify source WeChat bundle: {dest}")
+            raise ValueError(f"Refusing protected or source WeChat bundle path: {dest}")
 
-        if not source.is_dir():
-            raise FileNotFoundError(f"Source WeChat.app not found: {source}")
+        src_short_ver, src_build_ver, _ = _validate_wechat_bundle(source)
+        src_ver = (src_short_ver, src_build_ver) if (src_short_ver or src_build_ver) else None
 
-        src_ver = _read_bundle_version(source)
-        if not force_rebuild and dest.is_dir() and src_ver is not None:
-            dst_ver = _read_bundle_version(dest)
-            shadow_bin = dest / "Contents" / "MacOS" / "WeChat"
-            if dst_ver == src_ver and shadow_bin.is_file():
-                return dest
+        if not force_rebuild and dest.is_dir() and not dest.is_symlink() and src_ver is not None:
+            try:
+                dst_short, dst_build, _ = _validate_wechat_bundle(dest)
+                if (dst_short, dst_build) == src_ver:
+                    verify_res = subprocess.run(
+                        ["codesign", "-v", str(dest)],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if verify_res.returncode == 0:
+                        return dest
+            except (ValueError, OSError):
+                pass
 
         _make_private_directory(dest.parent, invoking_user_owner())
         if dest.exists():
@@ -375,11 +455,20 @@ class ShadowWeChatBootstrap:
 
         try:
             subprocess.run(
-                ["ditto", str(source), str(dest)],
+                ["ditto", "--noqtn", "--", str(source), str(dest)],
                 check=True,
                 capture_output=True,
                 text=True,
             )
+            try:
+                subprocess.run(
+                    ["xattr", "-dr", "com.apple.quarantine", str(dest)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError:
+                pass
             subprocess.run(
                 ["codesign", "--force", "--deep", "--sign", "-", str(dest)],
                 check=True,
@@ -402,6 +491,7 @@ class ShadowWeChatBootstrap:
         src_account = Path(account_dir).expanduser()
         if src_account.is_symlink() or not src_account.is_dir():
             raise FileNotFoundError(f"WeChat account directory not found: {src_account}")
+        src_resolved = src_account.resolve()
 
         target_home = (
             Path(shadow_home).expanduser()
@@ -416,8 +506,9 @@ class ShadowWeChatBootstrap:
         owner = invoking_user_owner()
         _make_private_directory(target_home, owner)
         os.chmod(target_home, 0o700)
+        target_home_resolved = target_home.resolve()
 
-        parts = src_account.parts
+        parts = src_resolved.parts
         rel_account: Optional[Path] = None
         for idx in range(len(parts) - 2):
             if parts[idx] == "Library" and parts[idx + 1] == "Containers":
@@ -428,7 +519,7 @@ class ShadowWeChatBootstrap:
                 xwf_idx = parts.index("xwechat_files")
                 rel_tail = Path(*parts[xwf_idx:])
             else:
-                rel_tail = Path("xwechat_files") / src_account.name
+                rel_tail = Path("xwechat_files") / src_resolved.name
             rel_account = (
                 Path("Library")
                 / "Containers"
@@ -439,16 +530,25 @@ class ShadowWeChatBootstrap:
             )
 
         dest_account = target_home / rel_account
-        _make_private_directory(dest_account.parent, owner)
-        _clone_filtered_tree(src_account, dest_account)
-
-        sibling_all_users = src_account.parent / "all_users"
+        dest_account_resolved = dest_account.resolve()
         if (
-            src_account.name != "all_users"
+            dest_account_resolved == target_home_resolved
+            or not dest_account_resolved.is_relative_to(target_home_resolved)
+        ):
+            raise ValueError(f"Computed shadow account path escapes shadow_home: {dest_account}")
+
+        _make_private_directory(dest_account.parent, owner)
+        _clone_filtered_tree(src_resolved, dest_account)
+
+        sibling_all_users = src_resolved.parent / "all_users"
+        if (
+            src_resolved.name != "all_users"
             and sibling_all_users.is_dir()
             and not sibling_all_users.is_symlink()
         ):
-            _clone_filtered_tree(sibling_all_users, dest_account.parent / "all_users")
+            dest_all_users = dest_account.parent / "all_users"
+            if dest_all_users.resolve().is_relative_to(target_home_resolved):
+                _clone_filtered_tree(sibling_all_users.resolve(), dest_all_users)
 
         _tighten_tree_permissions(target_home)
         return target_home
@@ -474,21 +574,49 @@ class ShadowWeChatBootstrap:
         return True
 
     def _resolve_shadow_binary(self, shadow_app: Path) -> Path:
-        """Locate the Mach-O executable inside *shadow_app*."""
-        direct = shadow_app / "Contents" / "MacOS" / "WeChat"
-        if direct.is_file():
-            return direct
-        macos_dir = shadow_app / "Contents" / "MacOS"
-        if macos_dir.is_dir():
-            for child in sorted(macos_dir.iterdir()):
-                if child.is_file() and not child.is_symlink():
-                    return child
-        raise FileNotFoundError(f"Shadow WeChat executable not found in: {shadow_app}")
+        """Locate and validate the non-symlink Mach-O executable inside *shadow_app*."""
+        _, _, bin_path = _validate_wechat_bundle(shadow_app)
+        return bin_path
+
+    def _terminate_shadow_children(self, shadow_binary: Path) -> None:
+        """Best-effort termination of orphaned shadow binary children after LLDB timeout."""
+        targets = {str(shadow_binary), str(shadow_binary.resolve())}
+        try:
+            proc = subprocess.Popen(
+                ["ps", "-ax", "-o", "pid=,comm="],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            stdout, _ = proc.communicate(timeout=3)
+        except Exception:
+            return
+        if proc.returncode != 0 or not stdout:
+            return
+
+        current_pid = os.getpid()
+        for line in stdout.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) != 2:
+                continue
+            try:
+                child_pid = int(parts[0])
+            except ValueError:
+                continue
+            comm = parts[1].strip()
+            if child_pid != current_pid and comm in targets:
+                try:
+                    os.kill(child_pid, signal.SIGTERM)
+                except OSError:
+                    pass
 
     def _capture_shadow_lldb(
         self,
-        shadow_app: Path,
-        shadow_home: Path,
+        shadow_app: Optional[Path],
+        shadow_home: Optional[Path],
         db_dir: Path,
         target_dbs: Dict[str, bytes],
         timeout_seconds: int,
@@ -496,13 +624,18 @@ class ShadowWeChatBootstrap:
         pid: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Launch or attach LLDB to *shadow_app* hooking PBKDF and CommonCrypto primitives."""
-        shadow_binary = self._resolve_shadow_binary(shadow_app)
+        shadow_binary: Optional[Path] = None
+        if pid is None:
+            if shadow_app is None or shadow_home is None:
+                raise ValueError("shadow_app and shadow_home are required when launching shadow WeChat")
+            shadow_binary = self._resolve_shadow_binary(shadow_app)
 
         with tempfile.TemporaryDirectory(prefix="wechat-shadow-keys-") as work_dir:
             work_path = Path(work_dir)
             os.chmod(work_path, 0o700)
             staged_capture = work_path / "capture.json"
             script_path = work_path / "lldb_shadow_hook.py"
+            script_mod = script_path.stem
 
             script_code = f"""
 import lldb
@@ -521,6 +654,7 @@ HMAC_SZ = 64
 PAGE_SZ = 4096
 RESERVE_SZ = 80
 PBKDF2_ROUNDS = 256000
+SQLITE_HDR = b"SQLite format 3\\x00"
 
 def derive_mac_key(enc_key, salt):
     mac_salt = bytes(b ^ 0x3A for b in salt)
@@ -545,13 +679,13 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
     if not p.is_symlink() and p.is_file() and p.stat().st_size >= PAGE_SZ:
         with open(p, "rb") as f:
             p1 = f.read(PAGE_SZ)
-        if len(p1) == PAGE_SZ:
+        if len(p1) == PAGE_SZ and not p1.startswith(SQLITE_HDR):
             db_pages[rel] = p1
             salt_to_rels.setdefault(p1[:SALT_SZ], []).append(rel)
 
 capture_state = {{"passphrase_hex": None, "keys": {{}}}}
 seen_keys = set()
-seen_passphrases = set()
+seen_pairs = set()
 output_path = Path({json.dumps(str(staged_capture))})
 
 def _persist_capture():
@@ -561,7 +695,10 @@ def _persist_capture():
     Path(out_f.name).replace(output_path)
 
 def _record_key_bytes(key_bytes):
-    if len(key_bytes) != KEY_SZ or key_bytes in seen_keys:
+    if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != KEY_SZ:
+        return False
+    key_bytes = bytes(key_bytes)
+    if key_bytes in seen_keys:
         return False
     seen_keys.add(key_bytes)
     changed = False
@@ -576,92 +713,124 @@ def _record_key_bytes(key_bytes):
     return bool(db_pages) and len(capture_state["keys"]) >= len(db_pages)
 
 def _read_key_from_ptr(frame, key_ptr, key_len):
-    if not key_ptr or key_len != KEY_SZ:
+    try:
+        if not key_ptr or key_len != KEY_SZ:
+            return False
+        process = frame.GetThread().GetProcess()
+        err = lldb.SBError()
+        raw_key = process.ReadMemory(key_ptr, KEY_SZ, err)
+        if not err.Success() or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != KEY_SZ:
+            return False
+        return _record_key_bytes(bytes(raw_key))
+    except Exception:
         return False
-    process = frame.GetThread().GetProcess()
-    err = lldb.SBError()
-    key_bytes = process.ReadMemory(key_ptr, KEY_SZ, err)
-    if not err.Success() or len(key_bytes) != KEY_SZ:
-        return False
-    return _record_key_bytes(key_bytes)
 
 def bp_pbkdf_callback(frame, bp_loc, dict_):
-    regs_pair = None
-    for names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
-        regs = [frame.FindRegister(n) for n in names]
-        if all(r and r.IsValid() for r in regs):
-            regs_pair = [r.GetValueAsUnsigned() for r in regs]
-            break
-    if regs_pair is None:
-        return False
-    pw_ptr, pw_len, salt_ptr, salt_len = regs_pair
-    if not pw_ptr or pw_len != KEY_SZ or not salt_ptr or salt_len != SALT_SZ:
-        return False
+    try:
+        regs_pair = None
+        for names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                regs_pair = [r.GetValueAsUnsigned() for r in regs]
+                break
+        if regs_pair is None:
+            return False
+        pw_ptr, pw_len, salt_ptr, salt_len = regs_pair
+        if not pw_ptr or pw_len != KEY_SZ or not salt_ptr or salt_len != SALT_SZ:
+            return False
 
-    process = frame.GetThread().GetProcess()
-    err_pw = lldb.SBError()
-    pw_bytes = process.ReadMemory(pw_ptr, KEY_SZ, err_pw)
-    err_salt = lldb.SBError()
-    salt_bytes = process.ReadMemory(salt_ptr, SALT_SZ, err_salt)
-    if not err_pw.Success() or not err_salt.Success() or len(pw_bytes) != KEY_SZ or len(salt_bytes) != SALT_SZ:
-        return False
+        process = frame.GetThread().GetProcess()
+        err_pw = lldb.SBError()
+        raw_pw = process.ReadMemory(pw_ptr, KEY_SZ, err_pw)
+        err_salt = lldb.SBError()
+        raw_salt = process.ReadMemory(salt_ptr, SALT_SZ, err_salt)
+        if (
+            not err_pw.Success()
+            or not err_salt.Success()
+            or not isinstance(raw_pw, (bytes, bytearray))
+            or not isinstance(raw_salt, (bytes, bytearray))
+            or len(raw_pw) != KEY_SZ
+            or len(raw_salt) != SALT_SZ
+        ):
+            return False
 
-    if pw_bytes in seen_passphrases:
-        return False
-    seen_passphrases.add(pw_bytes)
+        pw_bytes = bytes(raw_pw)
+        salt_bytes = bytes(raw_salt)
+        pair = (pw_bytes, salt_bytes)
+        if pair in seen_pairs:
+            return False
 
-    rels = salt_to_rels.get(salt_bytes, [])
-    if not rels:
-        for rel, p1 in db_pages.items():
-            mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
-            if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
-                return _record_key_bytes(pw_bytes)
-        if db_pages:
-            first_rel = next(iter(db_pages))
-            first_p1 = db_pages[first_rel]
-            derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, first_p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
-            if verify_page1(first_p1, derived):
+        def _remember_pair(item):
+            if len(seen_pairs) < 4096:
+                seen_pairs.add(item)
+
+        rels = salt_to_rels.get(salt_bytes, [])
+        if not rels:
+            for rel, p1 in db_pages.items():
+                mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
+                if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
+                    _remember_pair(pair)
+                    return _record_key_bytes(pw_bytes)
+            _remember_pair(pair)
+            if db_pages:
+                first_rel = next(iter(db_pages))
+                first_p1 = db_pages[first_rel]
+                first_salt = first_p1[:SALT_SZ]
+                probe_pair = (pw_bytes, first_salt)
+                if probe_pair not in seen_pairs:
+                    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, first_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
+                    if verify_page1(first_p1, derived):
+                        capture_state["passphrase_hex"] = pw_bytes.hex()
+                        capture_state["keys"][first_rel] = derived.hex()
+                        _persist_capture()
+                        return True
+                    _remember_pair(probe_pair)
+            return False
+
+        derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
+        for rel in rels:
+            if verify_page1(db_pages[rel], derived):
                 capture_state["passphrase_hex"] = pw_bytes.hex()
-                capture_state["keys"][first_rel] = derived.hex()
+                capture_state["keys"][rel] = derived.hex()
                 _persist_capture()
                 return True
+        _remember_pair(pair)
         return False
-
-    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
-    for rel in rels:
-        if verify_page1(db_pages[rel], derived):
-            capture_state["passphrase_hex"] = pw_bytes.hex()
-            capture_state["keys"][rel] = derived.hex()
-            _persist_capture()
-            return True
-    return False
+    except Exception:
+        return False
 
 def bp_crypt_callback(frame, bp_loc, dict_):
-    r_key = frame.FindRegister("x3")
-    r_len = frame.FindRegister("x4")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
-        r_key = frame.FindRegister("rcx")
-        r_len = frame.FindRegister("r8")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+    try:
+        r_key = frame.FindRegister("x3")
+        r_len = frame.FindRegister("x4")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            r_key = frame.FindRegister("rcx")
+            r_len = frame.FindRegister("r8")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            return False
+        return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+    except Exception:
         return False
-    return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
 
 def bp_mode_callback(frame, bp_loc, dict_):
-    r_key = frame.FindRegister("x5")
-    r_len = frame.FindRegister("x6")
-    if r_key and r_key.IsValid() and r_len and r_len.IsValid():
-        return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
-    r_key = frame.FindRegister("r9")
-    if not (r_key and r_key.IsValid()):
+    try:
+        r_key = frame.FindRegister("x5")
+        r_len = frame.FindRegister("x6")
+        if r_key and r_key.IsValid() and r_len and r_len.IsValid():
+            return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+        r_key = frame.FindRegister("r9")
+        if not (r_key and r_key.IsValid()):
+            return False
+        key_len = KEY_SZ
+        r_rsp = frame.FindRegister("rsp")
+        if r_rsp and r_rsp.IsValid():
+            err = lldb.SBError()
+            raw_len = frame.GetThread().GetProcess().ReadMemory(r_rsp.GetValueAsUnsigned() + 8, 8, err)
+            if err.Success() and isinstance(raw_len, (bytes, bytearray)) and len(raw_len) == 8:
+                key_len = struct.unpack("<Q", raw_len)[0]
+        return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
+    except Exception:
         return False
-    key_len = KEY_SZ
-    r_rsp = frame.FindRegister("rsp")
-    if r_rsp and r_rsp.IsValid():
-        err = lldb.SBError()
-        raw_len = frame.GetThread().GetProcess().ReadMemory(r_rsp.GetValueAsUnsigned() + 8, 8, err)
-        if err.Success() and len(raw_len) == 8:
-            key_len = struct.unpack("<Q", raw_len)[0]
-    return _read_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
 """
             with script_path.open("w", encoding="utf-8") as sf:
                 os.fchmod(sf.fileno(), 0o600)
@@ -671,18 +840,27 @@ def bp_mode_callback(frame, bp_loc, dict_):
                 "-o",
                 f"command script import {json.dumps(str(script_path))}",
                 "-o",
-                "breakpoint set -n CCKeyDerivationPBKDF -F bp_pbkdf_callback",
+                "breakpoint set -n CCKeyDerivationPBKDF",
                 "-o",
-                "breakpoint set -n CCCrypt -F bp_crypt_callback",
+                f"breakpoint command add -F {script_mod}.bp_pbkdf_callback",
                 "-o",
-                "breakpoint set -n CCCryptorCreate -F bp_crypt_callback",
+                "breakpoint set -n CCCrypt",
                 "-o",
-                "breakpoint set -n CCCryptorCreateWithMode -F bp_mode_callback",
+                f"breakpoint command add -F {script_mod}.bp_crypt_callback",
+                "-o",
+                "breakpoint set -n CCCryptorCreate",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_crypt_callback",
+                "-o",
+                "breakpoint set -n CCCryptorCreateWithMode",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_mode_callback",
             ]
             if pid is not None:
                 lldb_cmd = [
                     "lldb",
-                    "-b",
+                    "--batch",
+                    "--no-lldbinit",
                     "-p",
                     str(pid),
                     *common_bps,
@@ -696,7 +874,8 @@ def bp_mode_callback(frame, bp_loc, dict_):
             else:
                 lldb_cmd = [
                     "lldb",
-                    "-b",
+                    "--batch",
+                    "--no-lldbinit",
                     "-o",
                     f"target create {json.dumps(str(shadow_binary))}",
                     "-o",
@@ -711,7 +890,16 @@ def bp_mode_callback(frame, bp_loc, dict_):
                 ]
 
             try:
-                subprocess.run(lldb_cmd, timeout=timeout_seconds, capture_output=True)
+                subprocess.run(
+                    lldb_cmd,
+                    timeout=timeout_seconds,
+                    capture_output=True,
+                    start_new_session=True,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning("Shadow LLDB capture timed out after %ds", timeout_seconds)
+                if shadow_binary is not None:
+                    self._terminate_shadow_children(shadow_binary)
             except Exception as exc:
                 logger.warning("Shadow LLDB capture ended with condition: %s", type(exc).__name__)
 
@@ -763,13 +951,6 @@ def bp_mode_callback(frame, bp_loc, dict_):
             target_output = Path(output_keys_file).expanduser()
             _load_existing_keys_json(target_output)
 
-        target_shadow_home = (
-            Path(shadow_home).expanduser()
-            if shadow_home is not None
-            else self.shadow_home_path
-        )
-        self._validate_shadow_home_boundary(target_shadow_home)
-
         target_dbs = _collect_real_db_pages(target_db_dir)
         if not target_dbs:
             return {
@@ -780,25 +961,40 @@ def bp_mode_callback(frame, bp_loc, dict_):
                 "skipped_count": 0,
             }
 
-        prepared_app = self.prepare_shadow_app(
-            source_app=source_app,
-            dest_app=shadow_app,
-            force_rebuild=force_rebuild_app,
-        )
-
         capture_result: Dict[str, Any] = {"passphrase": None, "keys": {}}
-        try:
-            prepared_home = self.prepare_shadow_home(account_path, target_shadow_home)
+        if pid is not None:
             capture_result = self._capture_shadow_lldb(
-                prepared_app,
-                prepared_home,
+                None,
+                None,
                 target_db_dir,
                 target_dbs,
                 timeout_seconds,
                 pid=pid,
             )
-        finally:
-            self.cleanup_shadow_home(target_shadow_home)
+        else:
+            target_shadow_home = (
+                Path(shadow_home).expanduser()
+                if shadow_home is not None
+                else self.shadow_home_path
+            )
+            self._validate_shadow_home_boundary(target_shadow_home)
+            prepared_app = self.prepare_shadow_app(
+                source_app=source_app,
+                dest_app=shadow_app,
+                force_rebuild=force_rebuild_app,
+            )
+            try:
+                prepared_home = self.prepare_shadow_home(account_path, target_shadow_home)
+                capture_result = self._capture_shadow_lldb(
+                    prepared_app,
+                    prepared_home,
+                    target_db_dir,
+                    target_dbs,
+                    timeout_seconds,
+                    pid=None,
+                )
+            finally:
+                self.cleanup_shadow_home(target_shadow_home)
 
         verified_keys: Dict[str, Dict[str, str]] = {}
         captured_count = 0
@@ -879,40 +1075,43 @@ def _normalize_rel_db_path(raw_key: str) -> str:
     return norm
 
 
-def _extract_wcdb_tool_passphrases(data: Any) -> List[str]:
-    """Extract candidate hex passphrase strings from wcdb-key-tool JSON structures."""
-    candidates: List[str] = []
+def _extract_wcdb_tool_passphrases(data: Any) -> Tuple[List[str], List[str]]:
+    """Extract (primary_candidates, secondary_candidates) from wcdb-key-tool JSON structures."""
+    primary: List[str] = []
+    secondary: List[str] = []
     if isinstance(data, str):
-        candidates.append(data)
-        return candidates
+        primary.append(data)
+        return primary, secondary
     if not isinstance(data, dict):
-        return candidates
+        return primary, secondary
 
-    explicit_fields = ("passphrase", "passphrase_hex", "master_key", "raw_passphrase", "key")
-    for field in explicit_fields:
+    primary_fields = ("passphrase", "passphrase_hex", "master_key", "raw_passphrase")
+    for field in primary_fields:
         val = data.get(field)
         if isinstance(val, str) and val.strip():
-            candidates.append(val)
+            primary.append(val)
+
+    sec_val = data.get("key")
+    if isinstance(sec_val, str) and sec_val.strip():
+        secondary.append(sec_val)
 
     accounts = data.get("accounts")
     if isinstance(accounts, dict):
-        candidates.extend(_extract_wcdb_tool_passphrases(accounts))
+        sub_p, sub_s = _extract_wcdb_tool_passphrases(accounts)
+        primary.extend(sub_p)
+        secondary.extend(sub_s)
 
     for k, v in data.items():
-        if k in (*explicit_fields, "accounts"):
+        if k in (*primary_fields, "key", "accounts"):
             continue
         if isinstance(v, dict):
-            candidates.extend(_extract_wcdb_tool_passphrases(v))
-        elif (
-            not candidates
-            and isinstance(k, str)
-            and k.startswith("wxid_")
-            and isinstance(v, str)
-            and v.strip()
-        ):
-            candidates.append(v)
+            sub_p, sub_s = _extract_wcdb_tool_passphrases(v)
+            primary.extend(sub_p)
+            secondary.extend(sub_s)
+        elif isinstance(k, str) and k.startswith("wxid_") and isinstance(v, str) and v.strip():
+            primary.append(v)
 
-    return candidates
+    return primary, secondary
 
 
 def _extract_greenbubbles_passphrase(text: str) -> str:
@@ -942,11 +1141,28 @@ def _extract_greenbubbles_passphrase(text: str) -> str:
     raise ValueError("No valid 64-character hex passphrase found in passphrase.txt")
 
 
+def _extract_wxkey_map(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract salt/path key map from wxkey nested or flat config structures."""
+    key_map: Dict[str, Any] = {}
+    if isinstance(data.get("keys"), dict):
+        key_map.update(data["keys"])
+    if isinstance(data.get("salt_keys"), dict):
+        key_map.update(data["salt_keys"])
+    if not key_map:
+        key_map = {
+            k: v
+            for k, v in data.items()
+            if isinstance(k, str)
+            and (_HEX_32_RE.fullmatch(k.strip()) or k.strip().endswith(".db"))
+        }
+    return key_map
+
+
 def _count_source_entries(path: Path, source_format: str) -> Tuple[bool, int]:
     """Inspect format validity and entry count without exposing or retaining secret values."""
     try:
         raw_text = _read_regular_text(path)
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
         return False, 0
 
     if source_format == "greenbubbles":
@@ -962,8 +1178,9 @@ def _count_source_entries(path: Path, source_format: str) -> Tuple[bool, int]:
         return False, 0
 
     if source_format == "wcdb-key-tool":
+        primary, secondary = _extract_wcdb_tool_passphrases(data)
         valid_count = 0
-        for cand in _extract_wcdb_tool_passphrases(data):
+        for cand in (*primary, *secondary):
             try:
                 parse_passphrase_bytes(cand)
                 valid_count += 1
@@ -975,14 +1192,19 @@ def _count_source_entries(path: Path, source_format: str) -> Tuple[bool, int]:
         return False, 0
 
     if source_format == "wxkey":
-        key_map = data.get("keys") if isinstance(data.get("keys"), dict) else data.get("salt_keys")
-        if isinstance(key_map, dict):
-            return True, len(key_map)
-        return False, 0
+        key_map = _extract_wxkey_map(data)
+        valid_count = sum(1 for v in key_map.values() if _normalize_hex_key(v) is not None)
+        return valid_count > 0, valid_count
 
-    # wechat-cli all_keys.json
-    db_entries = [k for k in data.keys() if not str(k).startswith("_")]
-    return True, len(db_entries)
+    # wechat-cli all_keys.json / keys.json
+    flattened: Dict[str, Any] = {}
+    for k, v in data.items():
+        if k == "salt_keys" and isinstance(v, dict):
+            flattened.update(v)
+        elif not str(k).startswith("_"):
+            flattened[str(k)] = v
+    valid_count = sum(1 for v in flattened.values() if _normalize_hex_key(v) is not None)
+    return valid_count > 0, valid_count
 
 
 def discover_external_key_sources(home: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -1040,8 +1262,19 @@ def _detect_external_format(source_path: Path, raw_text: str, explicit_format: O
     if not isinstance(payload, dict):
         raise ValueError(f"Unsupported key source structure in: {source_path}")
 
-    if source_path.name == "wechat-passphrase.json" or any(
-        k in payload for k in ("passphrase", "passphrase_hex", "master_key", "raw_passphrase")
+    if (
+        source_path.name == "wechat-passphrase.json"
+        or any(
+            k in payload for k in ("passphrase", "passphrase_hex", "master_key", "raw_passphrase")
+        )
+        or (isinstance(payload.get("accounts"), dict) and "keys" not in payload)
+        or (
+            bool(payload)
+            and all(
+                isinstance(k, str) and k.startswith("wxid_") and isinstance(v, str)
+                for k, v in payload.items()
+            )
+        )
     ):
         return "wcdb-key-tool", payload
 
@@ -1129,7 +1362,10 @@ def import_external_keys(
         target_output = Path(output_keys_file).expanduser()
         _load_existing_keys_json(target_output)
 
-    raw_text = _read_regular_text(src)
+    try:
+        raw_text = _read_regular_text(src)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Key source file is not valid UTF-8 text: {src}") from exc
     detected_format, payload = _detect_external_format(src, raw_text, source_format)
 
     db_pages = _collect_real_db_pages(target_db_dir)
@@ -1150,12 +1386,22 @@ def import_external_keys(
         skipped_count = max(0, len(db_pages) - derived_count)
 
     elif detected_format == "wcdb-key-tool":
-        candidates = _extract_wcdb_tool_passphrases(payload)
-        if not candidates:
+        primary_cands, secondary_cands = _extract_wcdb_tool_passphrases(payload)
+        if not primary_cands and not secondary_cands:
             raise ValueError(f"No passphrase found in wcdb-key-tool file: {src}")
         parsed_candidates: List[bytes] = []
-        for cand in candidates:
-            parsed_candidates.append(parse_passphrase_bytes(cand))
+        for cand in primary_cands:
+            try:
+                parsed_candidates.append(parse_passphrase_bytes(cand))
+            except ValueError:
+                pass
+        for cand in secondary_cands:
+            try:
+                parsed_candidates.append(parse_passphrase_bytes(cand))
+            except ValueError:
+                pass
+        if not parsed_candidates:
+            raise ValueError(f"No valid 32-byte passphrase found in wcdb-key-tool file: {src}")
         for pp_bytes in parsed_candidates:
             derived = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
             verified_keys.update(derived)
@@ -1165,22 +1411,7 @@ def import_external_keys(
     elif detected_format == "wxkey":
         if not isinstance(payload, dict):
             raise ValueError(f"Invalid wxkey JSON object in: {src}")
-        key_map: Dict[str, Any] = {}
-        if isinstance(payload.get("keys"), dict):
-            key_map.update(payload["keys"])
-        if isinstance(payload.get("salt_keys"), dict):
-            key_map.update(payload["salt_keys"])
-        if not key_map:
-            # Handle flat salt/path mapping if present
-            key_map = {
-                k: v
-                for k, v in payload.items()
-                if isinstance(k, str)
-                and (
-                    _HEX_32_RE.fullmatch(k.strip())
-                    or k.strip().endswith(".db")
-                )
-            }
+        key_map = _extract_wxkey_map(payload)
         verified_keys, skipped_count = _verify_salt_or_path_entries(
             key_map, db_pages, salt_to_rels
         )
