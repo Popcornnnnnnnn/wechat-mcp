@@ -212,6 +212,7 @@ args = ["mcp", "--transport", "stdio"]
 
 - **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available.
 - **Whisper model auto-discovery:** When `WECHAT_WHISPER_MODEL` / `whisper_model_path` is unset, `wechat-mcp index --voice` scans `~/.local/share/wechat-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `WECHAT_TRANSCRIBE_CMD` / `transcribe_cmd`.
+- **Chat history FTS5 indexing (`--chats`):** Opt in via `wechat-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
 
 ## Troubleshooting & FAQ
 

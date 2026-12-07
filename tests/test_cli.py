@@ -496,3 +496,89 @@ def test_cli_keys_image_keys_only_preserves_db_keys_and_redacts_output(cli_runne
     )
     assert res_missing.exit_code == 1
     assert not (tmp_path / "unused.json").exists()
+
+
+def test_cli_index_chats_and_find_kind_chat(cli_runner: CliRunner, tmp_path: Path):
+    """CLI index --chats incrementally indexes chat tables and find --kind chat filters results."""
+    import sqlite3
+    from wechat_mcp.db.shards import md5_table
+
+    db_dir = tmp_path / "decrypted"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    sess_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, sess_dir):
+        d.mkdir(parents=True)
+
+    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', '', 'Alice Lead', 'Alice');")
+        cdb.commit()
+
+    with sqlite3.connect(sess_dir / "session.db") as sdb:
+        sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY);")
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice');")
+        sdb.commit()
+
+    t_alice = md5_table("wxid_alice")
+    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        mdb.execute(
+            f"""
+            CREATE TABLE "{t_alice}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        mdb.executemany(
+            f'INSERT INTO "{t_alice}" VALUES(?, ?, 1, ?, 1, ?, 3, "", ?, NULL, 0, 0);',
+            [
+                (
+                    i,
+                    100 + i,
+                    i,
+                    1710000000 + i,
+                    "Beta budget signoff" if i == 65 else f"Alpha project planning message {i:02d}",
+                )
+                for i in range(1, 66)
+            ],
+        )
+        mdb.commit()
+
+    # Explicit --limit 10 caps chat indexing at 10 rows
+    r_lim = cli_runner.invoke(main, ["index", "--chats", "--no-favorites", "--limit", "10", "--db-dir", str(db_dir), "--json"])
+    assert r_lim.exit_code == 0, r_lim.output
+    data_lim = json.loads(r_lim.output)
+    assert "favorites" not in data_lim
+    assert data_lim["chats"]["status"] == "ok"
+    assert data_lim["chats"]["indexed"] == 10
+    assert data_lim["stats"]["by_kind"]["chat"] == 10
+
+    # Omitting --limit passes limit=None (indexes all remaining 55 > default 50)
+    r_idx1 = cli_runner.invoke(main, ["index", "--chats", "--no-favorites", "--db-dir", str(db_dir), "--json"])
+    assert r_idx1.exit_code == 0, r_idx1.output
+    data1 = json.loads(r_idx1.output)
+    assert data1["chats"]["status"] == "ok"
+    assert data1["chats"]["indexed"] == 55
+    assert data1["stats"]["by_kind"]["chat"] == 65
+
+    # Third run is incremental (0 new messages)
+    r_idx2 = cli_runner.invoke(main, ["index", "--chats", "--no-favorites", "--db-dir", str(db_dir), "--json"])
+    assert r_idx2.exit_code == 0
+    assert json.loads(r_idx2.output)["chats"]["indexed"] == 0
+
+    # Filter index results by --kind chat
+    r_find = cli_runner.invoke(
+        main,
+        ["find", "budget", "--kind", "chat", "--index-only", "--db-dir", str(db_dir), "--json"],
+    )
+    assert r_find.exit_code == 0
+    found = json.loads(r_find.output)
+    assert found["chats"] == []
+    assert len(found["index"]) == 1
+    assert found["index"][0]["source_kind"] == "chat"
+    assert "Beta budget signoff" in found["index"][0]["text"]

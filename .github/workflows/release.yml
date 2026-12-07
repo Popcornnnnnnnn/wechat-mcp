@@ -5,15 +5,21 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Also publish built distributions to PyPI via OIDC Trusted Publishing"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 # NOTE: Homebrew tap/bottle updates (Popcornnnnnnnn/homebrew-tap) are synced separately
 # from the tap repository using the released tag artifacts and SHA256SUMS.txt.
-# NOTE: PyPI OIDC publishing is intentionally omitted for now: the PyPI distribution name
-# "wechat-mcp" is already claimed by an unrelated third-party package, so automated PyPI
-# uploads require selecting a dedicated unclaimed distribution name first.
+# NOTE: PyPI publishing targets the unclaimed distribution `popcornnn-wechat-mcp` via OIDC
+# Trusted Publishing (`publish-pypi` job), gated on `vars.PYPI_TRUSTED_PUBLISHING_ENABLED == 'true'`
+# for tagged releases or explicit `workflow_dispatch` opt-in (`publish_pypi: true`).
 
 jobs:
   build-and-verify:
@@ -38,18 +44,23 @@ jobs:
       - name: Run full pytest suite
         run: pytest -q
 
-      - name: Verify tag matches pyproject.toml and package version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify pyproject.toml, server.json, package version, and release tag
         run: |
           python -c '
-          import os, pathlib, tomllib
+          import json, os, pathlib, tomllib
           import wechat_mcp
-          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
           with pathlib.Path("pyproject.toml").open("rb") as fh:
               pkg_ver = tomllib.load(fh)["project"]["version"]
           init_ver = wechat_mcp.__version__
-          assert tag_ver == pkg_ver, f"Tag {tag_ver} != pyproject.toml {pkg_ver}"
+          srv = json.loads(pathlib.Path("server.json").read_text(encoding="utf-8"))
+          srv_ver = srv["version"]
+          srv_pkg_ver = srv["packages"][0]["version"]
           assert init_ver == pkg_ver, f"__init__.py {init_ver} != pyproject.toml {pkg_ver}"
+          assert srv_ver == pkg_ver, f"server.json {srv_ver} != pyproject.toml {pkg_ver}"
+          assert srv_pkg_ver == pkg_ver, f"server.json package {srv_pkg_ver} != {pkg_ver}"
+          if os.environ.get("GITHUB_REF", "").startswith("refs/tags/v"):
+              tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+              assert tag_ver == pkg_ver, f"Tag {tag_ver} != pyproject.toml {pkg_ver}"
           print(f"Verified release version {pkg_ver}")
           '
 
@@ -70,6 +81,7 @@ jobs:
           WHL_PATH="$(ls dist/*.whl | head -n 1)"
           "$SMOKE_DIR/venv/bin/pip" install "$WHL_PATH"
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" doctor --json > "$SMOKE_DIR/doctor.json"
           python -c '
           import json, pathlib, sys
@@ -119,3 +131,34 @@ jobs:
             dist/*.tar.gz
             dist/SHA256SUMS.txt
           generate_release_notes: true
+
+  publish-pypi:
+    if: >-
+      !cancelled()
+      && needs.build-and-verify.result == 'success'
+      && (needs.github-release.result == 'success' || needs.github-release.result == 'skipped')
+      && (
+        (startsWith(github.ref, 'refs/tags/v') && vars.PYPI_TRUSTED_PUBLISHING_ENABLED == 'true')
+        || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+      )
+    needs: [build-and-verify, github-release]
+    environment:
+      name: pypi
+      url: https://pypi.org/p/popcornnn-wechat-mcp
+    permissions:
+      id-token: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Remove non-distribution checksum manifest before PyPI upload
+        run: rm -f dist/SHA256SUMS.txt
+
+      - name: Publish distributions to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

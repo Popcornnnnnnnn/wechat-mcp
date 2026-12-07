@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.popcornnnnnnnn/wechat-mcp",
+  "title": "WeChat MCP",
+  "description": "Local-first macOS WeChat 4.x MCP server with SQLCipher 4 decryption, FTS5 search, and guardrails.",
+  "websiteUrl": "https://github.com/Popcornnnnnnnn/wechat-mcp",
+  "repository": {
+    "url": "https://github.com/Popcornnnnnnnn/wechat-mcp",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "popcornnn-wechat-mcp",
+      "version": "0.3.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ]
+    }
+  ]
+}

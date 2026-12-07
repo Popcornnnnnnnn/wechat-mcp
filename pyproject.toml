@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "wechat-mcp"
-version = "0.2.3"
+name = "popcornnn-wechat-mcp"
+version = "0.3.0"
 description = "Unified macOS WeChat MCP server, database decryptor, and history service"
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
@@ -57,6 +57,7 @@ Issues = "https://github.com/Popcornnnnnnnn/wechat-mcp/issues"
 
 [project.scripts]
 wechat-mcp = "wechat_mcp.cli:main"
+popcornnn-wechat-mcp = "wechat_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/wechat_mcp"]
@@ -69,6 +70,8 @@ include = [
     "/README_CN.md",
     "/LICENSE",
     "/config.example.json",
+    "/server.json",
+    "/CHANGELOG.md",
     "/pyproject.toml",
 ]
 exclude = [
@@ -100,6 +103,3 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E9", "F63", "F7", "F82"]
-
-[tool.ruff.lint.per-file-ignores]
-"src/wechat_mcp/db/multimodal_index.py" = ["F821"]

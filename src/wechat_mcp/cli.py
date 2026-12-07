@@ -1101,10 +1101,11 @@ def favorites_cmd(
 
 @main.command("index")
 @click.option("--favorites/--no-favorites", default=True, show_default=True, help="Index decrypted Favorites")
+@click.option("--chats/--no-chats", default=False, show_default=True, help="Incrementally index decrypted chat messages into FTS5")
 @click.option("--images/--no-images", default=False, show_default=True, help="OCR decoded local images")
 @click.option("--voice/--no-voice", default=False, show_default=True, help="Transcribe local SILK voice notes")
-@click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice messages per run")
-@click.option("--session", default="", help="Restrict image/voice indexing to one session")
+@click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice messages (or chat rows if explicitly set) per run")
+@click.option("--session", default="", help="Restrict chat/image/voice indexing to one session")
 @click.option("--ocr", type=click.Choice(["auto", "vision", "tesseract"]), default="auto", show_default=True)
 @click.option("--whisper-model", type=click.Path(dir_okay=False), default=None, help="Path to ggml whisper model")
 @click.option("--transcribe-cmd", default=None, help="Custom local command taking WAV via {wav}")
@@ -1115,6 +1116,7 @@ def favorites_cmd(
 def index_cmd(
     ctx: click.Context,
     favorites: bool,
+    chats: bool,
     images: bool,
     voice: bool,
     limit: int,
@@ -1126,7 +1128,7 @@ def index_cmd(
     db_dir: Optional[str],
     as_json: bool,
 ) -> None:
-    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Vision OCR, Whisper voice)."""
+    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Chats, Vision OCR, Whisper voice)."""
     import tempfile
 
     from wechat_mcp.db.favorites import FavoritesReader
@@ -1144,6 +1146,14 @@ def index_cmd(
     if favorites:
         fav_reader = FavoritesReader(data_dir, reader=reader)
         report["favorites"] = idx.index_favorites(fav_reader)
+
+    if chats:
+        chat_limit = (
+            limit
+            if ctx.get_parameter_source("limit") != click.core.ParameterSource.DEFAULT
+            else None
+        )
+        report["chats"] = idx.index_chats(reader, session=session, limit=chat_limit)
 
     if images or voice:
         with tempfile.TemporaryDirectory(prefix="wechat-mcp-idx-") as tmp_dir:
@@ -1183,14 +1193,14 @@ def index_cmd(
         click.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         click.echo(f"Index summary: {report['stats']}")
-        for key in ("favorites", "images", "voice"):
+        for key in ("favorites", "chats", "images", "voice"):
             if key in report:
                 click.echo(f"  {key}: {report[key]}")
 
 
 @main.command("find")
 @click.argument("query")
-@click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, image_ocr, voice)")
+@click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, chat, image_ocr, voice)")
 @click.option("--session", default=None, help="Filter by conversation session")
 @click.option("--index-only", is_flag=True, default=False, help="Search only the multimodal index & Favorites")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")

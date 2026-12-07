@@ -78,7 +78,7 @@ Missing or invalid credentials return HTTP 401.
 - `GET /api/dossier/{contact}?days=90&max_messages=100` — Offline pre-meeting person dossier (DMs, shared groups, Moments, shared media/files, recalls, Favorites, open loops).
 - `GET /api/favorites?q=&type=&tag=&limit=20&offset=0` — List or search parsed WeChat Favorites (`favorite.db`, secrets/CDN keys stripped).
 - `GET /api/index/stats` — Private FTS5 trigram index counts and freshness.
-- `GET /api/index/search?q=<query>&kind=&session=&limit=20&offset=0` — Search indexed Favorites, Apple Vision OCR images, and Whisper voice transcripts (`q` is required, `min_length=1`).
+- `GET /api/index/search?q=<query>&kind=&session=&limit=20&offset=0` — Search indexed Favorites, Chats, Apple Vision OCR images, and Whisper voice transcripts (`q` is required, `min_length=1`; optional `kind`: `favorite|chat|image_ocr|voice`).
 - `POST /api/sync` — Trigger on-demand WAL checkpoint and decryption.
 
 ## MCP Resources & Prompts (Offline Capabilities)
@@ -101,7 +101,8 @@ To preserve a compact **40-tool** schema (or **30** with `--core-only`), offline
   - `wechat-mcp demo [--dir DIR] [--reset] [--clean] [--json]` and `wechat-mcp mcp --demo [--demo-dir DIR]` — create and serve an isolated synthetic sandbox (chats, V2 `.dat` image, SILK voice, Favorites, Moments, Recall) with zero SIP changes or real data access.
   - `wechat-mcp doctor [-c/--config FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` only when `overall == "fail"`).
   - `wechat-mcp keys [-m/--method auto|lldb|vm] [-o/--output FILE] [--db-dir DIR] [--pid PID] [--timeout SEC] [--image-keys-only] [-c/--config FILE]` — extract SQLCipher and V2 `.dat` image keys (`--image-keys-only` derives V2 AES/XOR keys offline and exits non-zero if no verifiable V2 keys are found or if an existing `keys.json` cannot be safely parsed).
-  - `wechat-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [--json]`, `wechat-mcp favorites [-q/--query TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `wechat-mcp index [--favorites/--no-favorites] [--images/--no-images] [--voice/--no-voice] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `wechat-mcp find <query> [--kind favorite|image_ocr|voice] [--session ID] [--index-only] [--limit 20] [--db-dir DIR] [--json]`.
+  - `wechat-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [--json]`, `wechat-mcp favorites [-q/--query TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `wechat-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `wechat-mcp find <query> [--kind favorite|chat|image_ocr|voice] [--session ID] [--index-only] [--limit 20] [--db-dir DIR] [--json]`.
+    (All CLI commands are exposed via both `wechat-mcp` and `popcornnn-wechat-mcp`.)
   - `wechat-mcp info [-c/--config FILE] [--db-dir DIR] [--wxid WXID]` — show resolved config, active account, and discovered storage paths.
   - `wechat-mcp sync [-f/--force] [--refresh] [--db-dir DIR] [-k/--keys FILE] [-o/--output DIR] [-c/--config FILE]` — checkpoint WAL and decrypt database shards (`--refresh` triggers a WeChat Moments timeline fetch).
   - `wechat-mcp decrypt DB_PATH OUTPUT_PATH -k/--key KEY` — decrypt a single SQLCipher 4 database file.

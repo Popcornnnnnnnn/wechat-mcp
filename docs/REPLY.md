@@ -79,8 +79,8 @@ once, so retries are safe.
 
 ## CGEvent send transport (`wxsend`)
 
-An optional injection-free send helper drives the official WeChat UI with synthetic
-events (open chat by search, paste body, click Send).
+An optional injection-free send helper — maintained in the companion open-source
+repository [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) — drives the official WeChat UI with synthetic events (open chat by search, verify recipient header with Apple Vision OCR, paste body, click Send).
 
 ```
 wechat-mcp reply --rules rules.json \

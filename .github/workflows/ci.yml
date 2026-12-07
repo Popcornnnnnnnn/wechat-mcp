@@ -71,6 +71,7 @@ jobs:
           WHL_PATH="$(ls dist/*.whl | head -n 1)"
           "$SMOKE_DIR/venv/bin/pip" install "$WHL_PATH"
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/popcornnn-wechat-mcp" --version
           HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" doctor --json > "$SMOKE_DIR/doctor.json"
           python -c '
           import json, pathlib, sys
