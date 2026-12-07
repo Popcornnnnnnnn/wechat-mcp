@@ -257,6 +257,42 @@ class DossierBuilder:
             is_group=resolved_is_group,
         )
 
+    def _is_person_excluded(
+        self,
+        person_id: str,
+        display_name: str,
+        *,
+        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
+        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> bool:
+        if self.privacy_policy is None or self.privacy_policy.is_empty:
+            return False
+        pid = _coerce_text(person_id).strip()
+        dname = _coerce_text(display_name).strip()
+        if (pid or dname) and self._is_excluded(
+            pid,
+            display_name=dname,
+            is_group=False,
+            tags_by_user=tags_by_user,
+            meta_by_user=meta_by_user,
+        ):
+            return True
+        if not pid and dname:
+            dname_cf = dname.casefold()
+            for uname, meta in (meta_by_user or {}).items():
+                if any(
+                    _coerce_text(meta.get(k)).strip().casefold() == dname_cf
+                    for k in ("username", "display_name", "remark", "nick_name", "alias")
+                ):
+                    if self._is_excluded(
+                        uname,
+                        is_group=False,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        return True
+        return False
+
     def resolve_contact(self, query: str, limit: int = 10) -> Dict[str, Any]:
         """Resolve a contact query (username, remark, nick_name, or alias) into ranked candidates."""
         limit = max(1, min(_safe_int(limit, 10), 200))
@@ -672,6 +708,24 @@ class DossierBuilder:
                 for raw_post in (res.get("posts") if isinstance(res, dict) else []) or []:
                     if not isinstance(raw_post, dict):
                         continue
+                    author_id = _coerce_text(
+                        raw_post.get("user_name")
+                        or raw_post.get("username")
+                        or raw_post.get("author")
+                        or raw_post.get("user")
+                    ).strip()
+                    author_nick = _coerce_text(
+                        raw_post.get("nickname")
+                        or raw_post.get("nick_name")
+                        or raw_post.get("display_name")
+                    ).strip()
+                    if self._is_person_excluded(
+                        author_id,
+                        author_nick,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        continue
                     post = dict(raw_post)
                     raw_media = post.get("media")
                     if isinstance(raw_media, list):
@@ -708,11 +762,21 @@ class DossierBuilder:
                     if not isinstance(rec, dict):
                         recalls_list.append(rec)
                         continue
-                    rec_chat = _coerce_text(rec.get("chatroom") or rec.get("session")).strip()
-                    rec_sender = _coerce_text(rec.get("sender") or rec.get("sender_wxid")).strip()
+                    rec_chat = _coerce_text(
+                        rec.get("chatroom") or rec.get("chatroom_id") or rec.get("session")
+                    ).strip()
+                    rec_sender_wxid = _coerce_text(rec.get("sender_wxid")).strip()
+                    rec_sender_name = _coerce_text(rec.get("sender") or rec.get("sender_name")).strip()
                     if (
-                        self._is_excluded(rec_chat, tags_by_user=tags_by_user, meta_by_user=meta_by_user)
-                        or self._is_excluded(rec_sender, is_group=False, tags_by_user=tags_by_user, meta_by_user=meta_by_user)
+                        self._is_excluded(
+                            rec_chat, tags_by_user=tags_by_user, meta_by_user=meta_by_user
+                        )
+                        or self._is_person_excluded(
+                            rec_sender_wxid,
+                            rec_sender_name,
+                            tags_by_user=tags_by_user,
+                            meta_by_user=meta_by_user,
+                        )
                     ):
                         continue
                     recalls_list.append(rec)

@@ -1286,18 +1286,30 @@ def reply(
         click.echo("\nStopping reply pipeline.")
 
 
-def _load_reader_context(ctx: click.Context, db_dir: Optional[str]):
+def _load_reader_context(
+    ctx: click.Context, db_dir: Optional[str], config: Optional[str] = None
+):
     from wechat_mcp.db.reader import HistoryReader
 
-    config_file = _resolve_config_path(ctx, None)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as exc:
-        logger.debug("Config load note: %s", exc)
-    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
+    config_file = _resolve_config_path(ctx, config)
+    cfg, snapshot_dir = _load_cli_config_strict(
+        config_file,
+        db_dir=db_dir,
+        allow_snapshot_fallback=True,
+    )
+    target_db_dir = (
+        Path(db_dir).expanduser().resolve()
+        if db_dir
+        else (snapshot_dir or (cfg.decrypted_dir if cfg is not None else None))
+    )
     if target_db_dir is None:
-        raise click.ClickException("No decrypted database directory found. Pass --db-dir or configure wechat-mcp.")
+        raise click.ClickException(
+            "No decrypted database directory found. Pass --db-dir or configure wechat-mcp."
+        )
+    if not target_db_dir.is_dir():
+        raise click.ClickException(
+            f"Decrypted database directory not found: {target_db_dir}"
+        )
     reader = HistoryReader(target_db_dir)
     return cfg, target_db_dir, reader
 
@@ -1307,6 +1319,7 @@ def _load_reader_context(ctx: click.Context, db_dir: Optional[str]):
 @click.option("--days", type=int, default=90, show_default=True, help="Lookback window in days (0 = all)")
 @click.option("--max-messages", type=int, default=100, show_default=True, help="Max DMs scanned for loops")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def dossier_cmd(
@@ -1315,6 +1328,7 @@ def dossier_cmd(
     days: int,
     max_messages: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
@@ -1324,29 +1338,33 @@ def dossier_cmd(
     from wechat_mcp.privacy import PrivacyPolicy
     from wechat_mcp.watcher.recall import RecallArchive
 
-    cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
-    moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
-    recall_path = (
-        cfg.recall_archive_path
-        if cfg is not None and cfg.recall_archive_path is not None
-        else (data_dir / "recall-archive.sqlite")
-    )
-    recall_archive = None
-    if recall_path.is_file():
-        try:
-            recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
-        except Exception:
-            recall_archive = None
-    fav_reader = FavoritesReader(data_dir, reader=reader)
-    builder = DossierBuilder(
-        reader,
-        moments_reader=moments_reader,
-        recall_archive=recall_archive,
-        favorites_reader=fav_reader,
-        self_wxid=cfg.wxid if cfg else None,
-        privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
-    )
-    res = builder.build(contact, days=days, max_messages=max_messages)
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
+        recall_path = (
+            cfg.recall_archive_path
+            if cfg is not None and cfg.recall_archive_path is not None
+            else (data_dir / "recall-archive.sqlite")
+        )
+        recall_archive = None
+        if recall_path.is_file():
+            try:
+                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
+            except Exception:
+                recall_archive = None
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        builder = DossierBuilder(
+            reader,
+            moments_reader=moments_reader,
+            recall_archive=recall_archive,
+            favorites_reader=fav_reader,
+            self_wxid=cfg.wxid if cfg else None,
+            privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
+        )
+        res = builder.build(contact, days=days, max_messages=max_messages)
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
     else:

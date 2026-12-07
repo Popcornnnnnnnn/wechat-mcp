@@ -900,6 +900,36 @@ def create_mcp_server(
             }
         return safe(_impl)
 
+    def _is_recall_visible(
+        policy: PrivacyPolicy,
+        rec: Mapping[str, Any],
+        meta_map: Mapping[str, Mapping[str, Any]],
+    ) -> bool:
+        if policy.is_empty:
+            return True
+        rec_chat = str(
+            rec.get("chatroom") or rec.get("chatroom_id") or rec.get("session") or ""
+        ).strip()
+        if rec_chat and _is_target_excluded_with_name_fallback(policy, rec_chat, meta_map):
+            return False
+        sender_wxid = str(rec.get("sender_wxid") or "").strip()
+        sender_name = str(rec.get("sender") or rec.get("sender_name") or "").strip()
+        if (sender_wxid or sender_name) and _is_session_excluded(
+            policy,
+            sender_wxid,
+            meta_map,
+            extra_display=sender_name,
+            is_group=False,
+        ):
+            return False
+        if not sender_wxid and sender_name:
+            for entry in _resolve_meta_matches_by_name(sender_name, meta_map):
+                if _is_session_excluded(
+                    policy, str(entry.get("username") or ""), meta_map, is_group=False
+                ):
+                    return False
+        return True
+
     @server.tool()
     def wechat_core_recalls(
         session: Optional[str] = None,
@@ -936,7 +966,7 @@ def create_mcp_server(
                         lambda lim, off: recall_archive.list_recalls(
                             limit=lim, chatroom=session, since=since, offset=off
                         ),
-                        lambda rec: bool(policy.filter_messages([rec], session_meta_map=meta_map)),
+                        lambda rec: _is_recall_visible(policy, rec, meta_map),
                         limit=limit,
                         offset=offset,
                     )
@@ -2066,20 +2096,7 @@ def create_mcp_server(
             out["recalls"] = [
                 rec
                 for rec in out["recalls"]
-                if not isinstance(rec, Mapping)
-                or not (
-                    _is_session_excluded(
-                        policy,
-                        str(rec.get("chatroom") or rec.get("session") or ""),
-                        meta_map,
-                    )
-                    or _is_session_excluded(
-                        policy,
-                        str(rec.get("sender") or rec.get("sender_wxid") or ""),
-                        meta_map,
-                        is_group=False,
-                    )
-                )
+                if not isinstance(rec, Mapping) or _is_recall_visible(policy, rec, meta_map)
             ]
         return out
 

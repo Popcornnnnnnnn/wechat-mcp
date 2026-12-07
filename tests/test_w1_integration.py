@@ -1452,3 +1452,157 @@ def test_p1_p2_cli_keys_timeline_redaction_and_docs(
     assert "v0.4.0 `--shadow-bootstrap`" not in skill_md
     assert "--passphrase-file" in skill_md
 
+
+def test_p1_dossier_recall_sender_wxid_chatroom_id_moments_and_strict_cli_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.db.dossier import DossierBuilder
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
+    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+        db.execute(
+            "INSERT INTO contact VALUES(9, 'wxid_doc1', 'drlee', '', 'Dr Lee', 'medical');"
+        )
+        db.commit()
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_bob"],
+        excluded_groups=["secret_ops@chatroom"],
+        excluded_tags=["medical"],
+    )
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    reader = HistoryReader(dec_dir)
+
+    raw_recalls = [
+        # Sender display "Dr Lee" is NOT excluded by name, yet sender_wxid "wxid_doc1" has tag "medical"
+        {
+            "chatroom": "team_work@chatroom",
+            "sender": "Dr Lee",
+            "sender_wxid": "wxid_doc1",
+            "content": "hidden doc recall",
+        },
+        # Conversation key via chatroom_id
+        {
+            "chatroom_id": "secret_ops@chatroom",
+            "sender": "Alice",
+            "sender_wxid": "wxid_alice",
+            "content": "hidden chatroom_id recall",
+        },
+        # Conversation key via session
+        {
+            "session": "secret_ops@chatroom",
+            "sender": "Alice",
+            "sender_wxid": "wxid_alice",
+            "content": "hidden session recall",
+        },
+        # Visible recall inside team_work@chatroom
+        {
+            "chatroom": "team_work@chatroom",
+            "sender": "Alice",
+            "sender_wxid": "wxid_alice",
+            "content": "visible team recall",
+        },
+    ]
+
+    class _MockRecallArchive:
+        def list_recalls(self, limit=15, chatroom=None, since=None, offset=0):
+            return list(raw_recalls)[offset : offset + limit]
+
+    class _MockMoments:
+        def posts(self, limit=10, user=None, since=0, offset=0, until=None):
+            return {
+                "schema": "wechat.core.v1",
+                "posts": [
+                    {"tid": 10, "user_name": "wxid_doc1", "nickname": "Dr Lee", "text": "hidden medical moment"},
+                    {"tid": 11, "user_name": "wxid_alice", "nickname": "Alice", "text": "visible alice moment"},
+                ],
+                "total": 2,
+                "offset": 0,
+                "limit": limit,
+                "has_more": False,
+                "freshness": 1,
+            }
+
+    # 1. DossierBuilder directly filters recalls (sender_wxid / chatroom_id / session) and moments
+    built = DossierBuilder(
+        reader,
+        moments_reader=_MockMoments(),
+        recall_archive=_MockRecallArchive(),
+        privacy_policy=policy,
+    ).build("team_work@chatroom", days=0)
+    assert [r["content"] for r in built["recalls"]] == ["visible team recall"]
+    assert [p["tid"] for p in built["moments"]] == [11]
+
+    # 2. MCP _filter_dossier_payload defense-in-depth also strips leaked mock recalls/moments
+    unfiltered_mock_dossier = {
+        "schema": "wechat.core.v1",
+        "found": True,
+        "contact": {"username": "team_work@chatroom", "display_name": "Engineering Team"},
+        "candidates": [{"username": "team_work@chatroom", "display_name": "Engineering Team"}],
+        "shared_groups": [],
+        "favorites": [],
+        "moments": _MockMoments().posts()["posts"],
+        "recalls": list(raw_recalls),
+        "relationship": {"shared_group_count": 0},
+    }
+    server = create_mcp_server(config=cfg, reader=reader, recall_archive=_MockRecallArchive())
+    with patch("wechat_mcp.db.dossier.DossierBuilder.build", return_value=unfiltered_mock_dossier):
+        async def _read_team_dossier() -> dict:
+            res = await server.read_resource("wechat-core://dossier/team_work@chatroom")
+            return json.loads(res[0].content)
+
+        filtered = asyncio.run(_read_team_dossier())
+    assert [r["content"] for r in filtered["recalls"]] == ["visible team recall"]
+    assert [p["tid"] for p in filtered["moments"]] == [11]
+
+    # 3. wechat-mcp dossier CLI fails closed on bad privacy config & resolves snapshot-only config without WeChat
+    runner = CliRunner()
+    bad_cfg = tmp_path / "bad_privacy.json"
+    bad_cfg.write_text(json.dumps({"decrypted_dir": str(dec_dir), "excluded_contacts": [123]}), encoding="utf-8")
+    r_bad = runner.invoke(
+        main,
+        ["dossier", "wxid_alice", "--config", str(bad_cfg), "--db-dir", str(dec_dir), "--json"],
+    )
+    assert r_bad.exit_code != 0
+    assert "wxid_alice" not in r_bad.output
+
+    snap_cfg = tmp_path / "snapshot_only.json"
+    snap_cfg.write_text(
+        json.dumps(
+            {
+                "decrypted_dir": str(dec_dir),
+                "excluded_contacts": ["wxid_bob"],
+                "excluded_tags": ["medical"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with patch("wechat_mcp.config.discover_accounts", return_value=[]):
+        r_snap_hidden = runner.invoke(
+            main, ["dossier", "wxid_bob", "--config", str(snap_cfg), "--json"]
+        )
+        assert r_snap_hidden.exit_code == 0, r_snap_hidden.output
+        assert json.loads(r_snap_hidden.output)["found"] is False
+
+        r_snap_ok = runner.invoke(
+            main, ["dossier", "wxid_alice", "--config", str(snap_cfg), "--json"]
+        )
+        assert r_snap_ok.exit_code == 0, r_snap_ok.output
+        assert json.loads(r_snap_ok.output)["contact"]["username"] == "wxid_alice"
+
+    reader.shards.close()
+
+
