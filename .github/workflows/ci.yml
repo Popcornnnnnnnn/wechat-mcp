@@ -52,7 +52,7 @@ jobs:
         run: ruff check src tests
 
       - name: Run sanitization and license compliance checks
-        run: pytest -q tests/test_sanitization.py
+        run: pytest --noconftest -o addopts="" -q tests/test_sanitization.py
 
       - name: Build wheel and sdist
         run: |
