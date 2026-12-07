@@ -652,6 +652,90 @@ def test_recall_sanitizes_local_media_path_and_mcp_defaults_compact(tmp_path: Pa
     assert "TOPSECRET" not in res_default["recalls"][0]["content"]
 
 
+def test_r2_p1_recall_scrubs_excluded_quoted_reply_and_raw_media_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-B & P2-E: wechat_core_recalls scrubs excluded quoted replies in both compact/raw modes and list_recalls always strips local media_path."""
+    session = "room_recall_priv@chatroom"
+    msgs = [
+        {
+            "server_id": 3001,
+            "sender": "Alice PM",
+            "sender_wxid": "wxid_alice01",
+            "content": (
+                "<msg><appmsg><title>ok</title><type>57</type>"
+                "<refermsg><type>1</type><svrid>3000</svrid>"
+                "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+                "<content>Bob secret recall quote</content>"
+                "</refermsg></appmsg></msg>"
+            ),
+            "create_time": 100,
+            "type": 49,
+            "media_path": "/Users/mock/WeChat/recalled.jpg",
+        },
+        {
+            "server_id": 3002,
+            "sender": "Alice PM",
+            "sender_wxid": "wxid_alice01",
+            "content": (
+                "<msg><appmsg><title>ok2</title><type>57</type>"
+                "<refermsg><type>1</type><svrid>3000</svrid>"
+                "<fromusr>wxid_bob0002</fromusr>"
+                "<content>Anon Bob secret</content>"
+                "</refermsg></appmsg></msg>"
+            ),
+            "create_time": 101,
+            "type": 49,
+        },
+        {
+            "server_id": 3003,
+            "sender": "Alice PM",
+            "content": "Alice PM 撤回了一条消息",
+            "create_time": 105,
+            "type": 10000,
+        },
+    ]
+    reader = MockHistoryReader(messages={session: msgs})
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive.index_current_messages(session)
+    reader._messages[session] = [
+        {"server_id": 3004, "sender": "Alice PM", "content": "later", "create_time": 110, "type": 1}
+    ]
+    assert len(archive.scan(session)) == 2
+
+    raw_rows = archive.list_recalls(session=session, compact=False)
+    assert all(r["media_path"] is None for r in raw_rows)
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    server = create_mcp_server(reader=reader, recall_archive=archive)
+
+    compact_res = server.call_tool_sync(
+        "wechat_core_recalls", {"session": session, "refresh": False, "compact": True}
+    )
+    assert compact_res["total"] == 2
+    for r in compact_res["recalls"]:
+        assert "quoted" not in r
+        assert "[回复 已隐藏]" in r["content"]
+        assert "Bob secret recall quote" not in r["content"]
+        assert "Anon Bob secret" not in r["content"]
+        assert "Bob Eng" not in r["content"]
+        assert "wxid_bob0002" not in r["content"]
+        assert r["media_path"] is None
+
+    raw_res = server.call_tool_sync(
+        "wechat_core_recalls", {"session": session, "refresh": False, "compact": False}
+    )
+    assert raw_res["total"] == 2
+    for r in raw_res["recalls"]:
+        assert "<refermsg/>" in r["content"]
+        assert "Bob secret recall quote" not in r["content"]
+        assert "Anon Bob secret" not in r["content"]
+        assert "Bob Eng" not in r["content"]
+        assert "wxid_bob0002" not in r["content"]
+        assert r["media_path"] is None
+
+
+
 
 
 

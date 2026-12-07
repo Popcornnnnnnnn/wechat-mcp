@@ -1744,7 +1744,9 @@ def find_cmd(
                 search_kw["compact"] = True
             raw_chats = reader.search_messages(query, **search_kw)
             if not policy.is_empty:
-                chat_hits = policy.filter_messages(raw_chats, session_meta_map=meta_map)[:limit]
+                chat_hits = policy.filter_messages(
+                    raw_chats, session_meta_map=meta_map, query=query
+                )[:limit]
             else:
                 chat_hits = raw_chats[:limit]
 

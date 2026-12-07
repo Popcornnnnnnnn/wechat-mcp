@@ -3,7 +3,7 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
-[![FastMCP Tools](https://img.shields.io/badge/FastMCP-43%20Tools-success)](https://modelcontextprotocol.io/)
+[![FastMCP Tools](https://img.shields.io/badge/FastMCP-48%20Tools-success)](https://modelcontextprotocol.io/)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 [English](README.md) | **简体中文**
@@ -23,7 +23,7 @@
 ```mermaid
 flowchart LR
     DB["macOS 微信 4.x 分片库 (WCDB SQLCipher 4 + WAL)"] -->|"Mach VM / LLDB 取钥 + 只读快照"| DEC["纯 Python SQLCipher 4 + 多分片引擎"]
-    DEC -->|"TEMP VIEW UNION + zstd/zlib"| SERV["CLI · FastMCP (43 工具 + SSE) · REST (:8300)"]
+    DEC -->|"TEMP VIEW UNION + zstd/zlib"| SERV["CLI · FastMCP (48 工具 + SSE) · REST (:8300)"]
     DB -->|"kqueue vnode"| WATCH["EventJournal + 双信号防撤回归档"]
     WATCH --> SERV
 ```
@@ -32,11 +32,11 @@ flowchart LR
 
 - **纯 Python 解密**：内置 AES-256-CBC + PBKDF2-HMAC-SHA512，无需原生 C 扩展；三级 WAL 快照不锁死微信主进程。
 - **多分片查询与媒体解码**：跨分片 `ATTACH`/`TEMP VIEW` 联合查询、`Name2Id` 映射、WCDB zstd/zlib 解压、SILK v3 与 `OPUS_RAW_V1` → WAV 音频、XOR/V1/V2 DAT 图片与文档/表情解析。
-- **43 个 FastMCP 工具与 REST API**：33 个标准化核心工具（`wechat_core_*`，含 `wechat_core_timeline`、`wechat_core_import_zip`、`wechat_core_imported_search` 与 PII 脱敏）、10 个兼容别名、`wechat-core://events/{group}` 资源推送及 `:8300` HTTP 接口。
+- **48 个 FastMCP 工具与 REST API**：38 个标准化核心工具（`wechat_core_*`，含 `wechat_core_resolve_session`、`wechat_core_context`、`wechat_core_unread`、`wechat_core_dossier`、`wechat_core_favorites`、`wechat_core_timeline`、`wechat_core_import_zip`、`wechat_core_imported_search` 与 PII 脱敏）、10 个兼容别名、`wechat-core://events/{group}` 资源推送及 `:8300` HTTP 接口。
 - **免关 SIP 转发 ZIP 导入、交互式报表与私有导出**：支持微信 4.1.13+ 合并转发 ZIP 归档入库（`import-zip` / `wechat_core_import_zip`）、零外部依赖交互式 HTML 报表（`report daily|favorites|portrait|style`，支持 `EvidenceValidator` 引文核验）以及 `0600`/`0700` 私有导出（`export obsidian|html|csv|jsonl`），全链路执行 `PrivacyPolicy` 与 `--redact`。
 - **跨会话时间线、隐私隐藏名单与 Agent Skill**：内置 `timeline` CLI 与 `wechat_core_timeline` MCP 工具，全链路执行 `excluded_contacts` / `excluded_groups` / `excluded_tags`（`WECHAT_EXCLUDED_*`）与 `--redact` 敏感信息脱敏；支持免关 SIP 的 `--shadow-bootstrap`、BYOK 密钥探测/导入（`--discover-external` / `--import` / `--passphrase-hex`），并可通过 `npx skills add Popcornnnnnnnn/wechat-mcp` 安装 Agent Skill。
 - **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持聊天增量全文索引、Apple Vision 图片 OCR 与 Whisper/自定义本地语音转写索引（`index --chats --images --voice` / `find`）。
-- **原生 MCP 资源与提示词模板**：保持 43 工具精简 Schema 不变，新增 `wechat-core://dossier/{contact}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源、`wechat_core_search_all` 的 `include_index` 选项，以及 `pre_meeting_brief` 等 3 个提示词模板。
+- **原生 MCP 资源与提示词模板**：在保持 48 工具精简 Schema 的同时，提供 `wechat-core://dossier/{contact}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源、`wechat_core_search_all` 的 `include_index` 选项，以及 `pre_meeting_brief` 等 3 个提示词模板。
 - **双信号防撤回与链接摘要**：结合 `sysmsg` 与消息消失对比留存撤回内容，并提供群聊链接 4 阶段摘要管线。
 - **开源发送配套桥接**：受控外发（`send` / `reply` / `send-queue`）可搭配独立开源发送桥 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) 实现会话标题 OCR 校验与串行投递。
 
@@ -127,7 +127,7 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 
 ## 文档索引与协议
 
-- [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 43 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
+- [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 48 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
 - [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 `WECHAT_EXCLUDED_*`、`WECHAT_LIVE_SQLCIPHER`、Whisper/STT 与外发护栏）、客户端配置与 FAQ
 - Agent Skill 安装：`npx skills add Popcornnnnnnnn/wechat-mcp`（[SKILL.md](skills/wechat-mcp/SKILL.md)）
 - [自动回复与外发安全护栏](docs/REPLY.md) — 规则管线、`SendSafetyPolicy` 限流配额、熔断器与 `send-queue` 审批 CLI

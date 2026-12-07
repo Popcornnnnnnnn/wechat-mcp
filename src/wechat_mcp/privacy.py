@@ -32,6 +32,7 @@ _REFERMSG_FROM_RE = re.compile(
 _REFERMSG_DISP_RE = re.compile(
     r"<displayname>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</displayname>", re.DOTALL | re.IGNORECASE
 )
+_SESSION_SUMMARY_SPEAKER_RE = re.compile(r"^([^:\n：]{1,80})[:：]\s*")
 
 
 def _strip_quoted_reply_prefix(text: str, *, replacement: str = "[回复 已隐藏]") -> str:
@@ -306,10 +307,63 @@ class PrivacyPolicy:
             return any(name in groups_norm for name in candidate_names)
         return any(name in contacts_norm for name in candidate_names)
 
-    def filter_sessions(self, sessions: Iterable[Mapping[str, Any]]) -> List[Dict[str, Any]]:
-        """Filter session dictionaries, removing any excluded by this policy."""
+    def sanitize_session(
+        self,
+        sess: Mapping[str, Any],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+    ) -> Dict[str, Any]:
+        """Scrub excluded sender names and message previews from a visible session summary."""
+        out = dict(sess)
+        if self.is_empty:
+            return out
+        meta_lookup = session_meta_map or {}
+        name_index = (
+            _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
+        )
+        last_sender = str(out.get("last_msg_sender") or "").strip()
+        summary = str(out.get("summary") or "")
+        hide_preview = False
+        if last_sender and self._is_person_excluded(
+            last_sender, last_sender, meta_lookup, name_index
+        ):
+            hide_preview = True
+        if not hide_preview and summary:
+            m = _SESSION_SUMMARY_SPEAKER_RE.match(summary)
+            if m:
+                speaker = m.group(1).strip()
+                if speaker and self._is_person_excluded(
+                    speaker, speaker, meta_lookup, name_index
+                ):
+                    hide_preview = True
+        if hide_preview:
+            if summary:
+                out["summary"] = "[已隐藏]"
+            if last_sender:
+                out["last_msg_sender"] = ""
+        return out
+
+    def filter_sessions(
+        self,
+        sessions: Iterable[Mapping[str, Any]],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter session dictionaries, removing excluded ones and scrubbing preview leaks."""
+        if self.is_empty:
+            return [dict(sess) for sess in sessions]
+        sess_list = list(sessions)
+        if session_meta_map is not None:
+            meta_lookup = session_meta_map
+        else:
+            meta_lookup = {
+                str(s.get("username") or s.get("session_id") or s.get("session") or ""): s
+                for s in sess_list
+                if str(s.get("username") or s.get("session_id") or s.get("session") or "")
+            }
+        name_index = self.build_name_meta_index(meta_lookup)
         kept: List[Dict[str, Any]] = []
-        for sess in sessions:
+        for sess in sess_list:
             sid = str(sess.get("username") or sess.get("session_id") or sess.get("session") or "")
             display = str(sess.get("display_name") or "")
             remark = str(sess.get("remark") or "")
@@ -326,7 +380,11 @@ class PrivacyPolicy:
                 alias=alias,
                 is_group=is_grp if isinstance(is_grp, bool) else None,
             ):
-                kept.append(dict(sess))
+                kept.append(
+                    self.sanitize_session(
+                        sess, session_meta_map=meta_lookup, _name_index=name_index
+                    )
+                )
         return kept
 
     def build_name_meta_index(
@@ -399,6 +457,7 @@ class PrivacyPolicy:
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
         _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+        query: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Filter one message dictionary and redact nested quoted replies from excluded authors."""
         meta_lookup = session_meta_map or {}
@@ -411,6 +470,8 @@ class PrivacyPolicy:
             or msg.get("session_id")
             or msg.get("username")
             or msg.get("chat")
+            or msg.get("chatroom")
+            or msg.get("chatroom_id")
             or msg.get("table")
             or ""
         )
@@ -513,8 +574,21 @@ class PrivacyPolicy:
         if quote_redacted:
             if isinstance(out.get("content"), str) and "[回复" in out["content"]:
                 out["content"] = _strip_quoted_reply_prefix(out["content"])
-            if isinstance(out.get("snippet"), str) and "[回复" in out["snippet"]:
-                out["snippet"] = _strip_quoted_reply_prefix(out["snippet"])
+            q_str = query.strip() if isinstance(query, str) else ""
+            if q_str and q_str.casefold() not in str(out.get("content") or "").casefold():
+                return None
+            if "snippet" in out and isinstance(out.get("snippet"), str):
+                scrubbed_content = str(out.get("content") or "")
+                if q_str:
+                    from wechat_mcp.db.message_format import extract_match_snippet
+
+                    out["snippet"] = extract_match_snippet(scrubbed_content, q_str)
+                else:
+                    out["snippet"] = (
+                        scrubbed_content[:200] + "…"
+                        if len(scrubbed_content) > 200
+                        else scrubbed_content
+                    )
 
         return out
 
@@ -522,13 +596,15 @@ class PrivacyPolicy:
         self,
         messages: Iterable[Mapping[str, Any]],
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        query: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Filter message dictionaries using message fields and optional session_meta_map."""
         name_index = self.build_name_meta_index(session_meta_map)
         kept: List[Dict[str, Any]] = []
         for msg in messages:
             filtered = self.filter_message(
-                msg, session_meta_map=session_meta_map, _name_index=name_index
+                msg, session_meta_map=session_meta_map, _name_index=name_index, query=query
             )
             if filtered is not None:
                 kept.append(filtered)

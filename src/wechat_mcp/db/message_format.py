@@ -197,6 +197,7 @@ def _format_appmsg(
 
     # 1. Quoted reply (never expose raw fromusr wxid when displayname is absent)
     if app_type == 57 or refermsg is not None:
+        q_fromusr = _findtext_any(refermsg, "fromusr") if refermsg is not None else ""
         q_sender = _findtext_any(refermsg, "displayname") if refermsg is not None else ""
         q_raw = _findtext_any(refermsg, "content") if refermsg is not None else ""
         q_type = _optional_int(refermsg.findtext("type")) if refermsg is not None else None
@@ -226,6 +227,8 @@ def _format_appmsg(
             "server_id": q_svrid,
             "type": q_type,
         }
+        if q_fromusr:
+            quoted_meta["sender_wxid"] = q_fromusr
         return {
             "text": _truncate_text(text, max_chars),
             "kind": "quote_reply",

@@ -1084,4 +1084,329 @@ def test_p2_favorites_name_fallback_exclusion_and_total(
     reader.shards.close()
 
 
+def test_r2_p1_timeline_excludes_sender_and_scrubs_quoted_refermsg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-A: wechat_core_timeline hides excluded group senders and scrubs excluded <refermsg> blocks."""
+    from wechat_mcp.db.shards import md5_table
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    reader = _setup_multi_shard_db(tmp_path)
+    room_tbl = md5_table("room1@chatroom")
+    quoted_xml = (
+        "wxid_alice01:\n"
+        "<msg><appmsg><title>Timeline reply</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>103</svrid>"
+        "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+        "<content>Bob timeline secret quote</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+        db.execute(
+            f'INSERT INTO "{room_tbl}" VALUES(299, 299, 49, 299, 1, 2600, 2, "", ?, NULL, 0, 0);',
+            (quoted_xml,),
+        )
+        db.commit()
+    reader.refresh()
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    server = create_mcp_server(reader=reader)
+
+    tl = server.call_tool_sync("wechat_core_timeline", {"limit": 20})
+    assert all(
+        m.get("sender_wxid") != "wxid_bob0002" and m.get("sender") != "Bob Eng"
+        for m in tl["messages"]
+    )
+    m299 = next(m for m in tl["messages"] if m["server_id"] == 299)
+    assert "<refermsg/>" in m299["content"]
+    assert "Bob Eng" not in m299["content"]
+    assert "Bob timeline secret quote" not in m299["content"]
+    assert "wxid_bob0002" not in m299["content"]
+    assert "Timeline reply" in m299["content"]
+
+    tl_oracle = server.call_tool_sync(
+        "wechat_core_timeline",
+        {"query": "Bob timeline secret quote", "limit": 20},
+    )
+    assert tl_oracle["messages"] == []
+
+    reader.shards.close()
+
+
+def test_r2_p1_dossier_scrubs_quoted_dms_and_recalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-C & P2-E: wechat_core_dossier (json/markdown/resource) scrubs excluded quoted content and local media_path."""
+    import asyncio
+    import json
+
+    from wechat_mcp.db.shards import md5_table
+    from wechat_mcp.mcp.server import create_mcp_server
+    from wechat_mcp.watcher.recall import RecallArchive
+
+    reader = _setup_multi_shard_db(tmp_path)
+    alice_tbl = md5_table("wxid_alice01")
+    dm_xml = (
+        "<msg><appmsg><title>Alice DM reply</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>888</svrid>"
+        "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+        "<content>Bob dossier secret quote</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+        db.execute(
+            f'INSERT INTO "{alice_tbl}" VALUES(501, 501, 49, 501, 1, 2500, 2, "", ?, NULL, 0, 0);',
+            (dm_xml,),
+        )
+        db.commit()
+    reader.refresh()
+
+    class _RecallSeedReader:
+        def __init__(self) -> None:
+            self.msgs = [
+                {
+                    "server_id": 701,
+                    "sender": "Alice PM",
+                    "sender_wxid": "wxid_alice01",
+                    "content": (
+                        "<msg><appmsg><title>Withdrawn ok</title><type>57</type>"
+                        "<refermsg><type>1</type><svrid>700</svrid>"
+                        "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+                        "<content>Bob recall secret</content>"
+                        "</refermsg></appmsg></msg>"
+                    ),
+                    "create_time": 2510,
+                    "type": 49,
+                    "media_path": "/Users/mock/WeChat/secret.jpg",
+                }
+            ]
+
+        def get_messages(self, session: str, limit: int = 1000, offset: int = 0):
+            return {"messages": self.msgs, "count": len(self.msgs)}
+
+    seed_reader = _RecallSeedReader()
+    archive = RecallArchive(reader.db_dir, reader=seed_reader)
+    archive.index_current_messages("wxid_alice01")
+    seed_reader.msgs = [
+        {"server_id": 702, "sender": "Alice PM", "content": "new msg", "create_time": 2520, "type": 1}
+    ]
+    assert len(archive.scan("wxid_alice01")) == 1
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    server = create_mcp_server(reader=reader, recall_archive=archive)
+
+    res_json = server.call_tool_sync(
+        "wechat_core_dossier", {"contact": "wxid_alice01", "format": "json", "days": 0}
+    )
+    assert res_json["found"] is True
+    dm_joined = "\n".join(str(m.get("content") or "") for m in res_json["direct_messages"])
+    assert "Alice DM reply" in dm_joined
+    assert "Bob dossier secret quote" not in dm_joined
+    assert "Bob Eng" not in dm_joined
+    assert "wxid_bob0002" not in dm_joined
+    assert len(res_json["recalls"]) == 1
+    rec0 = res_json["recalls"][0]
+    assert rec0["media_path"] is None
+    assert "Withdrawn ok" in rec0["content"]
+    assert "Bob recall secret" not in rec0["content"]
+    assert "Bob Eng" not in rec0["content"]
+    assert "wxid_bob0002" not in rec0["content"]
+
+    res_md = server.call_tool_sync(
+        "wechat_core_dossier", {"contact": "wxid_alice01", "format": "markdown", "days": 0}
+    )
+    md_text = res_md["markdown"]
+    assert "Alice DM reply" in md_text
+    assert "Withdrawn ok" in md_text
+    assert "Bob dossier secret quote" not in md_text
+    assert "Bob recall secret" not in md_text
+    assert "Bob Eng" not in md_text
+
+    async def _read_res():
+        items = await server.read_resource("wechat-core://dossier/wxid_alice01")
+        return json.loads(items[0].content)
+
+    res_uri = asyncio.run(_read_res())
+    assert len(res_uri["recalls"]) == 1
+    assert res_uri["recalls"][0]["media_path"] is None
+    assert "Bob recall secret" not in res_uri["recalls"][0]["content"]
+    assert "Bob dossier secret quote" not in "\n".join(
+        str(m.get("content") or "") for m in res_uri["direct_messages"]
+    )
+
+    reader.shards.close()
+
+
+def test_r2_p1_compact_quote_no_displayname_and_snippet_truncate_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-D & P1-E: Quote without <displayname> and truncated long-quote search snippets never leak excluded content."""
+    from wechat_mcp.db.shards import md5_table
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    reader = _setup_multi_shard_db(tmp_path)
+    room_tbl = md5_table("room1@chatroom")
+    anon_quote_xml = (
+        "<msg><appmsg><title>Reply body</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>103</svrid>"
+        "<fromusr>wxid_bob0002</fromusr>"
+        "<content>Bob secret no displayname</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    long_body = "LONGSECRET_START " + ("Q" * 130) + " LONGSECRET_END"
+    long_quote_xml = (
+        "<msg><appmsg><title>After long quote NEEDLE_IN_BODY tail</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>105</svrid>"
+        "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+        f"<content>{long_body}</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+        db.execute(
+            f'INSERT INTO "{room_tbl}" VALUES(601, 601, 49, 601, 1, 2600, 2, "", ?, NULL, 0, 0);',
+            (anon_quote_xml,),
+        )
+        db.execute(
+            f'INSERT INTO "{room_tbl}" VALUES(602, 602, 49, 602, 1, 2610, 2, "", ?, NULL, 0, 0);',
+            (long_quote_xml,),
+        )
+        db.commit()
+    reader.refresh()
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    server = create_mcp_server(reader=reader)
+
+    def _assert_anon_clean(m: dict) -> None:
+        assert "quoted" not in m
+        assert "[回复 已隐藏]" in m["content"]
+        assert "Reply body" in m["content"]
+        assert "Bob secret no displayname" not in m["content"]
+        assert "wxid_bob0002" not in m["content"]
+
+    m_res = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "order": "desc", "limit": 5, "compact": True},
+    )
+    _assert_anon_clean(next(m for m in m_res["messages"] if m["server_id"] == 601))
+
+    c_res = server.call_tool_sync(
+        "wechat_core_context",
+        {"session": "room1@chatroom", "server_id": 601, "before": 0, "after": 0, "compact": True},
+    )
+    _assert_anon_clean(c_res["messages"][0])
+
+    u_res = server.call_tool_sync("wechat_core_unread", {"preview_messages": 5, "compact": True})
+    u_room = next(s for s in u_res["unread_sessions"] if s["username"] == "room1@chatroom")
+    _assert_anon_clean(next(m for m in u_room["recent_messages"] if m["server_id"] == 601))
+
+    for tool, extra in (
+        ("wechat_core_search", {"session": "room1@chatroom"}),
+        ("wechat_core_search_all", {}),
+    ):
+        r_anon = server.call_tool_sync(tool, {"query": "Reply body", "compact": True, **extra})
+        _assert_anon_clean(next(m for m in r_anon["results"] if m["server_id"] == 601))
+
+        r_needle = server.call_tool_sync(tool, {"query": "NEEDLE_IN_BODY", "compact": True, **extra})
+        hit = next(m for m in r_needle["results"] if m["server_id"] == 602)
+        assert "[回复 已隐藏]" in hit["content"]
+        assert "LONGSECRET_START" not in hit["content"]
+        assert "LONGSECRET_START" not in hit.get("snippet", "")
+        assert "LONGSECRET_END" not in hit.get("snippet", "")
+        assert "NEEDLE_IN_BODY" in hit.get("snippet", "")
+
+        # Oracle check: query appearing solely in excluded quote must return empty
+        r_oracle = server.call_tool_sync(tool, {"query": "LONGSECRET_START", "compact": True, **extra})
+        assert r_oracle["results"] == []
+
+    reader.shards.close()
+
+
+def test_r2_p2_search_minimal_filters_messages_total_and_session_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-A, P2-B, P2-C, P2-F: minimal reader filter/offset pagination, exact visible total, and session summary scrubbing."""
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    # 1. P2-A & P2-B: reader supports sender & compact, but NOT offset
+    class _MinimalSenderReader:
+        def search_messages(
+            self,
+            query: str,
+            limit: int = 20,
+            session: str = "",
+            sender: str | None = None,
+            compact: bool = False,
+        ):
+            rows = []
+            for i in range(1, 31):
+                s_name = "Alice PM" if i % 2 == 1 else "Bob Eng"
+                s_wxid = "wxid_alice01" if i % 2 == 1 else "wxid_bob0002"
+                if sender and sender.lower() not in s_name.lower():
+                    continue
+                rows.append(
+                    {
+                        "server_id": i,
+                        "session": session or "room_x@chatroom",
+                        "sender": s_name,
+                        "sender_wxid": s_wxid,
+                        "content": f"{query} #{i}",
+                        "timestamp": 1700 + i,
+                    }
+                )
+            return rows[:limit]
+
+        def list_chats(self, limit: int = 100, offset: int = 0):
+            return []
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    min_server = create_mcp_server(reader=_MinimalSenderReader())
+    p2 = min_server.call_tool_sync(
+        "wechat_core_search",
+        {
+            "query": "hello",
+            "session": "room_x@chatroom",
+            "sender": "Alice",
+            "cursor": "cursor_10",
+            "limit": 3,
+        },
+    )
+    assert len(p2["results"]) == 3
+    assert all(m["sender"] == "Alice PM" for m in p2["results"])
+    assert p2["results"][0]["server_id"] == 21
+    assert p2["has_more"] is True
+
+    # 2. P2-C & P2-F on real multi-shard DB
+    reader = _setup_multi_shard_db(tmp_path)
+    with sqlite3.connect(reader.session_db) as sdb:
+        sdb.execute(
+            "UPDATE SessionTable SET summary = ?, last_msg_sender = ? WHERE username = ?;",
+            ("Bob Eng: Bob secret preview", "wxid_bob0002", "room1@chatroom"),
+        )
+        sdb.commit()
+    reader.refresh()
+
+    server = create_mcp_server(reader=reader)
+    msg_res = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "limit": 2, "latest": True},
+    )
+    assert len(msg_res["messages"]) == 2
+    assert msg_res["total"] == 4
+    assert msg_res["has_more"] is True
+    assert "total_is_exact" not in msg_res
+
+    sess_res = server.call_tool_sync("wechat_core_sessions", {"limit": 10})
+    room_sess = next(s for s in sess_res["sessions"] if s["username"] == "room1@chatroom")
+    assert room_sess["summary"] == "[已隐藏]"
+    assert room_sess["last_msg_sender"] == ""
+
+    unread_res = server.call_tool_sync("wechat_core_unread", {"preview_messages": 2})
+    room_unread = next(s for s in unread_res["unread_sessions"] if s["username"] == "room1@chatroom")
+    assert room_unread["summary"] == "[已隐藏]"
+    assert room_unread["last_msg_sender"] == ""
+
+    reader.shards.close()
+
+
+
 

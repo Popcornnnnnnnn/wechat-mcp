@@ -16,6 +16,7 @@
 """FastMCP server registering exactly 48 tools (38 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -635,27 +636,168 @@ def create_mcp_server(
         sender: Optional[str] = None,
         compact: bool = False,
     ) -> tuple[List[Dict[str, Any]], bool]:
-        """Call reader.search_messages with Phase-A kwargs and minimal-mock fallback."""
-        kw: Dict[str, Any] = {"limit": limit, "offset": offset}
+        """Call reader.search_messages with supported Phase-A kwargs while preserving filters."""
+        full_kw: Dict[str, Any] = {"limit": limit, "offset": offset}
         if session is not None:
-            kw["session"] = session
+            full_kw["session"] = session
         if since_time is not None:
-            kw["since_time"] = since_time
+            full_kw["since_time"] = since_time
         if until_time is not None:
-            kw["until_time"] = until_time
+            full_kw["until_time"] = until_time
         if type_ is not None:
-            kw["type_"] = type_
+            full_kw["type_"] = type_
         if sender is not None:
-            kw["sender"] = sender
+            full_kw["sender"] = sender
         if compact:
-            kw["compact"] = True
+            full_kw["compact"] = True
+
+        supports_offset = False
+        call_kw: Dict[str, Any] = full_kw
         try:
-            return list(reader.search_messages(q_str, **kw)), True
+            sig = inspect.signature(reader.search_messages)
+            params = sig.parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_var_kw:
+                supports_offset = True
+                call_kw = full_kw
+            else:
+                supports_offset = "offset" in params
+                call_kw = {k: v for k, v in full_kw.items() if k in params}
+        except (TypeError, ValueError):
+            supports_offset = True
+            call_kw = full_kw
+
+        try:
+            return list(reader.search_messages(q_str, **call_kw)), supports_offset
         except TypeError:
             base_kw: Dict[str, Any] = {"limit": limit}
             if session is not None:
                 base_kw["session"] = session
             return list(reader.search_messages(q_str, **base_kw)), False
+
+    def _run_privacy_filtered_search(
+        q_str: str,
+        *,
+        eff_limit: int,
+        parsed_offset: int,
+        policy: PrivacyPolicy,
+        meta_map: Mapping[str, Mapping[str, Any]],
+        name_index: Mapping[str, List[Mapping[str, Any]]],
+        session: Optional[str] = None,
+        since_time: Optional[int] = None,
+        until_time: Optional[int] = None,
+        type_: Optional[int] = None,
+        sender: Optional[str] = None,
+        compact: bool = False,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """Run privacy-aware paginated search, handling readers without offset support."""
+        probe_limit = (
+            min(1000, max((parsed_offset + eff_limit) * 4, 250))
+            if parsed_offset == 0
+            else min(1000, max((parsed_offset + eff_limit) * 2, 200))
+        )
+        first_raw, supports_offset = _search_reader(
+            q_str,
+            limit=probe_limit,
+            offset=parsed_offset,
+            session=session,
+            since_time=since_time,
+            until_time=until_time,
+            type_=type_,
+            sender=sender,
+            compact=compact,
+        )
+        if not supports_offset:
+            raw_res = first_raw
+            filtered_all = [
+                fm
+                for fm in (
+                    policy.filter_message(
+                        m,
+                        session_meta_map=meta_map,
+                        _name_index=name_index,
+                        query=q_str,
+                    )
+                    for m in raw_res
+                )
+                if fm is not None
+            ]
+            need_count = parsed_offset + eff_limit
+            if (
+                len(filtered_all) <= need_count
+                and len(raw_res) == probe_limit
+                and probe_limit < 1000
+            ):
+                raw_res, _ = _search_reader(
+                    q_str,
+                    limit=1000,
+                    offset=0,
+                    session=session,
+                    since_time=since_time,
+                    until_time=until_time,
+                    type_=type_,
+                    sender=sender,
+                    compact=compact,
+                )
+                filtered_all = [
+                    fm
+                    for fm in (
+                        policy.filter_message(
+                            m,
+                            session_meta_map=meta_map,
+                            _name_index=name_index,
+                            query=q_str,
+                        )
+                        for m in raw_res
+                    )
+                    if fm is not None
+                ]
+                has_more_uncapped = len(raw_res) == 1000
+            else:
+                has_more_uncapped = len(raw_res) == probe_limit and probe_limit == 1000
+            page = filtered_all[parsed_offset : parsed_offset + eff_limit]
+            return page, (len(filtered_all) > need_count or has_more_uncapped)
+
+        if parsed_offset == 0:
+            kept_first = [
+                fm
+                for fm in (
+                    policy.filter_message(
+                        m,
+                        session_meta_map=meta_map,
+                        _name_index=name_index,
+                        query=q_str,
+                    )
+                    for m in first_raw
+                )
+                if fm is not None
+            ]
+            if len(kept_first) > eff_limit or len(first_raw) < probe_limit:
+                return kept_first[:eff_limit], len(kept_first) > eff_limit
+
+        return _filter_transform_paged_items(
+            lambda lim, off: _search_reader(
+                q_str,
+                limit=lim,
+                offset=off,
+                session=session,
+                since_time=since_time,
+                until_time=until_time,
+                type_=type_,
+                sender=sender,
+                compact=compact,
+            )[0],
+            lambda msg: policy.filter_message(
+                msg,
+                session_meta_map=meta_map,
+                _name_index=name_index,
+                query=q_str,
+            ),
+            limit=eff_limit,
+            offset=parsed_offset,
+        )
 
     # -----------------------------------------------------------------------
     # 38 Core Tools
@@ -779,18 +921,27 @@ def create_mcp_server(
                 sessions = raw_sessions[:eff_limit]
             else:
                 meta_map = _build_session_meta_map()
-                sessions, has_more = _filter_paged_items(
+                name_index = policy.build_name_meta_index(meta_map)
+                sessions, has_more = _filter_transform_paged_items(
                     lambda lim, off: reader.list_chats(limit=lim, offset=off, **filter_kw),
-                    lambda sess: not _is_session_excluded(
-                        policy,
-                        str(sess.get("username") or ""),
-                        meta_map,
-                        extra_display=str(sess.get("display_name") or ""),
-                        extra_remark=str(sess.get("remark") or ""),
-                        extra_nick=str(sess.get("nick_name") or ""),
-                        extra_alias=str(sess.get("alias") or ""),
-                        extra_tags=sess.get("tags"),
-                        is_group=sess.get("is_group") if isinstance(sess.get("is_group"), bool) else None,
+                    lambda sess: (
+                        policy.sanitize_session(
+                            sess, session_meta_map=meta_map, _name_index=name_index
+                        )
+                        if not _is_session_excluded(
+                            policy,
+                            str(sess.get("username") or ""),
+                            meta_map,
+                            extra_display=str(sess.get("display_name") or ""),
+                            extra_remark=str(sess.get("remark") or ""),
+                            extra_nick=str(sess.get("nick_name") or ""),
+                            extra_alias=str(sess.get("alias") or ""),
+                            extra_tags=sess.get("tags"),
+                            is_group=sess.get("is_group")
+                            if isinstance(sess.get("is_group"), bool)
+                            else None,
+                        )
+                        else None
                     ),
                     limit=eff_limit,
                     offset=eff_offset,
@@ -1102,6 +1253,7 @@ def create_mcp_server(
             if sender is not None:
                 base_kwargs["sender"] = sender
 
+            total_is_exact = True
             if policy.is_empty:
                 res = reader.get_messages(
                     session, limit=eff_limit, offset=parsed_offset, **base_kwargs
@@ -1120,7 +1272,7 @@ def create_mcp_server(
             else:
                 name_index = policy.build_name_meta_index(meta_map)
                 if latest:
-                    fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 50))
+                    fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 100, 200))
                     res = reader.get_messages(
                         session, limit=fetch_lim, offset=0, **base_kwargs
                     )
@@ -1141,7 +1293,8 @@ def create_mcp_server(
                     )
                     has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
                     next_cursor = None
-                    visible_total = len(messages)
+                    visible_total = len(filtered)
+                    total_is_exact = raw_total <= len(raw_messages)
                 else:
                     def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
                         page_res = reader.get_messages(
@@ -1158,6 +1311,7 @@ def create_mcp_server(
                         offset=parsed_offset,
                     )
                     visible_total = parsed_offset + len(messages)
+                    total_is_exact = not has_more
                     next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
 
             messages, truncated, omitted_count = _apply_max_chars_budget(
@@ -1176,6 +1330,8 @@ def create_mcp_server(
                 "next_cursor": next_cursor,
                 "freshness": int(time.time()),
             }
+            if not total_is_exact:
+                payload["total_is_exact"] = False
             if truncated:
                 payload["truncated"] = True
                 payload["omitted_count"] = omitted_count
@@ -1289,23 +1445,32 @@ def create_mcp_server(
                 chats = raw_chats[:eff_limit]
             else:
                 meta_map = _build_session_meta_map()
-                chats, has_more = _filter_paged_items(
+                name_index = policy.build_name_meta_index(meta_map)
+                chats, has_more = _filter_transform_paged_items(
                     lambda lim, off: reader.list_chats(
                         limit=lim,
                         offset=off,
                         unread_only=True,
                         is_group=group_filter,
                     ),
-                    lambda sess: not _is_session_excluded(
-                        policy,
-                        str(sess.get("username") or ""),
-                        meta_map,
-                        extra_display=str(sess.get("display_name") or ""),
-                        extra_remark=str(sess.get("remark") or ""),
-                        extra_nick=str(sess.get("nick_name") or ""),
-                        extra_alias=str(sess.get("alias") or ""),
-                        extra_tags=sess.get("tags"),
-                        is_group=sess.get("is_group") if isinstance(sess.get("is_group"), bool) else None,
+                    lambda sess: (
+                        policy.sanitize_session(
+                            sess, session_meta_map=meta_map, _name_index=name_index
+                        )
+                        if not _is_session_excluded(
+                            policy,
+                            str(sess.get("username") or ""),
+                            meta_map,
+                            extra_display=str(sess.get("display_name") or ""),
+                            extra_remark=str(sess.get("remark") or ""),
+                            extra_nick=str(sess.get("nick_name") or ""),
+                            extra_alias=str(sess.get("alias") or ""),
+                            extra_tags=sess.get("tags"),
+                            is_group=sess.get("is_group")
+                            if isinstance(sess.get("is_group"), bool)
+                            else None,
+                        )
+                        else None
                     ),
                     limit=eff_limit,
                     offset=0,
@@ -1586,9 +1751,18 @@ def create_mcp_server(
                 if policy.is_empty:
                     recalls_list = _fetch_recalls(limit, offset)
                 else:
-                    recalls_list, _ = _filter_paged_items(
+                    name_index = policy.build_name_meta_index(meta_map)
+
+                    def _transform_recall(rec: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+                        if not _is_recall_visible(policy, rec, meta_map):
+                            return None
+                        return policy.filter_message(
+                            rec, session_meta_map=meta_map, _name_index=name_index
+                        )
+
+                    recalls_list, _ = _filter_transform_paged_items(
                         _fetch_recalls,
-                        lambda rec: _is_recall_visible(policy, rec, meta_map),
+                        _transform_recall,
                         limit=limit,
                         offset=offset,
                     )
@@ -1682,30 +1856,37 @@ def create_mcp_server(
                         excl_payload["messages"] = []
                     return excl_payload
 
-                def _fetch_session_search(lim: int, off: int) -> List[Dict[str, Any]]:
-                    batch, supported = _search_reader(
-                        query,
-                        limit=lim,
-                        offset=off,
-                        session=session,
-                        since_time=since_val,
-                        until_time=until,
-                        type_=type_,
-                        sender=sender,
-                        compact=compact,
-                    )
-                    if not supported and off > 0:
-                        return []
-                    return batch
-
                 name_index = policy.build_name_meta_index(meta_map)
-                res, has_more = _filter_transform_paged_items(
-                    _fetch_session_search,
-                    lambda msg: policy.filter_message(
-                        msg, session_meta_map=meta_map, _name_index=name_index
-                    ),
-                    limit=eff_limit,
-                    offset=parsed_offset,
+                if sender and policy._is_person_excluded("", sender, meta_map, name_index):
+                    excl_payload = {
+                        "schema": "wechat.core.v1",
+                        "session": session,
+                        "query": query,
+                        "results": [],
+                        "matches": 0,
+                        "offset": parsed_offset,
+                        "has_more": False,
+                        "next_cursor": None,
+                        "excluded": True,
+                        "freshness": int(time.time()),
+                    }
+                    if not compact:
+                        excl_payload["messages"] = []
+                    return excl_payload
+
+                res, has_more = _run_privacy_filtered_search(
+                    query,
+                    eff_limit=eff_limit,
+                    parsed_offset=parsed_offset,
+                    policy=policy,
+                    meta_map=meta_map,
+                    name_index=name_index,
+                    session=session,
+                    since_time=since_val,
+                    until_time=until,
+                    type_=type_,
+                    sender=sender,
+                    compact=compact,
                 )
             else:
                 fetch_lim = min(1000, eff_limit + 1)
@@ -1828,82 +2009,23 @@ def create_mcp_server(
             else:
                 meta_map = _build_session_meta_map()
                 name_index = policy.build_name_meta_index(meta_map)
-                offset_supported_flag = {"val": None}
-
-                def _fetch_all_search(lim: int, off: int) -> List[Dict[str, Any]]:
-                    batch, supported = _search_reader(
+                if sender and policy._is_person_excluded("", sender, meta_map, name_index):
+                    res, has_more = [], False
+                else:
+                    res, has_more = _run_privacy_filtered_search(
                         query,
-                        limit=lim,
-                        offset=off,
+                        eff_limit=eff_limit,
+                        parsed_offset=parsed_offset,
+                        policy=policy,
+                        meta_map=meta_map,
+                        name_index=name_index,
+                        session=None,
                         since_time=since_val,
                         until_time=until,
                         type_=type_,
                         sender=sender,
                         compact=compact,
                     )
-                    offset_supported_flag["val"] = supported
-                    if not supported:
-                        return []
-                    return batch
-
-                # Probe page 0 first via helper so minimal mocks without offset kwarg still get full 2-step retry.
-                probe_limit = min(1000, max(eff_limit * 4, 250)) if parsed_offset == 0 else min(1000, max(eff_limit * 2, 200))
-                first_raw, supports_offset = _search_reader(
-                    query,
-                    limit=probe_limit,
-                    offset=parsed_offset,
-                    since_time=since_val,
-                    until_time=until,
-                    type_=type_,
-                    sender=sender,
-                    compact=compact,
-                )
-                if not supports_offset:
-                    fetch_limit = min(1000, max(eff_limit * 4, 200))
-                    raw_res, _ = _search_reader(query, limit=fetch_limit)
-                    filtered_all = policy.filter_messages(raw_res, session_meta_map=meta_map)
-                    need_count = parsed_offset + eff_limit
-                    if (
-                        len(filtered_all) < need_count
-                        and len(raw_res) == fetch_limit
-                        and fetch_limit < 1000
-                    ):
-                        fetch_limit = 1000
-                        raw_res, _ = _search_reader(query, limit=fetch_limit)
-                        filtered_all = policy.filter_messages(raw_res, session_meta_map=meta_map)
-                    res = filtered_all[parsed_offset : parsed_offset + eff_limit]
-                    has_more = len(filtered_all) > parsed_offset + eff_limit or len(raw_res) == fetch_limit
-                else:
-                    if parsed_offset == 0:
-                        kept_first = [
-                            fm
-                            for fm in (
-                                policy.filter_message(m, session_meta_map=meta_map, _name_index=name_index)
-                                for m in first_raw
-                            )
-                            if fm is not None
-                        ]
-                        if len(kept_first) > eff_limit or len(first_raw) < probe_limit:
-                            res = kept_first[:eff_limit]
-                            has_more = len(kept_first) > eff_limit
-                        else:
-                            res, has_more = _filter_transform_paged_items(
-                                _fetch_all_search,
-                                lambda msg: policy.filter_message(
-                                    msg, session_meta_map=meta_map, _name_index=name_index
-                                ),
-                                limit=eff_limit,
-                                offset=0,
-                            )
-                    else:
-                        res, has_more = _filter_transform_paged_items(
-                            _fetch_all_search,
-                            lambda msg: policy.filter_message(
-                                msg, session_meta_map=meta_map, _name_index=name_index
-                            ),
-                            limit=eff_limit,
-                            offset=parsed_offset,
-                        )
                 scanned = len(res)
 
             payload: Dict[str, Any] = {
@@ -3017,6 +3139,19 @@ def create_mcp_server(
             return {"schema": "wechat.core.v1", "found": False, "excluded": True}
 
         out = dict(built)
+        name_index = policy.build_name_meta_index(meta_map)
+        if isinstance(out.get("direct_messages"), list):
+            out["direct_messages"] = [
+                filtered_dm
+                for filtered_dm in (
+                    policy.filter_message(
+                        dm, session_meta_map=meta_map, _name_index=name_index
+                    )
+                    for dm in out["direct_messages"]
+                    if isinstance(dm, Mapping)
+                )
+                if filtered_dm is not None
+            ]
         if isinstance(out.get("candidates"), list):
             out["candidates"] = [
                 cand
@@ -3064,11 +3199,19 @@ def create_mcp_server(
                 if isinstance(post, Mapping) and not _is_moment_author_excluded(policy, post, meta_map)
             ]
         if isinstance(out.get("recalls"), list):
-            out["recalls"] = [
-                rec
-                for rec in out["recalls"]
-                if not isinstance(rec, Mapping) or _is_recall_visible(policy, rec, meta_map)
-            ]
+            filtered_recalls: List[Any] = []
+            for rec in out["recalls"]:
+                if not isinstance(rec, Mapping):
+                    filtered_recalls.append(rec)
+                    continue
+                if not _is_recall_visible(policy, rec, meta_map):
+                    continue
+                cleaned_rec = policy.filter_message(
+                    rec, session_meta_map=meta_map, _name_index=name_index
+                )
+                if cleaned_rec is not None:
+                    filtered_recalls.append(cleaned_rec)
+            out["recalls"] = filtered_recalls
         return out
 
     @server.resource(
