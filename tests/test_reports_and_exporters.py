@@ -1,0 +1,542 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Unit tests for deterministic evidence verification, HTML reports, style distillation, and exporters."""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+import re
+import stat
+
+from wechat_mcp.reports import (
+    EvidenceValidator,
+    compute_portrait_metrics,
+    export_jsonl,
+    export_obsidian_markdown,
+    export_offline_html_transcript,
+    export_safe_csv,
+    extract_style_profile,
+    render_daily_digest_html,
+    render_favorites_html,
+    render_portrait_html,
+)
+from wechat_mcp.reports.html_reports import _safe_url
+
+
+def _sample_messages() -> list[dict]:
+    return [
+        {
+            "session": "wxid_alice",
+            "local_id": 1,
+            "server_id": 1001,
+            "create_time": 1710000000,
+            "sender": "Alice",
+            "sender_wxid": "wxid_alice",
+            "is_sender": False,
+            "type": 1,
+            "content": "Let's freeze the release\n  at 5pm UTC on Friday.",
+        },
+        {
+            "session": "wxid_alice",
+            "local_id": 2,
+            "server_id": 1002,
+            "create_time": 1710000120,
+            "sender": "Me",
+            "sender_wxid": "wxid_self",
+            "is_sender": True,
+            "type": 1,
+            "content": "Confirmed, I will tag v0.3.0 after QA passes.",
+        },
+        {
+            "session": "wxid_bob",
+            "local_id": 1,
+            "server_id": 2001,
+            "create_time": 1710000300,
+            "sender": "Bob",
+            "sender_wxid": "wxid_bob",
+            "is_sender": False,
+            "type": 1,
+            "content": "Database migration benchmark finished in 42ms.",
+        },
+    ]
+
+
+def test_evidence_validator_passes_valid_citations_and_indexes_all_id_forms():
+    msgs = _sample_messages()
+    validator = EvidenceValidator(msgs)
+
+    claims = [
+        {
+            "claim": "Alice proposed a Friday 5pm UTC release freeze.",
+            "citations": [
+                {
+                    "msg_id": "1001",  # server_id
+                    "speaker": "Alice",
+                    "quote": "freeze the release at 5pm UTC on Friday.",  # whitespace normalized
+                }
+            ],
+        },
+        {
+            "claim": "Owner will tag v0.3.0 after QA.",
+            "citations": [
+                {
+                    "msg_id": "wxid_alice:2",  # composite session:local_id
+                    "speaker": "self",  # matches is_sender=True
+                    "quote": "tag v0.3.0 after QA passes",
+                }
+            ],
+        },
+        {
+            "claim": "Bob reported 42ms migration benchmark.",
+            "citations": [
+                {
+                    "msg_id": "wxid_bob:1",
+                    "speaker": "wxid_bob",
+                    "quote": "finished in 42ms.",
+                }
+            ],
+        },
+    ]
+
+    res = validator.validate_claims(claims)
+    assert res["valid"] is True
+    assert res["pass_rate"] == 1.0
+    assert len(res["verified_claims"]) == 3
+    assert res["rejected_claims"] == []
+    assert res["rejected_citations"] == []
+
+    # Local ID lookup also works when disambiguated
+    res_local = validator.validate_claims(
+        [
+            {
+                "claim": "Owner confirmed QA gating.",
+                "citations": [{"msg_id": 2, "speaker": "Me", "quote": "Confirmed"}],
+            }
+        ]
+    )
+    assert res_local["valid"] is True
+
+
+def test_evidence_validator_catches_fabricated_altered_and_misattributed_claims():
+    validator = EvidenceValidator(_sample_messages())
+
+    claims = [
+        {
+            "claim": "Fabricated message ID",
+            "citations": [{"msg_id": "999999", "speaker": "Alice", "quote": "freeze"}],
+        },
+        {
+            "claim": "Altered verbatim quote",
+            "citations": [
+                {
+                    "msg_id": "1001",
+                    "speaker": "Alice",
+                    "quote": "freeze the release at 6pm UTC on Friday",
+                }
+            ],
+        },
+        {
+            "claim": "Wrong speaker attribution (Alice's words attributed to Me)",
+            "citations": [
+                {
+                    "msg_id": "1001",
+                    "speaker": "Me",
+                    "quote": "freeze the release",
+                }
+            ],
+        },
+        {
+            "claim": "Wrong speaker attribution (Me's words attributed to Alice)",
+            "citations": [
+                {
+                    "msg_id": "1002",
+                    "speaker": "Alice",
+                    "quote": "tag v0.3.0",
+                }
+            ],
+        },
+        {
+            "claim": "Empty quote attack",
+            "citations": [{"msg_id": "1001", "speaker": "Alice", "quote": "   "}],
+        },
+        {
+            "claim": "Partially valid claim keeps only valid citation",
+            "citations": [
+                {"msg_id": "1001", "speaker": "Alice", "quote": "freeze the release"},
+                {"msg_id": "999999", "speaker": "Alice", "quote": "fake"},
+            ],
+        },
+        {
+            "claim": "Uncited claim rejected",
+            "citations": [],
+        },
+    ]
+
+    res = validator.validate_claims(claims)
+    assert res["valid"] is False
+    assert len(res["verified_claims"]) == 1
+    assert len(res["rejected_claims"]) == 6
+    assert len(res["rejected_citations"]) == 6
+
+    reasons = {rc["reason"] for rc in res["rejected_citations"]}
+    assert "msg_id_not_found" in reasons
+    assert "quote_mismatch" in reasons
+    assert "speaker_mismatch" in reasons
+    assert "empty_quote" in reasons
+
+    filtered = validator.filter_verified_claims(claims)
+    assert len(filtered) == 1
+    assert filtered[0]["claim"] == "Partially valid claim keeps only valid citation"
+    assert len(filtered[0]["citations"]) == 1
+    assert filtered[0]["citations"][0]["msg_id"] == "1001"
+
+
+def test_safe_url_and_xss_escaping_across_all_html_generators(tmp_path: Path):
+    assert _safe_url("https://example.com/path?a=1") == "https://example.com/path?a=1"
+    assert _safe_url("http://example.com") == "http://example.com"
+    assert _safe_url("javascript:alert(1)") == ""
+    assert _safe_url("  JaVaScRiPt:alert(1)") == ""
+    assert _safe_url("java\nscript:alert(1)") == ""
+    assert _safe_url("data:text/html,<script>alert(1)</script>") == ""
+    assert _safe_url("vbscript:msgbox(1)") == ""
+
+    xss_payload = "<script>alert(1)</script> & </script>"
+    js_url = "javascript:alert(1)"
+
+    digest_html = render_daily_digest_html(
+        {
+            "title": f"Digest {xss_payload}",
+            "date": "2026-12-07",
+            "summary": xss_payload,
+            "hourly_counts": [1, 0, 3] + [0] * 21,
+            "open_loops": [
+                {
+                    "speaker": f"Alice {xss_payload}",
+                    "chat_name": "Team Room",
+                    "session": "group1@chatroom",
+                    "text": xss_payload,
+                    "msg_id": "101",
+                }
+            ],
+            "sessions": [
+                {
+                    "display_name": f"Alice {xss_payload}",
+                    "username": "wxid_alice",
+                    "message_count": 5,
+                    "summary": xss_payload,
+                    "url": js_url,
+                    "citations": [
+                        {"msg_id": "101", "speaker": "Alice", "quote": xss_payload}
+                    ],
+                },
+                {
+                    "display_name": "Release Group",
+                    "username": "group1@chatroom",
+                    "is_group": True,
+                    "message_count": 12,
+                    "summary": "Safe link check",
+                    "url": "https://example.com/notes",
+                },
+            ],
+        }
+    )
+
+    fav_html = render_favorites_html(
+        [
+            {
+                "local_id": 1,
+                "type_name": "link",
+                "title": f"Fav {xss_payload}",
+                "description": xss_payload,
+                "url": js_url,
+                "source": "WeChat",
+                "tags": ["security", xss_payload],
+                "from_name": f"Alice {xss_payload}",
+                "update_time": 1710000100,
+                "starred": True,
+            },
+            {
+                "local_id": 2,
+                "type_name": "note",
+                "title": "Safe Link",
+                "url": "https://example.com/doc",
+                "tags": ["notes"],
+                "update_time": 1712600100,
+            },
+        ],
+        title=f"Favorites {xss_payload}",
+    )
+
+    portrait_html = render_portrait_html(
+        f"Alice {xss_payload}",
+        [
+            {
+                "local_id": 1,
+                "server_id": 1,
+                "create_time": 1710000000,
+                "sender": f"Alice {xss_payload}",
+                "is_sender": False,
+                "type": 1,
+                "content": xss_payload,
+            },
+            {
+                "local_id": 2,
+                "server_id": 2,
+                "create_time": 1710000060,
+                "sender": "Me",
+                "is_sender": True,
+                "type": 1,
+                "content": "Safe reply",
+            },
+        ],
+    )
+
+    transcript_path = export_offline_html_transcript(
+        f"Chat {xss_payload}",
+        [
+            {
+                "local_id": 1,
+                "server_id": 501,
+                "create_time": 1710000000,
+                "sender": f"Alice {xss_payload}",
+                "is_sender": False,
+                "content": xss_payload,
+                "merged_messages": [
+                    {"sender": "Bob", "time": "10:00", "content": xss_payload}
+                ],
+            }
+        ],
+        tmp_path / "transcript.html",
+        audio_map={"501": "audio/voice1.wav"},
+    )
+    transcript_html = transcript_path.read_text(encoding="utf-8")
+
+    for doc in (digest_html, fav_html, portrait_html, transcript_html):
+        assert "<script>alert(1)</script>" not in doc
+        assert "javascript:alert(1)" not in doc
+        assert 'href="javascript:' not in doc.lower()
+        assert "<\\/" in doc  # JSON </script> breakout escaped
+        # Exactly 2 closing script tags (our JSON data block + inline interactive JS)
+        assert len(re.findall(r"</script>", doc, flags=re.IGNORECASE)) == 2
+        # Zero external CDN links or scripts
+        assert not re.search(r"<(?:script|link)\b[^>]+(?:src|href)=[\"']https?://", doc, re.IGNORECASE)
+        assert "theme-toggle" in doc
+        assert "search-input" in doc
+
+    assert "<svg" in digest_html
+    assert "data-filter-val=\"group\"" in digest_html
+    assert "data-filter-val=\"dm\"" in digest_html
+    assert "<svg" in fav_html
+    assert "data-filter-group=\"tag\"" in fav_html
+    assert "<svg" in portrait_html
+    assert "audio/voice1.wav" in transcript_html
+    assert "<details class=\"merged-forward\">" in transcript_html
+
+
+def test_portrait_metrics_and_style_profile():
+    # Session 1: Alice initiates at t=0; Me replies +60s; Alice replies +180s
+    # Session 2 (>6h gap = 25200s): Me initiates at t=25380; Alice replies +300s; Me replies +120s
+    base = 1710000000
+    msgs = [
+        {"local_id": 1, "create_time": base, "sender": "Alice", "is_sender": False, "type": 1, "content": "Hey, free today?"},
+        {"local_id": 2, "create_time": base + 60, "sender": "Me", "is_sender": True, "type": 1, "content": "Yep! What's up?"},
+        {"local_id": 3, "create_time": base + 180, "sender": "Alice", "is_sender": False, "type": 1, "content": "Reviewing PR #42."},
+        {"local_id": 4, "create_time": base + 180 + 25200, "sender": "Me", "is_sender": True, "type": 1, "content": "Morning! Did PR #42 merge? Call +86 13800138000 or mail ops@example.com"},
+        {"local_id": 5, "create_time": base + 180 + 25200 + 300, "sender": "Alice", "is_sender": False, "type": 1, "content": "Yes, merged!"},
+        {"local_id": 6, "create_time": base + 180 + 25200 + 420, "sender": "Me", "is_sender": True, "type": 1, "content": "Awesome [旺柴]"},
+    ]
+
+    metrics = compute_portrait_metrics("Alice", msgs, self_label="Me")
+    assert metrics["total_messages"] == 6
+    assert metrics["self_count"] == 3
+    assert metrics["contact_count"] == 3
+    assert metrics["total_sessions"] == 2
+    assert metrics["self_initiations"] == 1
+    assert metrics["contact_initiations"] == 1
+    assert metrics["self_initiator_ratio"] == 0.5
+    # Me reply latencies: 60s and 120s -> median 90s
+    assert metrics["self_median_reply_seconds"] == 90.0
+    # Alice reply latencies: 120s and 300s -> median 210s
+    assert metrics["contact_median_reply_seconds"] == 210.0
+    assert len(metrics["heatmap_7x24"]) == 7
+    assert all(len(row) == 24 for row in metrics["heatmap_7x24"])
+
+    # Style distillation for Me
+    style = extract_style_profile(msgs, owner_aliases=["Me"], max_exemplars=2, redact_pii=True)
+    assert style["message_count"] == 3
+    assert style["length_stats"]["min_chars"] > 0
+    assert style["cadence"]["question_ratio"] > 0.5
+    assert style["cadence"]["emoji_ratio"] > 0.0
+    assert len(style["exemplars"]) <= 2
+    joined_ex = " ".join(e["text"] for e in style["exemplars"])
+    assert "13800138000" not in joined_ex
+    assert "ops@example.com" not in joined_ex
+    assert "summary" in style["style_prompt"]
+    assert isinstance(style["style_prompt"]["guidelines"], list)
+
+
+def test_exporters_obsidian_html_jsonl_and_safe_csv(tmp_path: Path):
+    media_src = tmp_path / "photo.png"
+    media_src.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+
+    msgs = [
+        {
+            "session": "wxid_alice",
+            "local_id": 1,
+            "server_id": 101,
+            "create_time": 1710000000,
+            "sender": "Alice",
+            "sender_wxid": "wxid_alice",
+            "is_sender": False,
+            "type": 1,
+            "content": "Ship tomorrow?",
+            "media_path": str(media_src),
+        },
+        {
+            "session": "wxid_alice",
+            "local_id": 2,
+            "server_id": 102,
+            "create_time": 1710090000,
+            "sender": "Me",
+            "sender_wxid": "wxid_self",
+            "is_sender": True,
+            "type": 49,
+            "content": (
+                "<msg><appmsg><type>57</type><title>Yes, ready!</title>"
+                "<refermsg><displayname>Alice</displayname><content>Ship tomorrow?</content></refermsg>"
+                "</appmsg></msg>"
+            ),
+        },
+    ]
+
+    # 1. Obsidian Markdown + path traversal safety + media copy
+    vault_dir = tmp_path / "vault"
+    res = export_obsidian_markdown(
+        "../../etc/passwd",
+        msgs,
+        vault_dir,
+        tags=["release", "alice"],
+        copy_media=True,
+    )
+    md_path = Path(res["path"])
+    assert md_path.resolve().is_relative_to(vault_dir.resolve())
+    assert ".." not in md_path.name
+    assert stat.S_IMODE(md_path.stat().st_mode) == 0o600
+    md_text = md_path.read_text(encoding="utf-8")
+    assert md_text.startswith("---\n")
+    assert "title:" in md_text
+    assert "exported_at:" in md_text
+    assert "message_count: 2" in md_text
+    assert "## 2024-03-09" in md_text
+    assert "## 2024-03-10" in md_text
+    assert "[[Alice]]" in md_text
+    assert "> [!quote] Reply to [[Alice]]" in md_text
+    assert len(res["copied_media"]) == 1
+    copied_file = vault_dir / "attachments" / res["copied_media"][0]
+    assert copied_file.is_file()
+    assert stat.S_IMODE(copied_file.stat().st_mode) == 0o600
+
+    # 2. Offline HTML transcript blocks unsafe audio_map paths
+    html_out = export_offline_html_transcript(
+        "Alice",
+        msgs,
+        tmp_path / "chat.html",
+        audio_map={
+            "101": "../secret.wav",
+            "102": "audio/reply_102.wav",
+        },
+    )
+    assert stat.S_IMODE(html_out.stat().st_mode) == 0o600
+    html_text = html_out.read_text(encoding="utf-8")
+    assert "../secret.wav" not in html_text
+    assert "audio/reply_102.wav" in html_text
+
+    # 3. JSONL export
+    jsonl_path = export_jsonl(msgs, tmp_path / "chat.jsonl")
+    assert stat.S_IMODE(jsonl_path.stat().st_mode) == 0o600
+    lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["server_id"] == 101
+
+    # 4. Safe CSV export neutralizes formula injection payloads
+    csv_msgs = [
+        {"local_id": 1, "sender": "Alice", "content": "=CMD|'/C calc'!A0"},
+        {"local_id": 2, "sender": " +1", "content": "@SUM(1+1)"},
+        {"local_id": 3, "sender": "-2+3", "content": "\t=1"},
+        {"local_id": 4, "sender": "Bob", "content": "\r=HYPERLINK(\"http://x\")"},
+        {"local_id": 5, "sender": "Eve", "content": "Normal text"},
+    ]
+    csv_path = export_safe_csv(csv_msgs, tmp_path / "safe.csv")
+    assert stat.S_IMODE(csv_path.stat().st_mode) == 0o600
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows[0]["content"] == "'=CMD|'/C calc'!A0"
+    assert rows[1]["sender"] == "' +1"
+    assert rows[1]["content"] == "'@SUM(1+1)"
+    assert rows[2]["sender"] == "'-2+3"
+    assert rows[2]["content"] == "'\t=1"
+    assert rows[3]["content"] == "'\r=HYPERLINK(\"http://x\")"
+    assert rows[4]["content"] == "Normal text"
+
+
+def test_obsidian_merged_forward_xml_symlink_skip_and_dotdot_fallback(tmp_path: Path):
+    target_secret = tmp_path / "secret.txt"
+    target_secret.write_text("do not copy", encoding="utf-8")
+    symlink_media = tmp_path / "link.png"
+    symlink_media.symlink_to(target_secret)
+
+    merged_xml = (
+        "<msg><appmsg><type>19</type><title>Design Review Thread</title>"
+        "<datalist>"
+        "<dataitem><sourcename>Alice</sourcename><sourcetime>10:01</sourcetime><datadesc>Approve schema</datadesc></dataitem>"
+        "<dataitem><sourcename>Bob</sourcename><sourcetime>10:02</sourcetime><datadesc>Ship &lt;script&gt;test&lt;/script&gt;</datadesc></dataitem>"
+        "</datalist></appmsg></msg>"
+    )
+    msgs = [
+        {
+            "session": "group1@chatroom",
+            "local_id": 1,
+            "server_id": 301,
+            "create_time": 1710000500,
+            "sender": "Alice",
+            "type": 49,
+            "content": merged_xml,
+            "media_path": str(symlink_media),
+        }
+    ]
+    out_dir = tmp_path / "vault_dotdot"
+    res = export_obsidian_markdown("../..", msgs, out_dir, copy_media=True)
+    md_path = Path(res["path"])
+    assert md_path.name == "wechat-session.md"
+    assert res["copied_media"] == []  # symlink rejected
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "> [!quote] Merged Forward: Design Review Thread" in md_text
+    assert "[[Alice]]: Approve schema" in md_text
+
+    # Also verify XML merged-forward in offline HTML transcript escapes embedded script tags
+    t_path = export_offline_html_transcript(
+        "Design Review",
+        msgs,
+        tmp_path / "merged.html",
+        audio_map={"301": "data:audio/wav;base64,AAAA"},
+    )
+    t_html = t_path.read_text(encoding="utf-8")
+    assert "<details class=\"merged-forward\">" in t_html
+    assert "<script>test</script>" not in t_html
+    assert "data:audio/wav" not in t_html
+
