@@ -1193,3 +1193,39 @@ def test_shadow_lldb_cmd_includes_signal_handle_and_run_until(synthetic_passphra
     assert "process handle SIGPIPE SIGUSR1 SIGUSR2 SIGALRM SIGCHLD -p true -s false -n false" in cmd
     assert "process launch --stop-at-entry" in cmd
     assert any(c.startswith("script ") and "run_until(12.0, kill_on_exit=True)" in c for c in cmd)
+
+
+def test_capture_lldb_keys_timeout_runs_best_effort_detach(tmp_path: Path) -> None:
+    """P2 #10: Timed-out lldb capture uses start_new_session=True and triggers best-effort detach."""
+    db_dir = tmp_path / "db_storage"
+    db_dir.mkdir(parents=True)
+    staged_file = tmp_path / "staged.json"
+
+    calls: list[dict[str, object]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": list(cmd), "kwargs": dict(kwargs)})
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=10)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=fake_run):
+        res = _capture_lldb_keys(1234, db_dir, {"chat.db": b"x" * 4096}, staged_file, 10)
+
+    assert res is None
+    assert not staged_file.exists()
+    assert len(calls) == 2
+    assert calls[0]["kwargs"].get("start_new_session") is True
+    assert calls[1]["cmd"] == [
+        "lldb",
+        "--batch",
+        "--no-lldbinit",
+        "-p",
+        "1234",
+        "-o",
+        "process detach",
+        "-o",
+        "quit",
+    ]
+    assert calls[1]["kwargs"].get("start_new_session") is True
+

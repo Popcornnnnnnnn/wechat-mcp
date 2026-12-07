@@ -25,6 +25,48 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 import unicodedata
 
 _GROUP_SUFFIXES = ("@chatroom", "@im.chatroom")
+_REFERMSG_BLOCK_RE = re.compile(r"<refermsg\b[^>]*>.*?</refermsg>", re.DOTALL | re.IGNORECASE)
+_REFERMSG_FROM_RE = re.compile(
+    r"<fromusr>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</fromusr>", re.DOTALL | re.IGNORECASE
+)
+_REFERMSG_DISP_RE = re.compile(
+    r"<displayname>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</displayname>", re.DOTALL | re.IGNORECASE
+)
+
+
+def _strip_quoted_reply_prefix(text: str, *, replacement: str = "[回复 已隐藏]") -> str:
+    """Replace leading or inline ``[回复 ...]`` blocks (supporting nested brackets like ``[图片]``)."""
+    out: List[str] = []
+    pos = 0
+    n = len(text)
+    marker = "[回复"
+    while pos < n:
+        idx = text.find(marker, pos)
+        if idx < 0:
+            out.append(text[pos:])
+            break
+        # Verify the char right after "[回复" is whitespace, ':', or ']' so prose is untouched.
+        after_idx = idx + len(marker)
+        if after_idx < n and text[after_idx] not in (" ", "\t", ":", "]", "："):
+            out.append(text[pos:after_idx])
+            pos = after_idx
+            continue
+        depth = 0
+        end = idx
+        while end < n:
+            ch = text[end]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end += 1
+                    break
+            end += 1
+        out.append(text[pos:idx])
+        out.append(replacement)
+        pos = end
+    return "".join(out)
 
 # Ordered from most specific/structural secrets down to general PII identifiers.
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9]{1,20}\s+){0,4}PRIVATE\s+KEY-----")
@@ -287,70 +329,126 @@ class PrivacyPolicy:
                 kept.append(dict(sess))
         return kept
 
-    def filter_messages(
-        self,
-        messages: Iterable[Mapping[str, Any]],
-        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
-    ) -> List[Dict[str, Any]]:
-        """Filter message dictionaries using message fields and optional session_meta_map."""
+    def build_name_meta_index(
+        self, session_meta_map: Optional[Mapping[str, Mapping[str, Any]]]
+    ) -> Dict[str, List[Mapping[str, Any]]]:
+        """Build an O(1) lowercase lookup index from contact names/ids to metadata rows."""
         meta_lookup = session_meta_map or {}
-        name_to_meta: Dict[str, Mapping[str, Any]] = {}
+        name_index: Dict[str, List[Mapping[str, Any]]] = {}
+        seen_by_key: Dict[str, set[str]] = {}
         for meta_val in meta_lookup.values():
             if not isinstance(meta_val, Mapping) or meta_val.get("is_group") is True:
                 continue
-            for key in ("display_name", "remark", "nick_name", "nickname", "alias"):
+            uname = str(meta_val.get("username") or "").strip()
+            dedup_id = uname or str(id(meta_val))
+            for key in ("username", "display_name", "remark", "nick_name", "nickname", "alias"):
                 val = str(meta_val.get(key) or "").strip().casefold()
-                if val and val not in name_to_meta:
-                    name_to_meta[val] = meta_val
+                if not val:
+                    continue
+                seen = seen_by_key.setdefault(val, set())
+                if dedup_id in seen:
+                    continue
+                seen.add(dedup_id)
+                name_index.setdefault(val, []).append(meta_val)
+        return name_index
 
-        kept: List[Dict[str, Any]] = []
-        for msg in messages:
-            sid = str(
-                msg.get("session")
-                or msg.get("session_id")
-                or msg.get("username")
-                or msg.get("chat")
-                or msg.get("table")
-                or ""
-            )
-            meta = meta_lookup.get(sid) or {}
-            display = str(
-                msg.get("session_display_name")
-                or msg.get("display_name")
-                or meta.get("display_name")
-                or ""
-            )
-            remark = str(msg.get("remark") or meta.get("remark") or "")
-            nick_name = str(
-                msg.get("nick_name")
-                or msg.get("nickname")
-                or meta.get("nick_name")
-                or meta.get("nickname")
-                or ""
-            )
-            alias = str(msg.get("alias") or meta.get("alias") or "")
-            tags = msg.get("tags") if msg.get("tags") is not None else meta.get("tags")
-            is_grp = msg.get("is_group") if msg.get("is_group") is not None else meta.get("is_group")
-
-            if sid and self.is_excluded(
-                sid,
-                display_name=display,
-                remark=remark,
-                tags=tags,
-                nick_name=nick_name,
-                alias=alias,
-                is_group=is_grp if isinstance(is_grp, bool) else None,
+    def _is_person_excluded(
+        self,
+        wxid: str,
+        name: str,
+        meta_lookup: Mapping[str, Mapping[str, Any]],
+        name_index: Mapping[str, List[Mapping[str, Any]]],
+    ) -> bool:
+        """Check whether a sender or quoted author is excluded by id or display name."""
+        uid = wxid.strip()
+        disp = name.strip()
+        if not uid and not disp:
+            return False
+        if uid:
+            meta = meta_lookup.get(uid) or {}
+            if self.is_excluded(
+                uid,
+                display_name=disp or str(meta.get("display_name") or ""),
+                remark=str(meta.get("remark") or ""),
+                tags=meta.get("tags"),
+                nick_name=str(meta.get("nick_name") or meta.get("nickname") or ""),
+                alias=str(meta.get("alias") or ""),
+                is_group=False,
             ):
-                continue
+                return True
+        if disp:
+            if self.is_excluded("", display_name=disp, is_group=False):
+                return True
+            for cand in name_index.get(disp.casefold(), ()):
+                c_uid = str(cand.get("username") or "").strip()
+                if self.is_excluded(
+                    c_uid,
+                    display_name=str(cand.get("display_name") or disp),
+                    remark=str(cand.get("remark") or ""),
+                    tags=cand.get("tags"),
+                    nick_name=str(cand.get("nick_name") or cand.get("nickname") or ""),
+                    alias=str(cand.get("alias") or ""),
+                    is_group=False,
+                ):
+                    return True
+        return False
 
-            sender_wxid = str(msg.get("sender_wxid") or "").strip()
-            sender_name = str(msg.get("sender") or msg.get("sender_name") or "").strip()
-            if sender_wxid or sender_name:
-                sender_meta: Mapping[str, Any] = (
-                    (meta_lookup.get(sender_wxid) or {})
-                    if sender_wxid
-                    else name_to_meta.get(sender_name.casefold(), {})
-                )
+    def filter_message(
+        self,
+        msg: Mapping[str, Any],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Filter one message dictionary and redact nested quoted replies from excluded authors."""
+        meta_lookup = session_meta_map or {}
+        name_index = (
+            _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
+        )
+
+        sid = str(
+            msg.get("session")
+            or msg.get("session_id")
+            or msg.get("username")
+            or msg.get("chat")
+            or msg.get("table")
+            or ""
+        )
+        meta = meta_lookup.get(sid) or {}
+        display = str(
+            msg.get("session_display_name")
+            or msg.get("display_name")
+            or meta.get("display_name")
+            or ""
+        )
+        remark = str(msg.get("remark") or meta.get("remark") or "")
+        nick_name = str(
+            msg.get("nick_name")
+            or msg.get("nickname")
+            or meta.get("nick_name")
+            or meta.get("nickname")
+            or ""
+        )
+        alias = str(msg.get("alias") or meta.get("alias") or "")
+        tags = msg.get("tags") if msg.get("tags") is not None else meta.get("tags")
+        is_grp = msg.get("is_group") if msg.get("is_group") is not None else meta.get("is_group")
+
+        if sid and self.is_excluded(
+            sid,
+            display_name=display,
+            remark=remark,
+            tags=tags,
+            nick_name=nick_name,
+            alias=alias,
+            is_group=is_grp if isinstance(is_grp, bool) else None,
+        ):
+            return None
+
+        sender_wxid = str(msg.get("sender_wxid") or "").strip()
+        sender_name = str(msg.get("sender") or msg.get("sender_name") or "").strip()
+        if sender_wxid or sender_name:
+            if sender_wxid:
+                sender_meta: Mapping[str, Any] = meta_lookup.get(sender_wxid) or {}
                 s_remark = str(
                     sender_meta.get("remark") or ("" if sid else (msg.get("remark") or ""))
                 )
@@ -374,8 +472,66 @@ class PrivacyPolicy:
                     alias=s_alias,
                     is_group=False,
                 ):
-                    continue
-            kept.append(dict(msg))
+                    return None
+            if sender_name and self._is_person_excluded("", sender_name, meta_lookup, name_index):
+                return None
+
+        out = dict(msg)
+        if self.is_empty:
+            return out
+
+        quote_redacted = False
+        quoted_obj = out.get("quoted")
+        if isinstance(quoted_obj, Mapping):
+            q_wxid = str(quoted_obj.get("sender_wxid") or "").strip()
+            q_name = str(quoted_obj.get("sender") or "").strip()
+            if (q_wxid or q_name) and self._is_person_excluded(
+                q_wxid, q_name, meta_lookup, name_index
+            ):
+                out.pop("quoted", None)
+                quote_redacted = True
+
+        content_val = out.get("content")
+        if isinstance(content_val, str) and "<refermsg" in content_val.lower():
+            def _scrub_refermsg(match: re.Match[str]) -> str:
+                nonlocal quote_redacted
+                block = match.group(0)
+                from_m = _REFERMSG_FROM_RE.search(block)
+                disp_m = _REFERMSG_DISP_RE.search(block)
+                q_from = from_m.group(1).strip() if from_m else ""
+                q_disp = disp_m.group(1).strip() if disp_m else ""
+                if (q_from or q_disp) and self._is_person_excluded(
+                    q_from, q_disp, meta_lookup, name_index
+                ):
+                    quote_redacted = True
+                    return "<refermsg/>"
+                return block
+
+            content_val = _REFERMSG_BLOCK_RE.sub(_scrub_refermsg, content_val)
+            out["content"] = content_val
+
+        if quote_redacted:
+            if isinstance(out.get("content"), str) and "[回复" in out["content"]:
+                out["content"] = _strip_quoted_reply_prefix(out["content"])
+            if isinstance(out.get("snippet"), str) and "[回复" in out["snippet"]:
+                out["snippet"] = _strip_quoted_reply_prefix(out["snippet"])
+
+        return out
+
+    def filter_messages(
+        self,
+        messages: Iterable[Mapping[str, Any]],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter message dictionaries using message fields and optional session_meta_map."""
+        name_index = self.build_name_meta_index(session_meta_map)
+        kept: List[Dict[str, Any]] = []
+        for msg in messages:
+            filtered = self.filter_message(
+                msg, session_meta_map=session_meta_map, _name_index=name_index
+            )
+            if filtered is not None:
+                kept.append(filtered)
         return kept
 
 

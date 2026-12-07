@@ -608,6 +608,51 @@ def test_recall_scans_latest_window_past_1000_and_compact_redacts_secrets(tmp_pa
     assert "TOPSECRET" not in unk_rec["content"]
 
 
+def test_recall_sanitizes_local_media_path_and_mcp_defaults_compact(tmp_path: Path):
+    """P2 #3: RecallArchive strips local absolute/platform media_path values and wechat_core_recalls defaults to compact=True."""
+    session = "media_recall_chat"
+    msgs = [
+        {
+            "server_id": 2001,
+            "sender": "alice",
+            "content": '<msg><img aeskey="TOPSECRET" cdnthumbwidth="640" cdnthumbheight="480"/></msg>',
+            "create_time": 100,
+            "type": 3,
+        },
+        {
+            "server_id": 2002,
+            "sender": "alice",
+            "content": "alice 撤回了一条消息",
+            "create_time": 105,
+            "type": 10000,
+        },
+    ]
+    reader = MockHistoryReader(messages={session: msgs})
+    archive = RecallArchive(tmp_path, reader=reader)
+
+    for bad_path in (
+        "/Users/mock/WeChat/img.dat",
+        "~/WeChat/img.dat",
+        "file:///Users/mock/WeChat/img.dat",
+        r"C:\Users\mock\img.dat",
+        r"\\server\share\img.dat",
+    ):
+        rec = archive._sanitize_recall_record(
+            {"content": "recalled photo", "sender_wxid": "wxid_alice01", "media_path": bad_path}
+        )
+        assert rec["media_path"] is None
+
+    archive.scan(session)
+    server = create_mcp_server(reader=reader, recall_archive=archive)
+
+    res_default = server.call_tool_sync("wechat_core_recalls", {"session": session})
+    assert len(res_default["recalls"]) == 1
+    assert res_default["total"] == 1
+    assert res_default["recalls"][0]["content"] == "[图片 640x480]"
+    assert "TOPSECRET" not in res_default["recalls"][0]["content"]
+
+
+
 
 
 

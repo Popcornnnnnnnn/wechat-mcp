@@ -729,6 +729,7 @@ def run_until(timeout_s):
             timeout=outer_timeout,
             capture_output=True,
             text=True,
+            start_new_session=True,
         )
         _log_lldb_diagnostics(
             logger,
@@ -740,6 +741,31 @@ def run_until(timeout_s):
             ),
             exit_prefix="LLDB exited with code %s without extracting keys",
         )
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "LLDB capture timed out after %ds; attempting best-effort detach",
+            outer_timeout,
+        )
+        try:
+            subprocess.run(
+                [
+                    "lldb",
+                    "--batch",
+                    "--no-lldbinit",
+                    "-p",
+                    str(target_pid),
+                    "-o",
+                    "process detach",
+                    "-o",
+                    "quit",
+                ],
+                timeout=5,
+                capture_output=True,
+                text=True,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
     except Exception as e:
         logger.error("LLDB execution error: %s", type(e).__name__)
     finally:

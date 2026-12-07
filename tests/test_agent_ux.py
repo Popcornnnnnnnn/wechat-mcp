@@ -765,3 +765,323 @@ def test_phase_b_rest_api_and_cli_agent_ux(tmp_path: Path, monkeypatch: pytest.M
     reader.shards.close()
 
 
+def test_p1_excluded_quoted_sender_scrubbed_across_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Excluded quoted senders and nested media brackets must be redacted across all read surfaces."""
+    from wechat_mcp.db.shards import md5_table
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    reader = _setup_multi_shard_db(tmp_path)
+    tbl = md5_table("room1@chatroom")
+    quoted_xml = (
+        "<msg><appmsg><title>Sounds good!</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>103</svrid>"
+        "<fromusr>wxid_bob0002</fromusr><displayname>Bob Eng</displayname>"
+        "<content>Deploy secret [图片 800x600]</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+        db.execute(
+            f'INSERT INTO "{tbl}" VALUES(199, 199, 49, 199, 1, 2500, 2, "", ?, NULL, 0, 0);',
+            (quoted_xml,),
+        )
+        db.commit()
+    reader.refresh()
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    server = create_mcp_server(reader=reader)
+
+    def _assert_clean_reply(msg: dict, *, compact: bool) -> None:
+        assert msg["sender"] == "Alice PM"
+        assert msg.get("sender_wxid") == "wxid_alice01"
+        assert "quoted" not in msg
+        assert "Sounds good!" in msg["content"]
+        assert "Bob Eng" not in msg["content"]
+        assert "Deploy secret" not in msg["content"]
+        assert "wxid_bob0002" not in msg["content"]
+        if compact:
+            assert "800x600" not in msg["content"]
+            assert "[回复 已隐藏]" in msg["content"]
+        else:
+            assert "<refermsg/>" in msg["content"]
+
+    msgs_compact = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "compact": True, "order": "desc", "limit": 10},
+    )
+    assert all(
+        m.get("sender_wxid") != "wxid_bob0002" and m.get("sender") != "Bob Eng"
+        for m in msgs_compact["messages"]
+    )
+    reply_compact = next(m for m in msgs_compact["messages"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_compact, compact=True)
+
+    msgs_raw = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "compact": False, "order": "desc", "limit": 10},
+    )
+    reply_raw = next(m for m in msgs_raw["messages"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_raw, compact=False)
+
+    ctx_res = server.call_tool_sync(
+        "wechat_core_context",
+        {"session": "room1@chatroom", "server_id": 199, "before": 2, "after": 0, "compact": True},
+    )
+    assert all(
+        m.get("sender_wxid") != "wxid_bob0002" and m.get("sender") != "Bob Eng"
+        for m in ctx_res["messages"]
+    )
+    reply_ctx = next(m for m in ctx_res["messages"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_ctx, compact=True)
+
+    unread_res = server.call_tool_sync(
+        "wechat_core_unread",
+        {"preview_messages": 5, "compact": True},
+    )
+    assert all(c["username"] != "wxid_bob0002" for c in unread_res["unread_sessions"])
+    room_unread = next(c for c in unread_res["unread_sessions"] if c["username"] == "room1@chatroom")
+    reply_unread = next(m for m in room_unread["recent_messages"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_unread, compact=True)
+
+    search_res = server.call_tool_sync(
+        "wechat_core_search",
+        {"query": "Sounds good", "session": "room1@chatroom", "compact": True},
+    )
+    reply_search = next(m for m in search_res["results"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_search, compact=True)
+    if "snippet" in reply_search:
+        assert "Bob Eng" not in reply_search["snippet"]
+        assert "Deploy secret" not in reply_search["snippet"]
+
+    search_all_res = server.call_tool_sync(
+        "wechat_core_search_all",
+        {"query": "Sounds good", "compact": True},
+    )
+    reply_all = next(m for m in search_all_res["results"] if m["server_id"] == 199)
+    _assert_clean_reply(reply_all, compact=True)
+
+    reader.shards.close()
+
+
+def test_p2_mcp_privacy_ordering_and_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exact has_more on sessions, desc max_chars keeping newest head, and excluded sender empty page."""
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+
+    reader = _setup_multi_shard_db(tmp_path)
+    server = create_mcp_server(reader=reader)
+
+    # P2 #9: exact limit matching total SessionTable count returns has_more=False
+    sessions_exact = server.call_tool_sync("wechat_core_sessions", {"limit": 4})
+    assert len(sessions_exact["sessions"]) == 4
+    assert sessions_exact["total"] == 4
+    assert sessions_exact["has_more"] is False
+
+    sessions_partial = server.call_tool_sync("wechat_core_sessions", {"limit": 3})
+    assert len(sessions_partial["sessions"]) == 3
+    assert sessions_partial["total"] == 3
+    assert sessions_partial["has_more"] is True
+
+    # P2 #6: order="desc" with tight max_chars keeps newest message at index 0 (server_id=106)
+    desc_budget = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "order": "desc", "compact": True, "max_chars": 250},
+    )
+    assert desc_budget["truncated"] is True
+    assert desc_budget["messages"][0]["server_id"] == 106
+
+    # P2 #2: excluded sender filter returns zero messages and has_more=False without leaking count
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    bob_res = server.call_tool_sync(
+        "wechat_core_messages",
+        {"session": "room1@chatroom", "sender": "Bob Eng"},
+    )
+    assert bob_res["messages"] == []
+    assert bob_res["count"] == 0
+    assert bob_res["total"] == 0
+    assert bob_res["has_more"] is False
+
+    reader.shards.close()
+
+
+def test_p2_cli_find_privacy_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI `find` must exclude privacy-excluded senders across chat_hits, favorites, and index_hits."""
+    import json
+
+    from click.testing import CliRunner
+
+    from wechat_mcp.cli import main
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.multimodal_index import MultimodalIndex
+    from wechat_mcp.db.shards import md5_table
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+
+    reader = _setup_multi_shard_db(tmp_path)
+    room_tbl = md5_table("room1@chatroom")
+    with sqlite3.connect(reader.msg_dir / "message_0.db") as db:
+        db.execute(
+            f'INSERT INTO "{room_tbl}" VALUES(201, 201, 1, 201, 1, 2200, 2, "", "DeployPlan approved by Alice", NULL, 0, 0);'
+        )
+        db.execute(
+            f'INSERT INTO "{room_tbl}" VALUES(202, 202, 1, 202, 2, 2205, 2, "", "DeployPlan secret from Bob", NULL, 0, 0);'
+        )
+        db.commit()
+    reader.refresh()
+
+    fav_dir = reader.db_dir / "favorite"
+    fav_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(fav_dir / "favorite.db") as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, fromusr TEXT, realchatname TEXT, source_id TEXT, content TEXT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 501, 1, 2210, 'wxid_alice01', 'wxid_alice01', 's1', '<favitem><title>DeployPlan Alice Fav</title></favitem>');"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(2, 502, 1, 2215, 'wxid_bob0002', 'wxid_bob0002', 's2', '<favitem><title>DeployPlan Bob Fav</title></favitem>');"
+        )
+        fdb.commit()
+
+    idx = MultimodalIndex(reader.db_dir)
+    idx.index_chats(reader)
+    idx.index_favorites(FavoritesReader(reader.db_dir, reader=reader))
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    res = CliRunner().invoke(
+        main,
+        ["find", "DeployPlan", "--db-dir", str(reader.db_dir), "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+
+    assert len(data["chats"]) == 1
+    assert data["chats"][0]["sender"] == "Alice PM"
+    assert data["chats"][0].get("sender_wxid") == "wxid_alice01"
+    assert len(data["favorites"]) == 1
+    assert data["favorites"][0]["from_user"] == "wxid_alice01"
+    assert len(data["index"]) >= 1
+    assert all("Bob" not in (h.get("text", "") + h.get("title", "")) for h in data["index"])
+
+    reader.shards.close()
+
+
+def test_p2_search_minimal_mock_without_offset_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Minimal readers without offset kwarg still paginate page 2 cleanly across core search tools."""
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+
+    class _MinimalSearchReader:
+        def search_messages(self, query: str, limit: int = 20, session: str = ""):
+            rows = [
+                {
+                    "server_id": i,
+                    "session": session or f"u{i}",
+                    "sender": f"u{i}",
+                    "content": f"{query} #{i}",
+                    "timestamp": 1700 + i,
+                }
+                for i in range(1, 6)
+            ]
+            return rows[:limit]
+
+        def list_chats(self, limit: int = 100, offset: int = 0):
+            return []
+
+    server = create_mcp_server(reader=_MinimalSearchReader())
+
+    r_sess = server.call_tool_sync(
+        "wechat_core_search",
+        {"query": "hello", "session": "room_x@chatroom", "cursor": "cursor_1", "limit": 2},
+    )
+    assert [m["server_id"] for m in r_sess["results"]] == [2, 3]
+    assert r_sess["has_more"] is True
+    assert r_sess["next_cursor"] == "cursor_3"
+
+    r_all = server.call_tool_sync(
+        "wechat_core_search_all",
+        {"query": "hello", "cursor": "cursor_1", "limit": 2},
+    )
+    assert [m["server_id"] for m in r_all["results"]] == [2, 3]
+    assert r_all["has_more"] is True
+    assert r_all["next_cursor"] == "cursor_3"
+
+
+def test_p2_favorites_name_fallback_exclusion_and_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Favorites exclude matches via display-name fallback when from_user is empty and keep underlying total when unfiltered."""
+    from wechat_mcp.mcp.server import create_mcp_server
+
+    reader = _setup_multi_shard_db(tmp_path)
+
+    class _FakeFavoritesReader:
+        def __init__(self, *args, **kwargs):
+            self._items = [
+                {
+                    "local_id": 1,
+                    "type": 1,
+                    "title": "Secret Bob Plan",
+                    "from_user": "",
+                    "from_name": "Bob Eng",
+                    "chat": "",
+                    "chat_name": "",
+                    "tags": [],
+                },
+                {
+                    "local_id": 2,
+                    "type": 1,
+                    "title": "Alice Public Note",
+                    "from_user": "wxid_alice01",
+                    "from_name": "Alice PM",
+                    "chat": "wxid_alice01",
+                    "chat_name": "Alice PM",
+                    "tags": [],
+                },
+            ]
+
+        def available(self) -> bool:
+            return True
+
+        def list_favorites(self, **kwargs):
+            off = int(kwargs.get("offset", 0) or 0)
+            lim = int(kwargs.get("limit", 50) or 50)
+            return {
+                "available": True,
+                "favorites": self._items[off : off + lim],
+                "total": 5,
+            }
+
+        def search_favorites(self, query: str, **kwargs):
+            return self.list_favorites(**kwargs)
+
+    monkeypatch.setattr("wechat_mcp.mcp.server.FavoritesReader", _FakeFavoritesReader)
+    server = create_mcp_server(reader=reader)
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    unfiltered = server.call_tool_sync("wechat_core_favorites", {"limit": 1})
+    assert unfiltered["count"] == 1
+    assert unfiltered["total"] == 5
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob0002")
+    filtered = server.call_tool_sync("wechat_core_favorites", {"limit": 10})
+    assert [f["local_id"] for f in filtered["favorites"]] == [2]
+    assert filtered["count"] == 1
+
+    reader.shards.close()
+
+
+

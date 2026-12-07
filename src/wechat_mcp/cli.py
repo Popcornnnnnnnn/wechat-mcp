@@ -1680,6 +1680,7 @@ def index_cmd(
 @click.option("--index-only", is_flag=True, default=False, help="Search only the multimodal index & Favorites")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def find_cmd(
@@ -1694,24 +1695,45 @@ def find_cmd(
     index_only: bool,
     limit: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
-    """Search across chat history, parsed Favorites, and the FTS5 multimodal index."""
+    """Search across chat history, parsed Favorites, and the FTS5 multimodal index (enforces PrivacyPolicy)."""
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import MultimodalIndex
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
 
     since_ts = _parse_timestamp_arg(since, name="since")
     until_ts = _parse_timestamp_arg(until, name="until")
 
-    _, data_dir, reader = _load_reader_context(ctx, db_dir)
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        meta_map: dict[str, dict[str, Any]] = {}
+        target_session = session
+        name_index: dict[str, list[Any]] = {}
+        if not policy.is_empty:
+            tl = TimelineReader(reader, privacy_policy=policy)
+            if session:
+                resolved_sess, _, _, meta_map = _resolve_cli_session_target(
+                    reader, tl, session, policy, include_hidden=False
+                )
+                target_session = resolved_sess or session
+            else:
+                _, meta_map = _build_cli_meta_map(reader, tl)
+            name_index = policy.build_name_meta_index(meta_map)
+
         idx = MultimodalIndex(data_dir)
         fav_reader = FavoritesReader(data_dir, reader=reader)
+        fetch_lim = min(500, max(limit * 4, limit)) if not policy.is_empty else limit
 
-        if index_only:
+        if not policy.is_empty and sender and policy._is_person_excluded("", sender, meta_map, name_index):
+            chat_hits = []
+        elif index_only:
             chat_hits = []
         else:
-            search_kw: dict[str, Any] = {"limit": limit, "session": session}
+            search_kw: dict[str, Any] = {"limit": fetch_lim, "session": target_session}
             if since_ts is not None:
                 search_kw["since_time"] = since_ts
             if until_ts is not None:
@@ -1720,21 +1742,86 @@ def find_cmd(
                 search_kw["sender"] = sender
             if compact:
                 search_kw["compact"] = True
-            chat_hits = reader.search_messages(query, **search_kw)
-        idx_res = idx.search(query, kind=kind, session=session, limit=limit)
-        fav_res = (
-            fav_reader.search_favorites(query, limit=limit)
+            raw_chats = reader.search_messages(query, **search_kw)
+            if not policy.is_empty:
+                chat_hits = policy.filter_messages(raw_chats, session_meta_map=meta_map)[:limit]
+            else:
+                chat_hits = raw_chats[:limit]
+
+        raw_idx = idx.search(query, kind=kind, session=target_session, limit=fetch_lim).get("results", [])
+        raw_favs = (
+            fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
             if (not kind or kind == "favorite") and fav_reader.available()
-            else {"favorites": []}
+            else []
         )
+        if not policy.is_empty:
+            def _cli_entry_excluded(uid: str, disp: str, *, is_grp: Optional[bool]) -> bool:
+                if uid:
+                    meta = meta_map.get(uid) or {}
+                    if policy.is_excluded(
+                        uid,
+                        display_name=disp or str(meta.get("display_name") or ""),
+                        remark=str(meta.get("remark") or ""),
+                        tags=meta.get("tags"),
+                        nick_name=str(meta.get("nick_name") or ""),
+                        alias=str(meta.get("alias") or ""),
+                        is_group=is_grp,
+                    ):
+                        return True
+                if disp:
+                    if policy.is_excluded("", display_name=disp, is_group=is_grp):
+                        return True
+                    if is_grp is not True:
+                        if policy._is_person_excluded("", disp, meta_map, name_index):
+                            return True
+                    else:
+                        for entry in meta_map.values():
+                            if str(entry.get("display_name") or "").strip().casefold() == disp.casefold():
+                                if policy.is_excluded(
+                                    str(entry.get("username") or ""),
+                                    display_name=str(entry.get("display_name") or ""),
+                                    tags=entry.get("tags"),
+                                    is_group=True,
+                                ):
+                                    return True
+                return False
+
+            def _idx_visible(hit: dict[str, Any]) -> bool:
+                meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+                sess_id = str(hit.get("session") or meta.get("table") or "").strip()
+                if sess_id and _cli_entry_excluded(sess_id, "", is_grp=None):
+                    return False
+                for wk, nk in (("sender_wxid", "sender"), ("from_user", "from_name")):
+                    uid = str(meta.get(wk) or "").strip()
+                    uname = str(meta.get(nk) or "").strip()
+                    if (uid or uname) and _cli_entry_excluded(uid, uname, is_grp=False):
+                        return False
+                return True
+
+            def _fav_cli_visible(fav: dict[str, Any]) -> bool:
+                c_id = str(fav.get("chat") or "").strip()
+                c_name = str(fav.get("chat_name") or "").strip()
+                if (c_id or c_name) and _cli_entry_excluded(c_id, c_name, is_grp=None):
+                    return False
+                f_id = str(fav.get("from_user") or "").strip()
+                f_name = str(fav.get("from_name") or "").strip()
+                if (f_id or f_name) and _cli_entry_excluded(f_id, f_name, is_grp=False):
+                    return False
+                return True
+
+            idx_hits = [h for h in raw_idx if _idx_visible(h)][:limit]
+            fav_hits = [f for f in raw_favs if _fav_cli_visible(f)][:limit]
+        else:
+            idx_hits = raw_idx[:limit]
+            fav_hits = raw_favs[:limit]
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
     payload = {
         "query": query,
         "chats": chat_hits,
-        "index": idx_res.get("results", []),
-        "favorites": fav_res.get("favorites", []),
+        "index": idx_hits,
+        "favorites": fav_hits,
     }
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))

@@ -496,17 +496,28 @@ class RecallArchive:
 
         media_path = out.get("media_path")
         if isinstance(media_path, str):
-            mp_low = media_path.lower()
+            mp_s = media_path.strip()
+            mp_low = mp_s.lower()
+            is_local_abs = (
+                mp_s.startswith(("/", "~", "file://", "\\\\"))
+                or bool(re.match(r"^[A-Za-z]:[\\/]", mp_s))
+                or "/users/" in mp_low
+                or "/home/" in mp_low
+            )
             if (
-                mp_low.startswith(("http://", "https://"))
-                and (
-                    "qpic.cn" in mp_low
-                    or "qq.com" in mp_low
-                    or "authkey=" in mp_low
-                    or "aeskey=" in mp_low
-                    or "token=" in mp_low
+                is_local_abs
+                or (
+                    mp_low.startswith(("http://", "https://"))
+                    and (
+                        "qpic.cn" in mp_low
+                        or "qq.com" in mp_low
+                        or "authkey=" in mp_low
+                        or "aeskey=" in mp_low
+                        or "token=" in mp_low
+                    )
                 )
-            ) or "aeskey" in mp_low:
+                or "aeskey" in mp_low
+            ):
                 out["media_path"] = None
         return out
 

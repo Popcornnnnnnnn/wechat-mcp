@@ -78,7 +78,7 @@ See [references/workflows.md](references/workflows.md) for Python library snippe
 
 ## 4. Privacy Hide-List & `--redact`
 
-`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `wechat-mcp dossier`, `wechat-mcp resolve`, `wechat-mcp context`, `wechat-mcp report`, `wechat-mcp export`, `doctor`, and MCP tools/resources/prompts (`wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_imported_search`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_group_members`, `wechat_core_recalls`, `wechat_core_moments*`, `wechat_core_events`, `wechat_core_media_*`, `wechat-core://dossier/{contact}`, `pre_meeting_brief`, `group_digest`, and count-only `wechat_core_health`):
+`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `wechat-mcp dossier`, `wechat-mcp find`, `wechat-mcp resolve`, `wechat-mcp context`, `wechat-mcp report`, `wechat-mcp export`, `doctor`, and MCP tools/resources/prompts (`wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_imported_search`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_group_members`, `wechat_core_recalls`, `wechat_core_moments*`, `wechat_core_events`, `wechat_core_media_*`, `wechat-core://dossier/{contact}`, `pre_meeting_brief`, `group_digest`, and count-only `wechat_core_health`):
 
 - **Hide-list inputs** (`config.json` and env vars):
   - Config keys: `excluded_contacts`, `excluded_groups`, `excluded_tags`

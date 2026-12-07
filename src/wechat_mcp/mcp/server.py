@@ -167,13 +167,15 @@ def create_mcp_server(
     base_data_dir = Path(recall_dir) if recall_dir is not None else Path("decrypted")
     favorites_reader = FavoritesReader(base_data_dir, reader=reader)
     multimodal_index = MultimodalIndex(base_data_dir)
-    dossier_builder = DossierBuilder(
-        reader,
-        moments_reader=moments_reader,
-        recall_archive=recall_archive,
-        favorites_reader=favorites_reader,
-        self_wxid=config.wxid if config else None,
-    )
+    def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
+        return DossierBuilder(
+            reader,
+            moments_reader=moments_reader,
+            recall_archive=recall_archive,
+            favorites_reader=favorites_reader,
+            self_wxid=config.wxid if config else None,
+            privacy_policy=policy,
+        )
 
     server.recall_archive = recall_archive
     server.journal = journal
@@ -462,15 +464,15 @@ def create_mcp_server(
                     return True
         return False
 
-    def _filter_paged_items(
+    def _filter_transform_paged_items(
         fetch_page: Callable[[int, int], List[Dict[str, Any]]],
-        keep_fn: Callable[[Dict[str, Any]], bool],
+        transform_fn: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
         *,
         limit: int,
         offset: int,
         max_batch: int = 1000,
     ) -> tuple[List[Dict[str, Any]], bool]:
-        """Collect bounded filtered page accurately across batched reader fetches."""
+        """Collect, transform, and paginate bounded items across batched reader fetches."""
         eff_limit = max(1, min(int(limit), 1000))
         eff_offset = max(0, int(offset))
         need = eff_offset + eff_limit + 1
@@ -483,8 +485,9 @@ def create_mcp_server(
             if not raw:
                 break
             for item in raw:
-                if keep_fn(item):
-                    kept.append(item)
+                transformed = transform_fn(item)
+                if transformed is not None:
+                    kept.append(transformed)
                     if len(kept) >= need:
                         return kept[eff_offset : eff_offset + eff_limit], True
             if len(raw) < batch_size:
@@ -493,21 +496,48 @@ def create_mcp_server(
         page = kept[eff_offset : eff_offset + eff_limit]
         return page, len(kept) > eff_offset + eff_limit
 
+    def _filter_paged_items(
+        fetch_page: Callable[[int, int], List[Dict[str, Any]]],
+        keep_fn: Callable[[Dict[str, Any]], bool],
+        *,
+        limit: int,
+        offset: int,
+        max_batch: int = 1000,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """Collect bounded filtered page accurately across batched reader fetches."""
+        return _filter_transform_paged_items(
+            fetch_page,
+            lambda item: item if keep_fn(item) else None,
+            limit=limit,
+            offset=offset,
+            max_batch=max_batch,
+        )
+
     def _fav_visible(
         policy: PrivacyPolicy,
         fav: Mapping[str, Any],
         meta_map: Mapping[str, Mapping[str, Any]],
     ) -> bool:
-        chat_id = str(fav.get("chat") or "")
-        from_user = str(fav.get("from_user") or "")
-        if chat_id and _is_session_excluded(
-            policy, chat_id, meta_map, extra_display=str(fav.get("chat_name") or "")
-        ):
-            return False
-        if from_user and _is_session_excluded(
-            policy, from_user, meta_map, extra_display=str(fav.get("from_name") or "")
-        ):
-            return False
+        chat_id = str(fav.get("chat") or "").strip()
+        chat_name = str(fav.get("chat_name") or "").strip()
+        from_user = str(fav.get("from_user") or "").strip()
+        from_name = str(fav.get("from_name") or "").strip()
+        if chat_id:
+            if _is_session_excluded(policy, chat_id, meta_map, extra_display=chat_name):
+                return False
+        elif chat_name:
+            if _is_target_excluded_with_name_fallback(policy, chat_name, meta_map):
+                return False
+        if from_user:
+            if _is_session_excluded(
+                policy, from_user, meta_map, extra_display=from_name, is_group=False
+            ):
+                return False
+        elif from_name:
+            if _is_target_excluded_with_name_fallback(
+                policy, from_name, meta_map, is_group=False
+            ):
+                return False
         return True
 
     def _filter_favorites_payload(res: Dict[str, Any]) -> Dict[str, Any]:
@@ -546,7 +576,7 @@ def create_mcp_server(
         messages: List[Dict[str, Any]],
         max_chars: Optional[int],
         *,
-        keep_latest: bool,
+        keep_tail: bool,
     ) -> tuple[List[Dict[str, Any]], bool, int]:
         if max_chars is None or max_chars <= 0 or not messages:
             return messages, False, 0
@@ -562,7 +592,7 @@ def create_mcp_server(
 
         ordered_indices = (
             list(range(len(messages) - 1, -1, -1))
-            if keep_latest
+            if keep_tail
             else list(range(len(messages)))
         )
         kept_indices: List[int] = []
@@ -578,7 +608,7 @@ def create_mcp_server(
             else:
                 break
 
-        if keep_latest:
+        if keep_tail:
             kept_indices.reverse()
 
         kept = [messages[i] for i in kept_indices]
@@ -737,10 +767,16 @@ def create_mcp_server(
             if since is not None:
                 filter_kw["since_time"] = since
 
+            eff_limit = max(1, min(int(limit), 1000))
+            eff_offset = max(0, int(offset))
             policy = _get_privacy_policy()
             if policy.is_empty:
-                sessions = reader.list_chats(limit=limit, offset=offset, **filter_kw)
-                has_more = len(sessions) == limit
+                fetch_lim = min(1000, eff_limit + 1)
+                raw_sessions = reader.list_chats(limit=fetch_lim, offset=eff_offset, **filter_kw)
+                has_more = len(raw_sessions) > eff_limit or (
+                    eff_limit == 1000 and len(raw_sessions) == 1000
+                )
+                sessions = raw_sessions[:eff_limit]
             else:
                 meta_map = _build_session_meta_map()
                 sessions, has_more = _filter_paged_items(
@@ -756,15 +792,15 @@ def create_mcp_server(
                         extra_tags=sess.get("tags"),
                         is_group=sess.get("is_group") if isinstance(sess.get("is_group"), bool) else None,
                     ),
-                    limit=limit,
-                    offset=offset,
+                    limit=eff_limit,
+                    offset=eff_offset,
                 )
             return {
                 "schema": "wechat.core.v1",
                 "sessions": sessions,
                 "total": len(sessions),
-                "offset": offset,
-                "limit": limit,
+                "offset": eff_offset,
+                "limit": eff_limit,
                 "has_more": has_more,
                 "freshness": int(time.time()),
             }
@@ -1033,7 +1069,12 @@ def create_mcp_server(
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
                 meta_map = _build_session_meta_map()
-                if _is_session_excluded(policy, session, meta_map):
+                if _is_session_excluded(policy, session, meta_map) or (
+                    sender
+                    and _is_target_excluded_with_name_fallback(
+                        policy, sender, meta_map, is_group=False
+                    )
+                ):
                     return {
                         "schema": "wechat.core.v1",
                         "session": session,
@@ -1049,49 +1090,85 @@ def create_mcp_server(
                         "freshness": int(time.time()),
                     }
 
-            msg_kwargs: Dict[str, Any] = {
-                "limit": eff_limit,
-                "offset": parsed_offset,
-                "since_time": since or None,
-            }
+            base_kwargs: Dict[str, Any] = {"since_time": since or None}
             if until is not None:
-                msg_kwargs["until_time"] = until
+                base_kwargs["until_time"] = until
             if order != "asc":
-                msg_kwargs["order"] = order
+                base_kwargs["order"] = order
             if latest:
-                msg_kwargs["latest"] = True
+                base_kwargs["latest"] = True
             if compact:
-                msg_kwargs["compact"] = True
+                base_kwargs["compact"] = True
             if sender is not None:
-                msg_kwargs["sender"] = sender
+                base_kwargs["sender"] = sender
 
-            res = reader.get_messages(session, **msg_kwargs)
-            raw_messages = list(res.get("messages") or [])
-            raw_count = int(res.get("count", len(raw_messages)))
-            raw_total = int(res.get("total", raw_count))
-
-            messages = raw_messages
-            if not policy.is_empty:
-                messages = policy.filter_messages(messages, session_meta_map=meta_map)
-
-            if latest:
-                has_more = raw_total > raw_count
-                next_cursor = None
-            else:
-                has_more = (parsed_offset + raw_count) < raw_total or (
-                    raw_total == 0 and raw_count == eff_limit
+            if policy.is_empty:
+                res = reader.get_messages(
+                    session, limit=eff_limit, offset=parsed_offset, **base_kwargs
                 )
-                next_cursor = f"cursor_{parsed_offset + eff_limit}" if has_more else None
+                messages = list(res.get("messages") or [])
+                raw_count = int(res.get("count", len(messages)))
+                visible_total = int(res.get("total", raw_count))
+                if latest:
+                    has_more = visible_total > raw_count
+                    next_cursor = None
+                else:
+                    has_more = (parsed_offset + raw_count) < visible_total or (
+                        visible_total == 0 and raw_count == eff_limit
+                    )
+                    next_cursor = f"cursor_{parsed_offset + eff_limit}" if has_more else None
+            else:
+                name_index = policy.build_name_meta_index(meta_map)
+                if latest:
+                    fetch_lim = min(1000, max(eff_limit * 4, eff_limit + 50))
+                    res = reader.get_messages(
+                        session, limit=fetch_lim, offset=0, **base_kwargs
+                    )
+                    raw_messages = list(res.get("messages") or [])
+                    raw_total = int(res.get("total", len(raw_messages)))
+                    filtered = [
+                        fm
+                        for fm in (
+                            policy.filter_message(m, session_meta_map=meta_map, _name_index=name_index)
+                            for m in raw_messages
+                        )
+                        if fm is not None
+                    ]
+                    messages = (
+                        filtered[-eff_limit:]
+                        if order == "asc"
+                        else filtered[:eff_limit]
+                    )
+                    has_more = len(filtered) > eff_limit or raw_total > len(raw_messages)
+                    next_cursor = None
+                    visible_total = len(messages)
+                else:
+                    def _fetch_msg_page(lim: int, off: int) -> List[Dict[str, Any]]:
+                        page_res = reader.get_messages(
+                            session, limit=lim, offset=off, **base_kwargs
+                        )
+                        return list(page_res.get("messages") or [])
+
+                    messages, has_more = _filter_transform_paged_items(
+                        _fetch_msg_page,
+                        lambda m: policy.filter_message(
+                            m, session_meta_map=meta_map, _name_index=name_index
+                        ),
+                        limit=eff_limit,
+                        offset=parsed_offset,
+                    )
+                    visible_total = parsed_offset + len(messages)
+                    next_cursor = f"cursor_{parsed_offset + len(messages)}" if has_more else None
 
             messages, truncated, omitted_count = _apply_max_chars_budget(
-                messages, max_chars, keep_latest=(latest or order == "desc")
+                messages, max_chars, keep_tail=(latest and order == "asc")
             )
 
             payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "session": session,
                 "messages": messages,
-                "total": raw_total,
+                "total": visible_total,
                 "count": len(messages),
                 "offset": parsed_offset,
                 "limit": eff_limit,
@@ -1278,7 +1355,6 @@ def create_mcp_server(
             if refresh:
                 reader.refresh()
             policy = _get_privacy_policy()
-            dossier_builder.privacy_policy = policy
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
                 meta_map = _build_session_meta_map()
@@ -1292,7 +1368,8 @@ def create_mcp_server(
                         "format": format,
                         "freshness": int(time.time()),
                     }
-            built = dossier_builder.build(contact, days=eff_days, max_messages=eff_max)
+            builder = _new_dossier_builder(policy)
+            built = builder.build(contact, days=eff_days, max_messages=eff_max)
             if not policy.is_empty and isinstance(built, dict):
                 built = _filter_dossier_payload(policy, built, meta_map)
                 if built.get("excluded"):
@@ -1349,6 +1426,8 @@ def create_mcp_server(
                     "freshness": int(time.time()),
                 }
 
+            raw_total_box: Dict[str, Optional[int]] = {"total": None}
+
             def _fetch(lim: int, off: int) -> List[Dict[str, Any]]:
                 if query and query.strip():
                     raw = favorites_reader.search_favorites(
@@ -1358,13 +1437,22 @@ def create_mcp_server(
                     raw = favorites_reader.list_favorites(
                         limit=lim, offset=off, type_filter=fav_type, tag=tag
                     )
-                return list(raw.get("favorites") or []) if isinstance(raw, Mapping) else []
+                if isinstance(raw, Mapping):
+                    if raw.get("total") is not None and raw_total_box["total"] is None:
+                        raw_total_box["total"] = int(raw["total"])
+                    return list(raw.get("favorites") or [])
+                return []
 
             policy = _get_privacy_policy()
             if policy.is_empty:
                 fetched = _fetch(eff_limit + 1, eff_offset)
                 has_more = len(fetched) > eff_limit
                 favs = fetched[:eff_limit]
+                total_out = (
+                    raw_total_box["total"]
+                    if raw_total_box["total"] is not None
+                    else len(favs)
+                )
             else:
                 meta_map = _build_session_meta_map()
                 favs, has_more = _filter_paged_items(
@@ -1374,12 +1462,14 @@ def create_mcp_server(
                     offset=eff_offset,
                     max_batch=500,
                 )
+                total_out = len(favs)
             return {
                 "schema": "wechat.core.v1",
                 "available": True,
                 "query": query,
                 "favorites": favs,
-                "total": len(favs),
+                "count": len(favs),
+                "total": total_out,
                 "limit": eff_limit,
                 "offset": eff_offset,
                 "has_more": has_more,
@@ -1459,7 +1549,7 @@ def create_mcp_server(
         limit: int = 50,
         offset: int = 0,
         refresh: bool = True,
-        compact: bool = False,
+        compact: bool = True,
     ) -> dict:
         """List withdrawn messages with the body kept; refresh syncs first (60 s cache)."""
         def _impl() -> dict:
@@ -1608,9 +1698,12 @@ def create_mcp_server(
                         return []
                     return batch
 
-                res, has_more = _filter_paged_items(
+                name_index = policy.build_name_meta_index(meta_map)
+                res, has_more = _filter_transform_paged_items(
                     _fetch_session_search,
-                    lambda msg: bool(policy.filter_messages([msg], session_meta_map=meta_map)),
+                    lambda msg: policy.filter_message(
+                        msg, session_meta_map=meta_map, _name_index=name_index
+                    ),
                     limit=eff_limit,
                     offset=parsed_offset,
                 )
@@ -1628,8 +1721,23 @@ def create_mcp_server(
                     compact=compact,
                 )
                 if not supported and parsed_offset > 0:
+                    need_lim = min(1000, parsed_offset + eff_limit + 1)
+                    if need_lim > fetch_lim:
+                        raw, _ = _search_reader(
+                            query,
+                            limit=need_lim,
+                            offset=0,
+                            session=session,
+                            since_time=since_val,
+                            until_time=until,
+                            type_=type_,
+                            sender=sender,
+                            compact=compact,
+                        )
                     res = raw[parsed_offset : parsed_offset + eff_limit]
-                    has_more = len(raw) > parsed_offset + eff_limit
+                    has_more = len(raw) > parsed_offset + eff_limit or (
+                        need_lim == 1000 and len(raw) == 1000
+                    )
                 else:
                     has_more = len(raw) > eff_limit or (eff_limit == 1000 and len(raw) == 1000)
                     res = raw[:eff_limit]
@@ -1697,14 +1805,29 @@ def create_mcp_server(
                     compact=compact,
                 )
                 if not supported and parsed_offset > 0:
+                    need_lim = min(1000, parsed_offset + eff_limit + 1)
+                    if need_lim > fetch_lim:
+                        raw, _ = _search_reader(
+                            query,
+                            limit=need_lim,
+                            offset=0,
+                            since_time=since_val,
+                            until_time=until,
+                            type_=type_,
+                            sender=sender,
+                            compact=compact,
+                        )
                     res = raw[parsed_offset : parsed_offset + eff_limit]
-                    has_more = len(raw) > parsed_offset + eff_limit
+                    has_more = len(raw) > parsed_offset + eff_limit or (
+                        need_lim == 1000 and len(raw) == 1000
+                    )
                 else:
                     has_more = len(raw) > eff_limit or (eff_limit == 1000 and len(raw) == 1000)
                     res = raw[:eff_limit]
                 scanned = len(res)
             else:
                 meta_map = _build_session_meta_map()
+                name_index = policy.build_name_meta_index(meta_map)
                 offset_supported_flag = {"val": None}
 
                 def _fetch_all_search(lim: int, off: int) -> List[Dict[str, Any]]:
@@ -1751,23 +1874,33 @@ def create_mcp_server(
                     res = filtered_all[parsed_offset : parsed_offset + eff_limit]
                     has_more = len(filtered_all) > parsed_offset + eff_limit or len(raw_res) == fetch_limit
                 else:
-                    # We already fetched first_raw starting at parsed_offset if len < probe_limit, or page across full filtered items.
                     if parsed_offset == 0:
-                        kept_first = policy.filter_messages(first_raw, session_meta_map=meta_map)
+                        kept_first = [
+                            fm
+                            for fm in (
+                                policy.filter_message(m, session_meta_map=meta_map, _name_index=name_index)
+                                for m in first_raw
+                            )
+                            if fm is not None
+                        ]
                         if len(kept_first) > eff_limit or len(first_raw) < probe_limit:
                             res = kept_first[:eff_limit]
                             has_more = len(kept_first) > eff_limit
                         else:
-                            res, has_more = _filter_paged_items(
+                            res, has_more = _filter_transform_paged_items(
                                 _fetch_all_search,
-                                lambda msg: bool(policy.filter_messages([msg], session_meta_map=meta_map)),
+                                lambda msg: policy.filter_message(
+                                    msg, session_meta_map=meta_map, _name_index=name_index
+                                ),
                                 limit=eff_limit,
                                 offset=0,
                             )
                     else:
-                        res, has_more = _filter_paged_items(
+                        res, has_more = _filter_transform_paged_items(
                             _fetch_all_search,
-                            lambda msg: bool(policy.filter_messages([msg], session_meta_map=meta_map)),
+                            lambda msg: policy.filter_message(
+                                msg, session_meta_map=meta_map, _name_index=name_index
+                            ),
                             limit=eff_limit,
                             offset=parsed_offset,
                         )
@@ -2948,7 +3081,6 @@ def create_mcp_server(
         def _impl() -> dict:
             decoded = unquote(contact)
             policy = _get_privacy_policy()
-            dossier_builder.privacy_policy = policy
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
                 meta_map = _build_session_meta_map()
@@ -2956,7 +3088,7 @@ def create_mcp_server(
                     policy, decoded, meta_map, is_group=False
                 ):
                     return {"schema": "wechat.core.v1", "found": False, "excluded": True}
-            built = dossier_builder.build(decoded)
+            built = _new_dossier_builder(policy).build(decoded)
             if not policy.is_empty and isinstance(built, dict):
                 return _filter_dossier_payload(policy, built, meta_map)
             return built
@@ -3004,13 +3136,12 @@ def create_mcp_server(
     )
     def prompt_pre_meeting_brief(contact: str, days: int = 90) -> str:
         policy = _get_privacy_policy()
-        dossier_builder.privacy_policy = policy
         meta_map = _build_session_meta_map() if not policy.is_empty else {}
         if not policy.is_empty and _is_target_excluded_with_name_fallback(
             policy, contact, meta_map, is_group=False
         ):
             return "Contact is excluded by privacy policy."
-        dossier = safe(dossier_builder.build, contact, days=days)
+        dossier = safe(_new_dossier_builder(policy).build, contact, days=days)
         if dossier.get("schema") == "wechat.core.error.v1":
             return f"Could not build dossier for '{contact}': {dossier.get('message', '')}"
         if not policy.is_empty and isinstance(dossier, dict):
