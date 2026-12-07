@@ -148,9 +148,16 @@ class RecallArchive:
             self._processed_tip_ids = {r[0] for r in cur.fetchall()}
         self._db_initialized = True
 
+    def _fetch_recent_messages(self, session: str, limit: int = 1000) -> Any:
+        """Fetch latest messages, falling back cleanly for minimal reader mocks."""
+        try:
+            return self.reader.get_messages(session, limit=limit, latest=True)
+        except TypeError:
+            return self.reader.get_messages(session, limit=limit)
+
     def index_current_messages(self, session: str) -> None:
-        """Pre-index current messages for diff-based detection."""
-        data = self.reader.get_messages(session, limit=1000)
+        """Pre-index latest messages for diff-based detection."""
+        data = self._fetch_recent_messages(session, limit=1000)
         msgs = data.get("messages", []) if isinstance(data, dict) else []
         self._indexed_msgs[session] = {
             m["server_id"]: m for m in msgs if m.get("server_id")
@@ -270,7 +277,7 @@ class RecallArchive:
 
     def _scan_session(self, session: str) -> List[Dict[str, Any]]:
         detected: List[Dict[str, Any]] = []
-        current_data = self.reader.get_messages(session, limit=1000)
+        current_data = self._fetch_recent_messages(session, limit=1000)
         current_msgs = (
             current_data.get("messages", []) if isinstance(current_data, dict) else []
         )
@@ -450,6 +457,51 @@ class RecallArchive:
                 )
         self._processed_tip_ids.add(tip_server_id)
 
+    @staticmethod
+    def _sanitize_recall_record(rec: Dict[str, Any]) -> Dict[str, Any]:
+        from wechat_mcp.db.message_format import format_message_for_agent
+
+        raw_content = rec.get("content") or ""
+        sender_wxid = rec.get("sender_wxid")
+        low = str(raw_content).lower()
+        if "<appmsg" in low or "<refermsg" in low:
+            msg_type = 49
+        elif "<img" in low:
+            msg_type = 3
+        elif "<emoji" in low:
+            msg_type = 47
+        elif "<voicemsg" in low:
+            msg_type = 34
+        elif "<videomsg" in low:
+            msg_type = 43
+        elif "<location" in low:
+            msg_type = 48
+        elif "<sysmsg" in low or "<revokemsg" in low:
+            msg_type = 10000
+        elif "<voip" in low:
+            msg_type = 50
+        else:
+            msg_type = 1
+        fmt = format_message_for_agent(raw_content, msg_type, sender_wxid=sender_wxid)
+        out = dict(rec)
+        out["content"] = fmt["text"]
+
+        media_path = out.get("media_path")
+        if isinstance(media_path, str):
+            mp_low = media_path.lower()
+            if (
+                mp_low.startswith(("http://", "https://"))
+                and (
+                    "qpic.cn" in mp_low
+                    or "qq.com" in mp_low
+                    or "authkey=" in mp_low
+                    or "aeskey=" in mp_low
+                    or "token=" in mp_low
+                )
+            ) or "aeskey" in mp_low:
+                out["media_path"] = None
+        return out
+
     def list_recalls(
         self,
         limit: int = 50,
@@ -457,6 +509,8 @@ class RecallArchive:
         session: Optional[str] = None,
         since: Optional[int] = None,
         offset: int = 0,
+        *,
+        compact: bool = False,
     ) -> List[Dict[str, Any]]:
         """List preserved recalled messages."""
         if self.archive_path.is_symlink():
@@ -492,7 +546,7 @@ class RecallArchive:
                 if not self._db_initialized:
                     return []
                 raise
-            return [
+            rows = [
                 {
                     "server_id": r[0],
                     "session": r[1],
@@ -507,6 +561,9 @@ class RecallArchive:
                 }
                 for r in cur.fetchall()
             ]
+            if compact:
+                return [self._sanitize_recall_record(row) for row in rows]
+            return rows
 
     def get_recall_stats(self) -> Dict[str, Any]:
         """Return recall archive statistics."""

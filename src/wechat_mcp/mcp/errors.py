@@ -26,7 +26,7 @@ logger = logging.getLogger("wechat_mcp.mcp.errors")
 ERROR_SCHEMA = "wechat.core.error.v1"
 
 # Patterns for sensitive data redaction
-_WXID_PATTERN = re.compile(r"wxid_[a-zA-Z0-9]{10,}")
+_WXID_PATTERN = re.compile(r"wxid_[a-zA-Z0-9_-]{6,}")
 _PATH_PATTERN = re.compile(r"/Users/[^/\s'\"]+")
 _HOME_PATH_PATTERN = re.compile(r"/home/[^/\s'\"]+")
 _WIN_PATH_PATTERN = re.compile(r"[A-Za-z]:\\Users\\[^\\\s'\"]+")

@@ -374,3 +374,74 @@ def test_safe_error_actionable_hints_preserve_contract():
     custom_err = safe_error("fail", hint="check /Users/mock/cfg", retryable=False)
     assert custom_err["hint"] == "check /Users/[USER]/cfg"
     assert custom_err["retryable"] is False
+
+    short_wxid_err = safe_error("lookup failed for wxid_alice01")
+    assert "wxid_alice01" not in short_wxid_err["message"]
+    assert "[REDACTED_WXID]" in short_wxid_err["message"]
+
+
+def test_p2_redaction_and_edge_cases(tmp_path: Path):
+    # 1. Type 50 voip call, empty sysmsg with aeskey, and unknown XML type never leak raw XML/secrets
+    assert format_message_for_agent('<voip><aeskey>SECRET</aeskey></voip>', 50)["text"] == "[语音/视频通话]"
+    assert format_message_for_agent('<sysmsg aeskey="SECRET"></sysmsg>', 10000)["text"] == "[系统消息]"
+    assert format_message_for_agent('<msg><custom aeskey="SECRET"/></msg>', 99)["text"] == "[类型99消息]"
+    assert format_message_for_agent('<msg aeskey="SECRET" unclosed', 99)["text"] == "[类型99消息]"
+
+    # 2. Quote reply without displayname never leaks fromusr wxid
+    q_fmt = format_message_for_agent(
+        "<msg><appmsg><title>Noted</title><type>57</type>"
+        "<refermsg><type>1</type><svrid>11</svrid><fromusr>wxid_secret_sender</fromusr>"
+        "<content>original text</content></refermsg></appmsg></msg>",
+        49,
+    )
+    assert "wxid_secret_sender" not in q_fmt["text"]
+    assert q_fmt["quoted"]["sender"] == ""
+
+    # 3. strip_group_sender_prefix strips wxid_...:\n even without sender_wxid
+    assert strip_group_sender_prefix("wxid_fallback01:\nplain group message") == "plain group message"
+
+    # 4. mp.weixin.qq.com preserves canonical article query params and strips auth params
+    wx_art = format_message_for_agent(
+        "<msg><appmsg><title>Deep Dive</title><type>5</type>"
+        "<url>https://mp.weixin.qq.com/s?__biz=MzA=&amp;mid=123&amp;idx=1&amp;sn=abc&amp;chksm=SECRET&amp;pass_ticket=TOK</url>"
+        "</appmsg></msg>",
+        49,
+    )
+    assert wx_art["url"] == "https://mp.weixin.qq.com/s?__biz=MzA%3D&mid=123&idx=1&sn=abc"
+    assert "SECRET" not in wx_art["url"]
+    assert "TOK" not in wx_art["url"]
+
+    # 5. list_chats without session.db sorts across ALL tables before slicing offset/limit
+    no_sess_dir = tmp_path / "no_session_db"
+    msg_dir = no_sess_dir / "message"
+    msg_dir.mkdir(parents=True)
+    t_old = "Msg_" + "0" * 32
+    t_new = "Msg_" + "f" * 32
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(300);")
+        _create_msg_table(db, t_old)
+        _create_msg_table(db, t_new)
+        db.execute(f'INSERT INTO "{t_old}" VALUES (1, 1, 1, 1, 1, 100, 2, "", "old", NULL, 0, 0);')
+        db.execute(f'INSERT INTO "{t_new}" VALUES (1, 2, 1, 1, 1, 300, 2, "", "new", NULL, 0, 0);')
+        db.commit()
+    no_sess_reader = HistoryReader(no_sess_dir)
+    top1 = no_sess_reader.list_chats(limit=1)
+    assert len(top1) == 1
+    assert top1[0]["username"] == t_new
+    assert top1[0]["last_timestamp"] == 300
+
+    # 6. Malformed SessionTable.last_timestamp does not abort _ensure_table_map
+    mal_dir = tmp_path / "malformed_ts"
+    (mal_dir / "message").mkdir(parents=True)
+    (mal_dir / "session").mkdir(parents=True)
+    with sqlite3.connect(mal_dir / "session" / "session.db") as sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp TEXT, last_msg_sender TEXT);"
+        )
+        sdb.execute("INSERT INTO SessionTable VALUES ('wxid_badts1', 1, 0, '', 'not_an_int', '');")
+        sdb.execute("INSERT INTO SessionTable VALUES ('wxid_goodts2', 1, 0, '', 500, '');")
+        sdb.commit()
+    mal_reader = HistoryReader(mal_dir)
+    assert mal_reader.resolve_table_info(md5_table("wxid_goodts2"))["last_timestamp"] == 500
+

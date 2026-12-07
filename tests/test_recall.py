@@ -540,4 +540,60 @@ def test_recall_archive_create_if_missing_false_zero_write(tmp_path: Path):
     assert ro_archive.get_recall_stats()["total"] == 1
 
 
+def test_recall_scans_latest_window_past_1000_and_compact_redacts_secrets(tmp_path: Path):
+    """Ensure scan/index read latest messages on >1000-msg HistoryReader and compact strips CDN/AES."""
+    from wechat_mcp.db.reader import HistoryReader
+    from wechat_mcp.db.shards import md5_table
+
+    db_dir = tmp_path / "decrypted"
+    msg_dir = db_dir / "message"
+    msg_dir.mkdir(parents=True)
+    session = "room_large@chatroom"
+    tname = md5_table(session)
+
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        db.execute("INSERT INTO TimeStamp VALUES(2000);")
+        db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (1, 'wxid_user1', 0);")
+        db.execute(
+            f"""
+            CREATE TABLE "{tname}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        rows = [
+            (i, i, 1, i, 1, 1000 + i, 2, "", f"msg {i}", None, 0, 0)
+            for i in range(1, 1006)
+        ]
+        xml_secret = (
+            '<msg><img md5="abc" aeskey="AES_SECRET_KEY" '
+            'cdnurl="https://mmbiz.qpic.cn/mmbiz_png/x?authkey=AUTH_SECRET" width="320" height="240"/></msg>'
+        )
+        rows.append((1006, 1006, 3, 1006, 1, 2006, 2, "", xml_secret, None, 0, 0))
+        rows.append((1007, 1007, 10000, 1007, 1, 2007, 2, "", "user1 撤回了一条消息", None, 0, 0))
+        db.executemany(
+            f'INSERT INTO "{tname}" VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);',
+            rows,
+        )
+        db.commit()
+
+    reader = HistoryReader(db_dir)
+    archive = RecallArchive(db_dir, reader=reader)
+    detected = archive.scan(session)
+    assert len(detected) == 1
+    assert detected[0]["server_id"] == 1006
+
+    compact_rows = archive.list_recalls(compact=True)
+    assert len(compact_rows) == 1
+    assert compact_rows[0]["content"] == "[图片 320x240]"
+    assert compact_rows[0]["media_path"] is None
+    assert "AES_SECRET_KEY" not in compact_rows[0]["content"]
+
+
+
 

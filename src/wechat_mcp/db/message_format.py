@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.favorites import _strip_sensitive_url
@@ -25,12 +26,14 @@ from wechat_mcp.db.favorites import _strip_sensitive_url
 _MAX_XML_CHARS = 65536
 _UNSAFE_XML_DECL_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _GROUP_PREFIX_STRICT_RE = re.compile(r"^([A-Za-z0-9_@.-]+):\r?\n(.*)$", re.DOTALL)
+_WXID_LINE_PREFIX_RE = re.compile(r"^wxid_[A-Za-z0-9_-]+:\r?\n(.*)$", re.DOTALL)
 _CUSTOM_LINK_TAG_RE = re.compile(r"<_wc_custom_link_[^>]*>(.*?)</_wc_custom_link_>", re.DOTALL)
 _XML_TAG_RE = re.compile(r"<[^>]+>")
 _SENSITIVE_ATTR_RE = re.compile(
     r"\b(?:aeskey|cdnmidimgurl|cdnthumburl|cdnbigimgurl|cdnfileurl|authkey|tpauthkey)\b",
     re.IGNORECASE,
 )
+_WEIXIN_ARTICLE_KEEP_PARAMS = ("__biz", "mid", "idx", "sn")
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -96,6 +99,9 @@ def strip_group_sender_prefix(content: str, sender_wxid: Optional[str] = None) -
         for sep in (f"{sender_wxid}:\n", f"{sender_wxid}:\r\n"):
             if content.startswith(sep):
                 return content[len(sep) :]
+    m_wxid = _WXID_LINE_PREFIX_RE.match(content)
+    if m_wxid:
+        return m_wxid.group(1)
     m = _GROUP_PREFIX_STRICT_RE.match(content)
     if m and m.group(2).lstrip().startswith("<"):
         return m.group(2)
@@ -117,6 +123,17 @@ def _safe_http_url(raw_url: str) -> str:
     low = cleaned.lower()
     if not (low.startswith("http://") or low.startswith("https://")):
         return ""
+    try:
+        parts = urlsplit(cleaned)
+        if (parts.hostname or "").lower() == "mp.weixin.qq.com":
+            kept = [
+                (k, v)
+                for k, v in parse_qsl(parts.query, keep_blank_values=False)
+                if k in _WEIXIN_ARTICLE_KEEP_PARAMS
+            ]
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), ""))
+    except Exception:
+        pass
     return _strip_sensitive_url(cleaned)
 
 
@@ -126,11 +143,13 @@ def _clean_sysmsg(body: str, root: Optional[ET.Element]) -> str:
         if repl:
             cleaned = _CUSTOM_LINK_TAG_RE.sub(r"\1", repl)
             cleaned = _XML_TAG_RE.sub("", cleaned).strip()
-            if cleaned:
+            if cleaned and not ("<" in body and _SENSITIVE_ATTR_RE.search(cleaned)):
                 return cleaned
     cleaned = _CUSTOM_LINK_TAG_RE.sub(r"\1", body)
     cleaned = _XML_TAG_RE.sub("", cleaned).strip()
-    return cleaned or body.strip()
+    if not cleaned or ("<" in body and _SENSITIVE_ATTR_RE.search(cleaned)):
+        return "[系统消息]"
+    return cleaned
 
 
 def _format_appmsg(
@@ -166,9 +185,9 @@ def _format_appmsg(
     des = _findtext_any(appmsg, "des")
     refermsg = appmsg.find("refermsg")
 
-    # 1. Quoted reply
+    # 1. Quoted reply (never expose raw fromusr wxid when displayname is absent)
     if app_type == 57 or refermsg is not None:
-        q_sender = _findtext_any(refermsg, "displayname", "fromusr") if refermsg is not None else ""
+        q_sender = _findtext_any(refermsg, "displayname") if refermsg is not None else ""
         q_raw = _findtext_any(refermsg, "content") if refermsg is not None else ""
         q_type = _optional_int(refermsg.findtext("type")) if refermsg is not None else None
         q_svrid = _optional_int(refermsg.findtext("svrid")) if refermsg is not None else None
@@ -414,6 +433,9 @@ def format_message_for_agent(
         text = f"[名片] {nickname}" if nickname else "[名片]"
         return {"text": _truncate_text(text, max_chars), "kind": "contact_card", "is_compact_summary": True}
 
+    if base_type == 50:
+        return {"text": "[语音/视频通话]", "kind": "voip_call", "is_compact_summary": True}
+
     if base_type in (10000, 10002):
         cleaned = _clean_sysmsg(body, root)
         return {
@@ -422,15 +444,29 @@ def format_message_for_agent(
             "is_compact_summary": "<" in body,
         }
 
-    # Unknown or fallback message types
+    # Unknown or fallback message types (never expose raw XML or embedded secrets)
     if root is not None:
         title = _findtext_any(root, ".//title", ".//des", ".//replacemsg")
-        if title:
+        if title and not _SENSITIVE_ATTR_RE.search(title):
             return {
                 "text": _truncate_text(title, max_chars),
                 "kind": f"type_{base_type}",
                 "is_compact_summary": True,
             }
+        return {
+            "text": f"[类型{base_type}消息]",
+            "kind": f"type_{base_type}",
+            "is_compact_summary": True,
+        }
+    if "<" in body and (
+        _SENSITIVE_ATTR_RE.search(body)
+        or body.lstrip().startswith(("<msg", "<?xml", "<sysmsg", "<voip"))
+    ):
+        return {
+            "text": f"[类型{base_type}消息]",
+            "kind": f"type_{base_type}",
+            "is_compact_summary": True,
+        }
     return {
         "text": _truncate_text(body.strip(), max_chars),
         "kind": f"type_{base_type}",

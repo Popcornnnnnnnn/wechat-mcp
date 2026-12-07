@@ -235,7 +235,10 @@ class HistoryReader:
                             if not uname:
                                 continue
                             tname = md5_table(uname)
-                            ts = int(last_ts or 0)
+                            try:
+                                ts = int(last_ts or 0)
+                            except (TypeError, ValueError):
+                                ts = 0
                             disp = self.sender.resolve_display_name(uname)
                             table_map[tname] = {
                                 "session": uname,
@@ -502,8 +505,7 @@ class HistoryReader:
                 conn = self.shards.get_connection()
                 attached_tables = set(self.shards.list_chat_tables())
                 overflow_tables = self.shards.get_overflow_tables()
-                candidates = chat_tables if q_low or since_time is not None or is_group is not None else chat_tables[offset : offset + limit]
-                for tname in candidates:
+                for tname in chat_tables:
                     tinfo = self.resolve_table_info(tname)
                     resolved_uname = tinfo["session"] or tname
                     resolved_disp = tinfo["chat_name"] if tinfo["session"] else tname
@@ -551,8 +553,7 @@ class HistoryReader:
                         }
                     )
                 results.sort(key=lambda x: x["last_timestamp"], reverse=True)
-                if q_low or since_time is not None or is_group is not None:
-                    results = results[offset : offset + limit]
+                results = results[offset : offset + limit]
 
             return results
 
@@ -1173,7 +1174,7 @@ class HistoryReader:
         compact: bool = False,
         order_by_recency: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Search across chat history (recency-ordered, filter pushdown) and decompressed content."""
+        """Search chat history (scans chats by session recency, newest-first within each chat)."""
         limit = max(1, min(limit, 1000))
         offset = max(0, int(offset))
         if not query or not query.strip():
