@@ -67,6 +67,7 @@ _WAL_WORDS_LE = struct.Struct("<II")
 _WAL_WORDS_BE = struct.Struct(">II")
 _WAL_WORDS_LE_64 = struct.Struct("<" + "II" * 8)
 _WAL_WORDS_BE_64 = struct.Struct(">" + "II" * 8)
+_CLONEFILE_LOCK = threading.Lock()
 _CLONEFILE_FN = None
 _CLONEFILE_CHECKED = False
 
@@ -77,15 +78,18 @@ def _clonefile_apfs(src: Path, dst: Path) -> bool:
     if sys.platform != "darwin":
         return False
     if not _CLONEFILE_CHECKED:
-        _CLONEFILE_CHECKED = True
-        try:
-            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            fn = libc.clonefile
-            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-            fn.restype = ctypes.c_int
-            _CLONEFILE_FN = fn
-        except Exception:
-            _CLONEFILE_FN = None
+        with _CLONEFILE_LOCK:
+            if not _CLONEFILE_CHECKED:
+                try:
+                    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                    fn = libc.clonefile
+                    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                    fn.restype = ctypes.c_int
+                    _CLONEFILE_FN = fn
+                except Exception:
+                    _CLONEFILE_FN = None
+                finally:
+                    _CLONEFILE_CHECKED = True
     if _CLONEFILE_FN is None:
         return False
     try:
@@ -348,16 +352,21 @@ def parse_committed_wal_frames(
     page_size: Optional[int] = None,
 ) -> Tuple[Dict[int, bytes], int]:
     """Validate SQLite WAL header & frames and return (committed_pages, committed_db_size)."""
-    if not wal_path.is_file():
-        return {}, 0
+    if wal_path.is_symlink():
+        raise ValueError(f"Refusing symlink WAL file: {wal_path.name}")
     try:
-        wal_size = wal_path.stat().st_size
-    except OSError:
+        fd = os.open(wal_path, _NOFOLLOW_FLAGS)
+    except FileNotFoundError:
         return {}, 0
-    if wal_size < 32:
-        return {}, 0
+    except OSError as exc:
+        raise ValueError(f"Cannot safely open WAL file {wal_path.name}: {exc}") from exc
 
-    with open(wal_path, "rb", buffering=1024 * 1024) as f_wal:
+    with os.fdopen(fd, "rb", buffering=1024 * 1024) as f_wal:
+        st = os.fstat(f_wal.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular WAL file: {wal_path.name}")
+        if st.st_size < 32:
+            return {}, 0
         hdr = f_wal.read(32)
         if len(hdr) < 32:
             return {}, 0
@@ -597,16 +606,22 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
             if src.has_wal and src.wal_size > 0 and src.wal_mtime > dst_mtime:
                 return True
         else:
-            src_st = src.stat()
+            src_st = os.lstat(src)
+            if not stat.S_ISREG(src_st.st_mode):
+                return True
             if src_st.st_mtime > dst_mtime:
                 return True
             wal_p = Path(str(src) + "-wal")
             try:
-                wal_st = wal_p.stat()
-                if stat.S_ISREG(wal_st.st_mode) and wal_st.st_size > 0 and wal_st.st_mtime > dst_mtime:
+                wal_st = os.lstat(wal_p)
+                if not stat.S_ISREG(wal_st.st_mode):
                     return True
-            except OSError:
+                if wal_st.st_size > 0 and wal_st.st_mtime > dst_mtime:
+                    return True
+            except FileNotFoundError:
                 pass
+            except OSError:
+                return True
     except OSError:
         return True
     return False
@@ -744,24 +759,32 @@ def _try_incremental_wal_sync(
 
     staged_dst = tmp_dir / "staged.db"
     cloned = _clonefile_apfs(dst_path, staged_dst)
+    if cloned:
+        cloned_st = _stat_regular_nofollow(staged_dst)
+        cloned = cloned_st is not None and cloned_st.st_size == dst_st.st_size
     if not cloned and sys.platform == "darwin":
         staged_dst.unlink(missing_ok=True)
         try:
             cp_res = subprocess.run(
-                ["/bin/cp", "-c", str(dst_path), str(staged_dst)],
+                ["/bin/cp", "-c", "--", str(dst_path), str(staged_dst)],
                 capture_output=True,
+                timeout=30,
                 check=False,
             )
+            copied_st = _stat_regular_nofollow(staged_dst)
             cloned = (
                 cp_res.returncode == 0
-                and staged_dst.is_file()
-                and staged_dst.stat().st_size == dst_st.st_size
+                and copied_st is not None
+                and copied_st.st_size == dst_st.st_size
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             cloned = False
     if not cloned:
         staged_dst.unlink(missing_ok=True)
         shutil.copyfile(dst_path, staged_dst)
+        copied_st = _stat_regular_nofollow(staged_dst)
+        if copied_st is None or copied_st.st_size != dst_st.st_size:
+            return False
 
     pad_zeros = b"\x00" * reserve
     with open(staged_dst, "r+b") as f_out:

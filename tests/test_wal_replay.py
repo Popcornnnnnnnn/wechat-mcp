@@ -16,6 +16,7 @@
 """Comprehensive tests for SQLite WAL replay, incremental WAL sync, and crypto hardening."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sqlite3
@@ -27,6 +28,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests.conftest import create_empty_sqlite_db_with_reserve
+from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
 from wechat_mcp.config import WeChatConfig
 from wechat_mcp.crypto.decrypt import (
     HMAC_SZ,
@@ -474,3 +476,55 @@ def test_sync_audit_hardening(tmp_path: Path):
     )
     loaded = SyncManager(cfg).load_keys()
     assert loaded == {"good/entry.db": key.hex()}
+
+    # 7. Symlinked WAL rejected by parse_committed_wal_frames and treated as stale by is_stale
+    real_wal = tmp_path / "real.wal"
+    real_wal.write_bytes(_build_wal_bytes([(1, 1, b"Z" * PAGE_SZ)]))
+    sym_wal = tmp_path / "sym.db-wal"
+    sym_wal.symlink_to(real_wal)
+    with pytest.raises(ValueError, match="symlink"):
+        parse_committed_wal_frames(sym_wal)
+
+    sym_src_db = tmp_path / "sym_target.db"
+    sym_src_db.write_bytes(b"\x00" * PAGE_SZ)
+    ok_dst = tmp_path / "ok_dst.db"
+    ok_dst.write_bytes(b"\x00" * PAGE_SZ)
+    sym_src_wal = Path(str(sym_src_db) + "-wal")
+    sym_src_wal.symlink_to(real_wal)
+    assert is_stale(sym_src_db, ok_dst) is True
+
+
+def test_concurrent_sync_same_destination_target_lock(tmp_path: Path):
+    key = b"\x88" * 32
+    src_db = tmp_path / "src" / "msg.db"
+    generate_synthetic_encrypted_db(
+        key,
+        sql_script="CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES(1, 'concurrent');",
+        output_path=src_db,
+    )
+    dst_db = tmp_path / "dec" / "msg.db"
+    entry = DatabaseEntry(
+        rel_path="msg.db",
+        abs_path=src_db,
+        category=DatabaseCategory.CORE_MESSAGE,
+        is_encrypted=True,
+        has_wal=False,
+        wal_size=0,
+        mtime=src_db.stat().st_mtime,
+        wal_mtime=0.0,
+    )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(sync_database_file, entry, dst_db, key, force=(i % 2 == 0))
+            for i in range(6)
+        ]
+        results = [f.result() for f in futures]
+
+    assert all(r.status in (SyncStatus.SYNCED, SyncStatus.UP_TO_DATE) for r in results)
+    assert dst_db.is_file()
+    assert Path(str(dst_db) + ".syncstate.json").stat().st_mode & 0o777 == 0o600
+    with sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True) as conn:
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+        assert conn.execute("SELECT v FROM t;").fetchall() == [("concurrent",)]
+    assert list(dst_db.parent.glob(".wxmcp_sync_*")) == []

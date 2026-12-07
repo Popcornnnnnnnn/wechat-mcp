@@ -426,6 +426,7 @@ class HistoryReader:
             else:
                 total_count = 0
                 all_rows = []
+                fetch_cap = offset + limit
                 if in_attached:
                     try:
                         total_count += conn.execute(
@@ -438,9 +439,10 @@ class HistoryReader:
                                    WCDB_CT_message_content, _shard
                             FROM "v_{tname}"
                             {where_sql}
-                            ORDER BY create_time ASC, sort_seq ASC;
+                            ORDER BY create_time ASC, sort_seq ASC
+                            LIMIT ?;
                             """,
-                            params,
+                            (*params, fetch_cap),
                         ).fetchall()
                         all_rows.extend((r, r[11] or "main") for r in rows)
                     except Exception as e:
@@ -458,9 +460,10 @@ class HistoryReader:
                                    WCDB_CT_message_content, NULL
                             FROM "{tname}"
                             {where_sql}
-                            ORDER BY create_time ASC, sort_seq ASC;
+                            ORDER BY create_time ASC, sort_seq ASC
+                            LIMIT ?;
                             """,
-                            params,
+                            (*params, fetch_cap),
                         ).fetchall()
                         all_rows.extend((r, shard_tag) for r in rows)
                     except Exception as e:
@@ -547,12 +550,26 @@ class HistoryReader:
             query_lower = query.lower()
             ensure_view = self.shards.ensure_table_view
             resolve_sender = self.sender.resolve
-            decomp_fn = _fast_decompress if decompress_content is _ORIG_DECOMPRESS_CONTENT else decompress_content
+            use_fast_decomp = decompress_content is _ORIG_DECOMPRESS_CONTENT
+            decomp_fn = _fast_decompress if use_fast_decomp else decompress_content
             batch_size = 500
             append_result = results.append
 
             for tname in target_tables:
                 sources: List[Tuple[sqlite3.Connection, str, Optional[str]]] = []
+                for shard_tag, oconn in reversed(overflow_tables.get(tname, ())):
+                    sources.append(
+                        (
+                            oconn,
+                            f"""
+                            SELECT local_id, server_id, local_type, create_time, message_content,
+                                   compress_content, WCDB_CT_message_content, NULL, real_sender_id
+                            FROM "{tname}"
+                            ORDER BY create_time DESC
+                            """,
+                            shard_tag,
+                        )
+                    )
                 if tname in attached_tables and ensure_view(tname):
                     sources.append(
                         (
@@ -564,19 +581,6 @@ class HistoryReader:
                             ORDER BY create_time DESC
                             """,
                             None,
-                        )
-                    )
-                for shard_tag, oconn in overflow_tables.get(tname, ()):
-                    sources.append(
-                        (
-                            oconn,
-                            f"""
-                            SELECT local_id, server_id, local_type, create_time, message_content,
-                                   compress_content, WCDB_CT_message_content, NULL, real_sender_id
-                            FROM "{tname}"
-                            ORDER BY create_time DESC
-                            """,
-                            shard_tag,
                         )
                     )
 
@@ -606,7 +610,8 @@ class HistoryReader:
                                     mc = r[4]
                                     cc = r[5]
                                     if (
-                                        (cc is None or cc == b"")
+                                        use_fast_decomp
+                                        and (cc is None or cc == b"")
                                         and type(mc) is str
                                         and len(mc) * 4 <= MAX_CONTENT_BYTES
                                     ):

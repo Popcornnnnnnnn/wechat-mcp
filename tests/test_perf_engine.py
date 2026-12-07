@@ -464,3 +464,163 @@ def test_multimodal_index_chats_incremental_cursor(tmp_path: Path):
     assert idx.search("signoff", kind="chat")["total"] == 1
 
     reader.shards.close()
+
+
+def test_vision_ocr_rejects_symlinks_and_nonzero_exit_fallback(tmp_path: Path):
+    img1 = tmp_path / "img1.png"
+    img2 = tmp_path / "img2.png"
+    img1.write_bytes(b"PNG1")
+    img2.write_bytes(b"PNG2")
+
+    fake_swift = tmp_path / "swift"
+    fake_swift.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_swift.chmod(0o755)
+    fake_swiftc = tmp_path / "swiftc"
+    fake_swiftc.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_swiftc.chmod(0o755)
+
+    # 1. Symlinked cache_dir must be rejected without touching target directory
+    real_target_dir = tmp_path / "real_target_dir"
+    real_target_dir.mkdir()
+    sym_cache_dir = tmp_path / "sym_cache_dir"
+    sym_cache_dir.symlink_to(real_target_dir)
+
+    seen_calls = []
+
+    def track_calls(argv, **kwargs):
+        seen_calls.append(argv)
+        if argv[0] == str(fake_swift):
+            payload = {p: "FALLBACK_SYM_DIR" for p in argv[2:]}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        raise AssertionError(f"Unexpected invocation: {argv}")
+
+    b_sym_dir = VisionOCRBackend(
+        swift_bin=str(fake_swift),
+        cache_dir=sym_cache_dir,
+        swiftc_bin=str(fake_swiftc),
+    )
+    with (
+        patch("wechat_mcp.db.multimodal_index.sys.platform", "darwin"),
+        patch("wechat_mcp.db.multimodal_index.subprocess.run", side_effect=track_calls),
+    ):
+        assert b_sym_dir.extract_batch([img1]) == {str(img1): "FALLBACK_SYM_DIR"}
+    assert list(real_target_dir.iterdir()) == []
+    assert seen_calls[0][:2] == [str(fake_swift), "-"]
+
+    # 2. Symlinked cached binary inside real cache_dir must be rejected
+    real_cache = tmp_path / "real_cache"
+    real_cache.mkdir()
+    evil_bin = tmp_path / "evil_bin"
+    evil_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    evil_bin.chmod(0o755)
+
+    b_sym_bin = VisionOCRBackend(
+        swift_bin=str(fake_swift),
+        cache_dir=real_cache,
+        swiftc_bin=str(fake_swiftc),
+    )
+    sym_target = b_sym_bin._cache_binary_path()
+    sym_target.symlink_to(evil_bin)
+
+    seen_calls.clear()
+    with (
+        patch("wechat_mcp.db.multimodal_index.sys.platform", "darwin"),
+        patch("wechat_mcp.db.multimodal_index.subprocess.run", side_effect=track_calls),
+    ):
+        assert b_sym_bin.extract_batch([img1]) == {str(img1): "FALLBACK_SYM_DIR"}
+    assert sym_target.is_symlink()
+    assert seen_calls[0][:2] == [str(fake_swift), "-"]
+
+    # 3. Non-zero exit from compiled binary invalidates/unlinks it and falls back cleanly
+    runtime_cache = tmp_path / "runtime_cache"
+    b_exit = VisionOCRBackend(
+        swift_bin=str(fake_swift),
+        batch_size=1,
+        cache_dir=runtime_cache,
+        swiftc_bin=str(fake_swiftc),
+    )
+    cached_path = b_exit._cache_binary_path()
+    runtime_invocations = []
+
+    def compiled_nonzero_then_swift(argv, **kwargs):
+        runtime_invocations.append(argv)
+        if argv[0] == str(fake_swiftc):
+            out_bin = Path(argv[argv.index("-o") + 1])
+            out_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[0] == str(cached_path):
+            return subprocess.CompletedProcess(argv, 134, stdout="", stderr="dyld crash")
+        assert argv[:2] == [str(fake_swift), "-"]
+        payload = {p: f"OK:{Path(p).name}" for p in argv[2:]}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    with (
+        patch("wechat_mcp.db.multimodal_index.sys.platform", "darwin"),
+        patch("wechat_mcp.db.multimodal_index.subprocess.run", side_effect=compiled_nonzero_then_swift),
+    ):
+        res = b_exit.extract_batch([img1, img2])
+
+    assert res == {str(img1): "OK:img1.png", str(img2): "OK:img2.png"}
+    assert not cached_path.exists()
+    # Compiled binary attempted once, then both chunks ran via swift -
+    assert sum(1 for a in runtime_invocations if a[0] == str(cached_path)) == 1
+    assert sum(1 for a in runtime_invocations if a[:2] == [str(fake_swift), "-"]) == 2
+
+
+def test_multimodal_index_chats_partial_limit_and_overflow_shards(tmp_path: Path):
+    db_root = tmp_path / "db_storage"
+    msg_dir = db_root / "message"
+    msg_dir.mkdir(parents=True)
+
+    user = "wxid_alice"
+    tname = md5_table(user)
+    for i in range(12):
+        with sqlite3.connect(msg_dir / f"message_{i}.db") as mdb:
+            mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
+            mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 1);")
+            if i == 0:
+                _create_msg_table(mdb, tname)
+                mdb.execute(
+                    f'INSERT INTO "{tname}" VALUES(1, 100, 1, 1, 1, 100, 2, "", "attached-t100", NULL, 0, 0);'
+                )
+                mdb.execute(
+                    f'INSERT INTO "{tname}" VALUES(2, 300, 1, 2, 1, 300, 2, "", "attached-t300", NULL, 0, 0);'
+                )
+            elif i == 11:
+                _create_msg_table(mdb, tname)
+                mdb.execute(
+                    f'INSERT INTO "{tname}" VALUES(1, 200, 1, 1, 1, 200, 2, "", "overflow-t200", NULL, 0, 0);'
+                )
+                mdb.execute(
+                    f'INSERT INTO "{tname}" VALUES(2, 400, 1, 2, 1, 400, 2, "", "overflow-t400", NULL, 0, 0);'
+                )
+            else:
+                mdb.execute(f"CREATE TABLE Msg_dummy_{i}(local_id INTEGER PRIMARY KEY);")
+            mdb.commit()
+
+    reader = HistoryReader(db_root)
+    idx = MultimodalIndex(tmp_path)
+
+    # First bounded run: only earliest 2 chronological messages (t=100 attached, t=200 overflow)
+    r1 = idx.index_chats(reader, session=user, limit=2, batch_size=1)
+    assert r1["status"] == "ok"
+    assert r1["scanned"] == 2
+    assert r1["indexed"] == 2
+    assert idx.search("t100", kind="chat")["total"] == 1
+    assert idx.search("t200", kind="chat")["total"] == 1
+    assert idx.search("t300", kind="chat")["total"] == 0
+
+    # Second run resumes cleanly from cursor (200, 1) and indexes remaining 2 (t=300, t=400)
+    r2 = idx.index_chats(reader, session=user, batch_size=1)
+    assert r2["scanned"] == 2
+    assert r2["indexed"] == 2
+    assert idx.stats()["by_kind"] == {"chat": 4}
+    assert idx.search("t300", kind="chat")["total"] == 1
+    assert idx.search("t400", kind="chat")["total"] == 1
+
+    # Respects monkeypatched decompress_content in search_messages for plain str rows
+    with patch("wechat_mcp.db.reader.decompress_content", return_value="PATCHED_DECOMP"):
+        patched_hits = reader.search_messages("PATCHED_DECOMP", session=user, limit=10)
+    assert len(patched_hits) == 4
+
+    reader.shards.close()

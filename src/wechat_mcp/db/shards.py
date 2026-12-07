@@ -111,16 +111,17 @@ class ShardManager:
         tname: str,
         owner_schemas: List[str],
     ) -> None:
+        safe_tname = tname.replace('"', '""')
         selects = [
-            f'SELECT *, \'{s}\' AS _shard FROM {s}."{tname}"'
+            f'SELECT *, \'{s}\' AS _shard FROM {s}."{safe_tname}"'
             for s in owner_schemas
         ]
         union_sql = " UNION ALL ".join(selects)
         if self._query_only_enabled:
             conn.execute("PRAGMA query_only = OFF;")
         try:
-            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "v_{tname}" AS {union_sql};')
-            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "{tname}" AS {union_sql};')
+            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "v_{safe_tname}" AS {union_sql};')
+            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "{safe_tname}" AS {union_sql};')
         finally:
             if self._query_only_enabled:
                 conn.execute("PRAGMA query_only = ON;")
