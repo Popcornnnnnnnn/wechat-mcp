@@ -1,6 +1,6 @@
 # wechat-mcp Reference Workflows
 
-Detailed operational guide for `wechat-mcp` active CLI commands, MCP tools (`31` core / `41` total), Python library APIs, privacy hide-lists, and diagnostics.
+Detailed operational guide for `wechat-mcp` active CLI commands, MCP tools (`33` core / `43` total), Python library APIs, privacy hide-lists, and diagnostics.
 
 ## Installation & Upgrades
 
@@ -85,7 +85,7 @@ wechat-mcp find "invoice" --kind image_ocr --limit 20 --json
 
 ## Cross-Session Timeline (`wechat-mcp timeline` & `wechat_core_timeline`)
 
-Active CLI & MCP usage (`31` core / `41` total tools):
+Active CLI & MCP usage (`33` core / `43` total tools):
 
 ```bash
 wechat-mcp timeline --since 1700000000 --until 1790000000 --session-type all --order desc --limit 100 --redact --json
@@ -118,15 +118,31 @@ with LiveSQLCipherPool(db_dir, keys_map) as pool:
 
 `LiveSQLCipherPool` stages isolated `0o700`/`0o600` snapshots of `.db`, `-wal`, and `-shm`, refreshes automatically on `(mtime_ns, size)` changes, requires 64-hex keys, and enforces strict read-only `SELECT`/`WITH` queries (config toggle: `live_sqlcipher_enabled` / `WECHAT_LIVE_SQLCIPHER=1`).
 
-### ZIP Archive Import & Evidence Reports (Upcoming in W2 / v0.4.0)
+### ZIP Archive Import, Interactive Reports & Private Exporters
 
-Planned W2 / v0.4.0 CLI & MCP entrypoints (not yet wired on this branch):
+Active CLI & MCP entrypoints (`33` core / `43` total tools, configured via `imported_archive_path` / `WECHAT_IMPORTED_ARCHIVE_PATH`):
 
 ```bash
+# Import merge-forward ZIP into private SQLite + FTS5 (0600/0700)
 wechat-mcp import-zip ./wechat-export.zip --json
-wechat-mcp report --since 1700000000 --redact --output ./summary-report.md
-wechat-mcp export --session wxid_alice --output ./alice.md
+
+# Generate zero-dep interactive HTML or JSON reports with PrivacyPolicy + --redact
+wechat-mcp report daily --days 7 --redact --claims-file ./claims.json --validate-evidence -o ./digest.html
+wechat-mcp report favorites -q "architecture" --redact -o ./favorites.html
+wechat-mcp report portrait --session wxid_alice --days 90 --redact -o ./portrait.html
+wechat-mcp report style --session wxid_alice --redact --json
+
+# Export PrivacyPolicy-filtered chats privately (0600/0700)
+wechat-mcp export obsidian --session wxid_alice --redact -o ./vault
+wechat-mcp export html --session wxid_alice --redact -o ./alice.html
+wechat-mcp export csv --since 1700000000 --redact -o ./chats.csv
+wechat-mcp export jsonl --days 30 --redact -o ./chats.jsonl
 ```
+
+Rich media & document/audio helpers exported from `wechat_mcp.db`:
+- `decode_audio_to_wav(audio_bytes, output_wav, sample_rate=16000)` — decodes both SILK v3 (`pilk`) and `OPUS_RAW_V1` (`libopus`).
+- `extract_document_text(path, max_chars=50000, page_start=1, page_limit=20)` — bounded `.txt`/`.docx`/`.xlsx`/`.pptx`/`.pdf` extraction.
+- `EmoticonResolver` and `parse_rich_message(msg_type, content)` — XML/SysMsg classification without network fetches.
 
 Always pass `--redact` when generating shareable evidence or summary reports.
 
@@ -170,7 +186,7 @@ wechat-mcp setup --client codex --core-only --print
 # Safely merge into Claude Desktop config (writes .bak backup)
 wechat-mcp setup --client claude-desktop --core-only --write
 
-# Run stdio MCP server (31 core tools with --core-only, 41 total by default)
+# Run stdio MCP server (33 core tools with --core-only, 43 total by default)
 wechat-mcp mcp --transport stdio --core-only
 ```
 

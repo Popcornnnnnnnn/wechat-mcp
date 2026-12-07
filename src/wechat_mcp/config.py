@@ -75,6 +75,7 @@ class Config:
     # Anti-recall watcher settings
     recall_interval_seconds: int = 3
     recall_archive_path: Optional[Path] = None
+    imported_archive_path: Optional[Path] = None
     # Summary pipeline settings
     summary_base_url: str = "https://api.openai.com/v1"
     summary_api_key: Optional[str] = None
@@ -140,6 +141,7 @@ class Config:
             "max_watches": self.max_watches,
             "recall_interval_seconds": self.recall_interval_seconds,
             "recall_archive_path": str(self.recall_archive_path) if self.recall_archive_path else None,
+            "imported_archive_path": str(self.imported_archive_path) if self.imported_archive_path else None,
             "summary_base_url": self.summary_base_url,
             "summary_api_key": self.summary_api_key,
             "summary_model": self.summary_model,
@@ -359,6 +361,8 @@ def _read_config_file_strict(
             "decoded_image_dir",
             "media_export_dir",
             "audio_export_dir",
+            "recall_archive_path",
+            "imported_archive_path",
             "runtime_dir",
             "wxid",
         )
@@ -369,6 +373,82 @@ def _read_config_file_strict(
             f"Invalid config field type for {', '.join(bad_fields)} (expected string)"
         )
     return path, data
+
+
+def _no_symlink_parent(path: Path, *, source: str, allow_leaf_symlink: bool = False) -> Path:
+    """Resolve parent safely without dereferencing a symlinked parent dir or leaf."""
+    expanded = path.expanduser()
+    parent = expanded.parent
+    if parent.name and str(parent) not in {"/tmp", "/var", "/etc"} and parent.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink directory is not permitted")
+    if not allow_leaf_symlink and expanded.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink path is not permitted")
+    parent_resolved = parent.resolve() if str(parent) not in {"", "."} else Path(".").resolve()
+    candidate = parent_resolved / expanded.name
+    if not allow_leaf_symlink and candidate.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink path is not permitted")
+    if not candidate.is_symlink() and candidate.is_dir():
+        raise WeChatConfigError(f"Invalid {source}: expected a file path, got directory")
+    return candidate
+
+
+def _validate_imported_archive_path_str(raw_val: str, *, source: str) -> Optional[Path]:
+    """Validate an imported forward-ZIP archive path without dereferencing leaf symlinks."""
+    if not raw_val:
+        return None
+    cleaned = raw_val.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise WeChatConfigError(f"Invalid {source}: expected a non-empty file path")
+    return _no_symlink_parent(Path(cleaned), source=source)
+
+
+def _extract_imported_archive_path(json_cfg: Dict[str, Any]) -> Optional[Path]:
+    """Parse imported_archive_path from WECHAT_IMPORTED_ARCHIVE_PATH or config JSON."""
+    raw_json = json_cfg.get("imported_archive_path")
+    if raw_json is not None and not isinstance(raw_json, str):
+        raise WeChatConfigError(
+            f"Invalid imported_archive_path configuration: expected string or null, got {type(raw_json).__name__}"
+        )
+    raw_env = os.environ.get("WECHAT_IMPORTED_ARCHIVE_PATH")
+    if raw_env is not None and raw_env != "":
+        return _validate_imported_archive_path_str(raw_env, source="WECHAT_IMPORTED_ARCHIVE_PATH")
+    return _validate_imported_archive_path_str(raw_json or "", source="imported_archive_path")
+
+
+def resolve_imported_archive_path(
+    config: Optional[Config] = None,
+    *,
+    ignore_env: bool = False,
+) -> Path:
+    """Resolve the imported forward-ZIP SQLite path without dereferencing imported/ or leaf."""
+    if config is not None and config.imported_archive_path is not None:
+        return _no_symlink_parent(
+            Path(config.imported_archive_path),
+            source="imported_archive_path",
+            allow_leaf_symlink=True,
+        )
+    if not ignore_env:
+        raw_env = os.environ.get("WECHAT_IMPORTED_ARCHIVE_PATH")
+        if raw_env is not None and raw_env != "":
+            resolved_env = _validate_imported_archive_path_str(
+                raw_env, source="WECHAT_IMPORTED_ARCHIVE_PATH"
+            )
+            if resolved_env is not None:
+                return resolved_env
+    if config is not None and config.runtime_dir is not None:
+        base_rt = Path(config.runtime_dir)
+    else:
+        env_rt = os.environ.get("WECHAT_RUNTIME_DIR") if not ignore_env else None
+        base_rt = (
+            Path(env_rt)
+            if env_rt
+            else (get_user_home() / ".local/share/wechat-mcp/runtime")
+        )
+    rt_resolved = base_rt.expanduser().resolve()
+    imported_dir = rt_resolved / "imported"
+    if imported_dir.is_symlink():
+        raise WeChatConfigError("Invalid imported archive directory: symlink is not permitted")
+    return imported_dir / "imported.sqlite"
 
 
 def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
@@ -653,6 +733,7 @@ def load_send_config_fallback(
     )
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
+    imported_archive_path = _extract_imported_archive_path(json_cfg)
 
     env_dec = os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
     resolved_dec = Path(
@@ -702,6 +783,7 @@ def load_send_config_fallback(
         config_file=target_config if target_config.is_file() else None,
         media_export_dir=resolved_media_export,
         audio_export_dir=resolved_audio_export,
+        imported_archive_path=imported_archive_path,
         **send_settings,
         **privacy_live_settings,
     )
@@ -745,7 +827,7 @@ def load_config(
             resolved_wxid = p.name
         else:
             resolved_db_dir = p
-            resolved_wxid = p.parent.name
+            resolved_wxid = str(explicit_wxid or json_cfg.get("wxid") or "").strip()
 
     # 2. If not directly set, discover accounts
     if not resolved_db_dir:
@@ -900,6 +982,7 @@ def load_config(
 
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
+    imported_archive_path = _extract_imported_archive_path(json_cfg)
 
     return Config(
         db_dir=resolved_db_dir,
@@ -919,6 +1002,7 @@ def load_config(
         max_watches=max_watches,
         recall_interval_seconds=recall_interval_seconds,
         recall_archive_path=recall_archive_path,
+        imported_archive_path=imported_archive_path,
         summary_base_url=summary_base_url,
         summary_api_key=summary_api_key,
         summary_model=summary_model,

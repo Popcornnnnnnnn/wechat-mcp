@@ -13,7 +13,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""FastMCP server registering exactly 41 tools (31 Core + 10 legacy aliases) with safe error envelopes."""
+"""FastMCP server registering exactly 43 tools (33 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
 import json
@@ -32,6 +32,7 @@ from wechat_mcp.config import (
     _read_config_file_strict,
     load_config,
     load_send_config_fallback,
+    resolve_imported_archive_path,
 )
 from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from wechat_mcp.db.favorites import FavoritesReader
@@ -41,9 +42,10 @@ from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 from wechat_mcp.db.timeline import TimelineReader, load_contact_tags
+from wechat_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
 from wechat_mcp.mcp.errors import redact_sensitive, safe_error
 from wechat_mcp.mcp.push import install_event_push
-from wechat_mcp.privacy import PrivacyPolicy
+from wechat_mcp.privacy import PrivacyPolicy, redact_message, redact_text
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.send import (
     SendAdapterConfig,
@@ -55,9 +57,9 @@ from wechat_mcp.watcher.recall import RecallArchive
 
 logger = logging.getLogger("wechat_mcp.mcp.server")
 
-# Authoritative required argument schema for all 41 FastMCP tools
+# Authoritative required argument schema for all 43 FastMCP tools
 TOOL_REQUIRED: Dict[str, List[str]] = {
-    # 31 Core tools
+    # 33 Core tools
     "wechat_core_health": [],
     "wechat_core_sessions": [],
     "wechat_core_stats": [],
@@ -70,6 +72,8 @@ TOOL_REQUIRED: Dict[str, List[str]] = {
     "wechat_core_recall_stats": [],
     "wechat_core_search": ["query", "session"],
     "wechat_core_search_all": ["query"],
+    "wechat_core_import_zip": ["zip_path"],
+    "wechat_core_imported_search": ["query"],
     "wechat_core_moments": [],
     "wechat_core_moments_search": ["query"],
     "wechat_core_moments_image_export": ["tid"],
@@ -114,7 +118,7 @@ def create_mcp_server(
     *,
     demo_mode: bool = False,
 ) -> FastMCP:
-    """Create and configure the FastMCP server (41 tools by default, or 31 when core_only=True)."""
+    """Create and configure the FastMCP server (43 tools by default, or 33 when core_only=True)."""
     server = FastMCP("wechat")
 
     if reader is None and config is None:
@@ -513,7 +517,7 @@ def create_mcp_server(
         return out
 
     # -----------------------------------------------------------------------
-    # 31 Core Tools
+    # 33 Core Tools
     # -----------------------------------------------------------------------
 
     @server.tool()
@@ -545,6 +549,11 @@ def create_mcp_server(
                 caps.append("favorites")
             if multimodal_index.exists():
                 caps.append("multimodal_index")
+            try:
+                if resolve_imported_archive_path(config, ignore_env=demo_mode).is_file():
+                    caps.append("imported_archive")
+            except WeChatConfigError:
+                pass
 
             ledger = _get_outbound_ledger(create=False)
             if ledger is not None:
@@ -1203,6 +1212,176 @@ def create_mcp_server(
             return payload
         return safe(_impl)
 
+    def _resolve_imported_paths() -> tuple[Path, Path]:
+        archive_db = resolve_imported_archive_path(config, ignore_env=demo_mode)
+        return archive_db, archive_db.parent / "media"
+
+    def _imported_hit_visible(
+        policy: PrivacyPolicy,
+        hit: Mapping[str, Any],
+        meta_map: Mapping[str, Mapping[str, Any]],
+    ) -> bool:
+        sess_val = str(hit.get("session") or "").strip()
+        if sess_val and _is_target_excluded_with_name_fallback(policy, sess_val, meta_map):
+            return False
+        sender_val = str(hit.get("sender") or "").strip()
+        if sender_val and _is_target_excluded_with_name_fallback(
+            policy, sender_val, meta_map, is_group=False
+        ):
+            return False
+        return True
+
+    def _sanitize_imported_hit_redacted(
+        hit: Mapping[str, Any],
+        query_tokens: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        clean_hit, _ = redact_message(dict(hit))
+        for fld in ("sender", "source_file"):
+            if isinstance(clean_hit.get(fld), str) and clean_hit[fld]:
+                clean_hit[fld] = redact_sensitive(redact_text(clean_hit[fld])[0])
+        raw_atts = clean_hit.get("attachments")
+        if isinstance(raw_atts, list):
+            safe_atts: List[Dict[str, Any]] = []
+            for att in raw_atts:
+                if not isinstance(att, Mapping):
+                    continue
+                att_copy = {k: v for k, v in att.items() if k != "extracted_path"}
+                for att_fld in ("name", "zip_entry", "ref"):
+                    if isinstance(att_copy.get(att_fld), str) and att_copy[att_fld]:
+                        att_copy[att_fld] = redact_sensitive(redact_text(att_copy[att_fld])[0])
+                safe_atts.append(att_copy)
+            clean_hit["attachments"] = safe_atts
+
+        if query_tokens:
+            haystack = f"{clean_hit.get('sender') or ''}\n{clean_hit.get('body') or ''}".casefold()
+            if not all(tok in haystack for tok in query_tokens):
+                return None
+        return clean_hit
+
+    @server.tool()
+    def wechat_core_import_zip(
+        zip_path: str,
+        session_name: Optional[str] = None,
+    ) -> dict:
+        """Import a WeChat 4.1.13+ merge-forward ZIP safely into the configured private SQLite archive."""
+        def _impl() -> dict:
+            if not isinstance(zip_path, str) or not zip_path.strip() or "\x00" in zip_path:
+                raise ValueError("zip_path must be a non-empty file path")
+            zp = Path(zip_path).expanduser()
+            if zp.is_symlink():
+                raise PermissionError("Refusing symlink ZIP path")
+            if not zp.is_file():
+                raise FileNotFoundError("ZIP archive file not found")
+            archive_db, media_dir = _resolve_imported_paths()
+            res = import_forward_zip(
+                zp,
+                archive_db,
+                media_dir=media_dir,
+                session_label=session_name,
+            )
+            return {
+                "schema": "wechat.core.v1",
+                **res,
+            }
+        return safe(_impl)
+
+    @server.tool()
+    def wechat_core_imported_search(
+        query: str,
+        session: Optional[str] = None,
+        limit: int = 50,
+        redact: bool = False,
+    ) -> dict:
+        """Search imported merge-forward ZIP chat archives with PrivacyPolicy filtering and optional redaction."""
+        def _impl() -> dict:
+            eff_limit = max(1, min(int(limit), 500))
+            archive_db, _ = _resolve_imported_paths()
+            if archive_db.is_symlink():
+                raise PermissionError("Refusing symlink imported archive path")
+            archive_reader = ImportedArchiveReader(archive_db)
+            if not archive_reader.available():
+                return {
+                    "schema": "wechat.core.v1",
+                    "query": query,
+                    "session": session,
+                    "results": [],
+                    "count": 0,
+                    "total": 0,
+                    "limit": eff_limit,
+                    "archive_present": False,
+                    "redacted": bool(redact),
+                    "freshness": int(time.time()),
+                }
+
+            policy = _get_privacy_policy()
+            meta_map: Dict[str, Dict[str, Any]] = {}
+            if not policy.is_empty:
+                meta_map = _build_session_meta_map()
+                if session and _is_target_excluded_with_name_fallback(policy, session, meta_map):
+                    return {
+                        "schema": "wechat.core.v1",
+                        "query": query,
+                        "session": session,
+                        "results": [],
+                        "count": 0,
+                        "total": 0,
+                        "limit": eff_limit,
+                        "archive_present": True,
+                        "excluded": True,
+                        "redacted": bool(redact),
+                        "freshness": int(time.time()),
+                    }
+
+            if not query or not str(query).strip():
+                return {
+                    "schema": "wechat.core.v1",
+                    "query": query,
+                    "session": session,
+                    "results": [],
+                    "count": 0,
+                    "total": 0,
+                    "limit": eff_limit,
+                    "archive_present": True,
+                    "redacted": bool(redact),
+                    "freshness": int(time.time()),
+                }
+
+            needs_post_filter = (not policy.is_empty) or bool(redact)
+            fetch_limit = 500 if needs_post_filter else eff_limit
+            raw = archive_reader.search(query, session=session, limit=fetch_limit)
+            hits = list(raw.get("results") or [])
+            tokenizer = raw.get("tokenizer")
+            if not policy.is_empty:
+                hits = policy.filter_messages(
+                    [h for h in hits if _imported_hit_visible(policy, h, meta_map)],
+                    session_meta_map=meta_map,
+                )
+            if redact:
+                q_tokens = [tok.casefold() for tok in str(query).split() if tok]
+                redacted_hits: List[Dict[str, Any]] = []
+                for h in hits:
+                    sanitized = _sanitize_imported_hit_redacted(h, q_tokens)
+                    if sanitized is not None:
+                        redacted_hits.append(sanitized)
+                hits = redacted_hits
+            total = len(hits) if needs_post_filter else int(raw.get("total") or len(hits))
+            hits = hits[:eff_limit]
+
+            return {
+                "schema": "wechat.core.v1",
+                "query": query,
+                "session": session,
+                "results": hits,
+                "count": len(hits),
+                "total": total,
+                "limit": eff_limit,
+                "archive_present": True,
+                "redacted": bool(redact),
+                "tokenizer": tokenizer,
+                "freshness": int(time.time()),
+            }
+        return safe(_impl)
+
     def _is_moment_author_excluded(
         policy: PrivacyPolicy,
         post: Mapping[str, Any],
@@ -1721,7 +1900,7 @@ def create_mcp_server(
         source_server_id: str,
         refresh: bool = False,
     ) -> dict:
-        """Derive bounded WAV from exact local SILK; preserve original bytes, never transcribe or send."""
+        """Derive bounded WAV from exact local SILK or OPUS_RAW_V1 voice; preserve original bytes, never transcribe or send."""
         def _impl() -> dict:
             if refresh:
                 reader.refresh()

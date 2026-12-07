@@ -26,6 +26,8 @@ from wechat_mcp.db.decompress import (
     ContentOverflowError,
     decompress_content,
 )
+from wechat_mcp.db.doc_parser import extract_document_text
+from wechat_mcp.db.emoticons import EmoticonResolver, parse_rich_message
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.sender import SenderResolver
 from wechat_mcp.db.shards import ShardManager, md5_table
@@ -34,6 +36,9 @@ __all__ = [
     "HistoryReader",
     "ShardManager",
     "SenderResolver",
+    "EmoticonResolver",
+    "extract_document_text",
+    "parse_rich_message",
     "decompress_content",
     "md5_table",
     "MAX_CONTENT_BYTES",

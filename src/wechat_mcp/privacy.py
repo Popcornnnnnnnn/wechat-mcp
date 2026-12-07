@@ -69,7 +69,7 @@ _CARD_OR_ACCOUNT_RE = re.compile(
 _COMPACT_DT14_RE = re.compile(
     r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$"
 )
-_MESSAGE_TEXT_FIELDS = ("content", "text", "summary", "title", "description", "snippet")
+_MESSAGE_TEXT_FIELDS = ("content", "body", "text", "summary", "title", "description", "snippet")
 
 
 def _normalize_text(value: Any) -> str:
@@ -294,6 +294,15 @@ class PrivacyPolicy:
     ) -> List[Dict[str, Any]]:
         """Filter message dictionaries using message fields and optional session_meta_map."""
         meta_lookup = session_meta_map or {}
+        name_to_meta: Dict[str, Mapping[str, Any]] = {}
+        for meta_val in meta_lookup.values():
+            if not isinstance(meta_val, Mapping) or meta_val.get("is_group") is True:
+                continue
+            for key in ("display_name", "remark", "nick_name", "nickname", "alias"):
+                val = str(meta_val.get(key) or "").strip().casefold()
+                if val and val not in name_to_meta:
+                    name_to_meta[val] = meta_val
+
         kept: List[Dict[str, Any]] = []
         for msg in messages:
             sid = str(
@@ -323,27 +332,46 @@ class PrivacyPolicy:
             tags = msg.get("tags") if msg.get("tags") is not None else meta.get("tags")
             is_grp = msg.get("is_group") if msg.get("is_group") is not None else meta.get("is_group")
 
-            if sid:
+            if sid and self.is_excluded(
+                sid,
+                display_name=display,
+                remark=remark,
+                tags=tags,
+                nick_name=nick_name,
+                alias=alias,
+                is_group=is_grp if isinstance(is_grp, bool) else None,
+            ):
+                continue
+
+            sender_wxid = str(msg.get("sender_wxid") or "").strip()
+            sender_name = str(msg.get("sender") or msg.get("sender_name") or "").strip()
+            if sender_wxid or sender_name:
+                sender_meta: Mapping[str, Any] = (
+                    (meta_lookup.get(sender_wxid) or {})
+                    if sender_wxid
+                    else name_to_meta.get(sender_name.casefold(), {})
+                )
+                s_remark = str(
+                    sender_meta.get("remark") or ("" if sid else (msg.get("remark") or ""))
+                )
+                s_nick = str(
+                    sender_meta.get("nick_name")
+                    or sender_meta.get("nickname")
+                    or ("" if sid else (msg.get("nick_name") or msg.get("nickname") or ""))
+                )
+                s_alias = str(
+                    sender_meta.get("alias") or ("" if sid else (msg.get("alias") or ""))
+                )
+                s_tags = sender_meta.get("tags")
+                if s_tags is None and not sid:
+                    s_tags = msg.get("tags")
                 if self.is_excluded(
-                    sid,
-                    display_name=display,
-                    remark=remark,
-                    tags=tags,
-                    nick_name=nick_name,
-                    alias=alias,
-                    is_group=is_grp if isinstance(is_grp, bool) else None,
-                ):
-                    continue
-            else:
-                sender_wxid = str(msg.get("sender_wxid") or "")
-                sender_name = str(msg.get("sender") or "")
-                if (sender_wxid or sender_name) and self.is_excluded(
                     sender_wxid,
                     display_name=sender_name,
-                    remark=remark,
-                    tags=tags,
-                    nick_name=nick_name,
-                    alias=alias,
+                    remark=s_remark,
+                    tags=s_tags,
+                    nick_name=s_nick,
+                    alias=s_alias,
                     is_group=False,
                 ):
                     continue

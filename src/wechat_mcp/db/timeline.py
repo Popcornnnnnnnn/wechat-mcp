@@ -501,6 +501,7 @@ class TimelineReader:
         redact: bool = False,
         include_hidden: bool = False,
         redact_urls: bool = False,
+        session: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Query chronological messages across all eligible decrypted chat sessions."""
         norm_order = (order or "desc").strip().lower()
@@ -525,6 +526,27 @@ class TimelineReader:
         query_norm = str(query).strip().casefold() if (query is not None and str(query).strip()) else None
 
         all_sessions = self._collect_session_metadata()
+        session_filter = str(session).strip() if session is not None and str(session).strip() else None
+        if session_filter is not None:
+            filter_table = (
+                session_filter
+                if session_filter.startswith("Msg_")
+                else md5_table(session_filter)
+            )
+            all_sessions = [
+                s
+                for s in all_sessions
+                if s["username"] == session_filter
+                or (
+                    s["username"]
+                    and (
+                        s["username"]
+                        if s["username"].startswith("Msg_")
+                        else md5_table(s["username"])
+                    )
+                    == filter_table
+                )
+            ]
         typed_sessions = [
             s
             for s in all_sessions
