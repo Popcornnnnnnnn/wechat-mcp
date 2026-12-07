@@ -56,6 +56,7 @@ def test_cli_help_lists_all_subcommands(cli_runner: CliRunner):
         "recall",
         "serve",
         "sync",
+        "timeline",
     ]
     for cmd in expected_commands:
         assert cmd in result.output, f"Missing subcommand in help: {cmd}"

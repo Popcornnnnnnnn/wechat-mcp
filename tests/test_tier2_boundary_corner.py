@@ -312,7 +312,7 @@ def test_f3_bound_06_extreme_limit_offset_parameters(synthetic_wechat_environmen
 
 
 # ===========================================================================
-# Feature F4: FastMCP 40 Tools Boundaries (6 Tests)
+# Feature F4: FastMCP 41 Tools Boundaries (6 Tests)
 # ===========================================================================
 
 

@@ -26,6 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.db.favorites import _strip_sensitive_url
+from wechat_mcp.db.timeline import load_contact_tags
+from wechat_mcp.privacy import PrivacyPolicy
 
 logger = logging.getLogger("wechat_mcp.db.dossier")
 
@@ -181,12 +183,115 @@ class DossierBuilder:
         recall_archive: Optional[Any] = None,
         favorites_reader: Optional[Any] = None,
         self_wxid: Optional[str] = None,
+        privacy_policy: Optional[PrivacyPolicy] = None,
     ) -> None:
         self.reader = reader
         self.moments_reader = moments_reader
         self.recall_archive = recall_archive
         self.favorites_reader = favorites_reader
         self.self_wxid = self_wxid
+        self.privacy_policy = privacy_policy
+
+    def _build_privacy_lookup(
+        self,
+    ) -> Tuple[Dict[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]]:
+        """Build cached contact tag and metadata maps for dossier privacy enforcement."""
+        if self.privacy_policy is None or self.privacy_policy.is_empty:
+            return {}, {}
+        contact_db = getattr(self.reader, "contact_db", None)
+        tags_by_user: Dict[str, Tuple[str, ...]] = (
+            load_contact_tags(contact_db) if isinstance(contact_db, Path) else {}
+        )
+        meta_by_user: Dict[str, Dict[str, Any]] = {}
+        list_contacts = getattr(self.reader, "list_contacts", None)
+        if callable(list_contacts):
+            try:
+                offset = 0
+                for _ in range(20):
+                    try:
+                        batch = list_contacts(limit=500, offset=offset)
+                    except TypeError:
+                        batch = list_contacts(limit=500) if offset == 0 else []
+                    if not batch:
+                        break
+                    for row in batch:
+                        if isinstance(row, dict) and row.get("username"):
+                            meta_by_user[str(row["username"])] = row
+                    if len(batch) < 500:
+                        break
+                    offset += len(batch)
+            except Exception as exc:
+                logger.debug("list_contacts metadata lookup failed in dossier: %s", exc)
+        return tags_by_user, meta_by_user
+
+    def _is_excluded(
+        self,
+        identifier: str,
+        *,
+        display_name: str = "",
+        remark: str = "",
+        nick_name: str = "",
+        alias: str = "",
+        is_group: Optional[bool] = None,
+        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
+        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> bool:
+        if self.privacy_policy is None or self.privacy_policy.is_empty:
+            return False
+        ident = _coerce_text(identifier).strip()
+        if not ident:
+            return False
+        meta = (meta_by_user or {}).get(ident, {})
+        resolved_is_group = (
+            ident.endswith(("@chatroom", "@im.chatroom"))
+            if is_group is None
+            else is_group
+        )
+        return self.privacy_policy.is_excluded(
+            ident,
+            display_name=display_name or _coerce_text(meta.get("display_name")),
+            remark=remark or _coerce_text(meta.get("remark")),
+            nick_name=nick_name or _coerce_text(meta.get("nick_name")),
+            alias=alias or _coerce_text(meta.get("alias")),
+            tags=(tags_by_user or {}).get(ident, ()),
+            is_group=resolved_is_group,
+        )
+
+    def _is_person_excluded(
+        self,
+        person_id: str,
+        display_name: str,
+        *,
+        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
+        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> bool:
+        if self.privacy_policy is None or self.privacy_policy.is_empty:
+            return False
+        pid = _coerce_text(person_id).strip()
+        dname = _coerce_text(display_name).strip()
+        if (pid or dname) and self._is_excluded(
+            pid,
+            display_name=dname,
+            is_group=False,
+            tags_by_user=tags_by_user,
+            meta_by_user=meta_by_user,
+        ):
+            return True
+        if not pid and dname:
+            dname_cf = dname.casefold()
+            for uname, meta in (meta_by_user or {}).items():
+                if any(
+                    _coerce_text(meta.get(k)).strip().casefold() == dname_cf
+                    for k in ("username", "display_name", "remark", "nick_name", "alias")
+                ):
+                    if self._is_excluded(
+                        uname,
+                        is_group=False,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        return True
+        return False
 
     def resolve_contact(self, query: str, limit: int = 10) -> Dict[str, Any]:
         """Resolve a contact query (username, remark, nick_name, or alias) into ranked candidates."""
@@ -269,7 +374,20 @@ class DossierBuilder:
             except Exception as exc:
                 logger.debug("list_chats error during dossier resolve: %s", exc)
 
-        ranked = sorted(candidates_by_user.values(), key=_score_candidate)[:limit]
+        tags_by_user, meta_by_user = self._build_privacy_lookup()
+        ranked = [
+            cand
+            for cand in sorted(candidates_by_user.values(), key=_score_candidate)
+            if not self._is_excluded(
+                str(cand.get("username") or ""),
+                display_name=str(cand.get("display_name") or ""),
+                remark=str(cand.get("remark") or ""),
+                nick_name=str(cand.get("nick_name") or ""),
+                alias=str(cand.get("alias") or ""),
+                tags_by_user=tags_by_user,
+                meta_by_user=meta_by_user,
+            )
+        ][:limit]
         return {
             "query": query,
             "found": bool(ranked),
@@ -281,6 +399,9 @@ class DossierBuilder:
         self,
         contact_username: str,
         since_ts: Optional[int],
+        *,
+        tags_by_user: Optional[Dict[str, Tuple[str, ...]]] = None,
+        meta_by_user: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         contact_db = getattr(self.reader, "contact_db", None)
         if (
@@ -296,12 +417,23 @@ class DossierBuilder:
         list_chats = getattr(self.reader, "list_chats", None)
         if callable(list_chats):
             try:
-                for chat in list_chats(limit=500):
-                    if not isinstance(chat, dict):
-                        continue
-                    uname = _coerce_text(chat.get("username"))
-                    if uname.endswith("@chatroom"):
-                        chat_meta[uname] = chat
+                offset = 0
+                for _ in range(20):
+                    try:
+                        chat_batch = list_chats(limit=1000, offset=offset)
+                    except TypeError:
+                        chat_batch = list_chats(limit=500) if offset == 0 else []
+                    if not chat_batch:
+                        break
+                    for chat in chat_batch:
+                        if not isinstance(chat, dict):
+                            continue
+                        uname = _coerce_text(chat.get("username"))
+                        if uname.endswith(("@chatroom", "@im.chatroom")):
+                            chat_meta[uname] = chat
+                    if len(chat_batch) < 1000:
+                        break
+                    offset += len(chat_batch)
             except Exception:
                 pass
 
@@ -354,6 +486,8 @@ class DossierBuilder:
                         f"""
                         SELECT DISTINCT r.id AS room_id, r.username AS room_username,
                                COALESCE(NULLIF(c.remark, ''), NULLIF(c.nick_name, ''), r.username) AS room_name,
+                               COALESCE(c.remark, '') AS room_remark,
+                               COALESCE(c.nick_name, '') AS room_nick,
                                (SELECT COUNT(*) FROM chatroom_member cm2 WHERE cm2.room_id = r.id) AS member_count
                         FROM chatroom_member cm
                         JOIN chat_room r ON r.id = cm.room_id
@@ -367,6 +501,8 @@ class DossierBuilder:
                         f"""
                         SELECT DISTINCT r.id AS room_id, r.username AS room_username,
                                r.username AS room_name,
+                               '' AS room_remark,
+                               '' AS room_nick,
                                (SELECT COUNT(*) FROM chatroom_member cm2 WHERE cm2.room_id = r.id) AS member_count
                         FROM chatroom_member cm
                         JOIN chat_room r ON r.id = cm.room_id
@@ -380,10 +516,21 @@ class DossierBuilder:
                     if not room_uname:
                         continue
                     meta = chat_meta.get(room_uname, {})
+                    disp_name = _coerce_text(meta.get("display_name")) or _coerce_text(r["room_name"]) or room_uname
+                    if self._is_excluded(
+                        room_uname,
+                        display_name=disp_name,
+                        remark=_coerce_text(r["room_remark"]),
+                        nick_name=_coerce_text(r["room_nick"]),
+                        is_group=True,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        continue
                     groups.append(
                         {
                             "username": room_uname,
-                            "display_name": _coerce_text(meta.get("display_name")) or _coerce_text(r["room_name"]) or room_uname,
+                            "display_name": disp_name,
                             "member_count": _safe_int(r["member_count"], 0),
                             "last_timestamp": _safe_int(meta.get("last_timestamp"), 0),
                             "recent_contact_messages": 0,
@@ -503,8 +650,14 @@ class DossierBuilder:
             chrono_msgs, username, display_name, self_wxid=self.self_wxid
         )
 
+        tags_by_user, meta_by_user = self._build_privacy_lookup()
         # 3. Shared groups
-        shared_groups = self._collect_shared_groups(username, since_ts=since_ts)
+        shared_groups = self._collect_shared_groups(
+            username,
+            since_ts=since_ts,
+            tags_by_user=tags_by_user,
+            meta_by_user=meta_by_user,
+        )
 
         # 4. Shared media / files
         shared_media: List[Dict[str, Any]] = []
@@ -555,6 +708,24 @@ class DossierBuilder:
                 for raw_post in (res.get("posts") if isinstance(res, dict) else []) or []:
                     if not isinstance(raw_post, dict):
                         continue
+                    author_id = _coerce_text(
+                        raw_post.get("user_name")
+                        or raw_post.get("username")
+                        or raw_post.get("author")
+                        or raw_post.get("user")
+                    ).strip()
+                    author_nick = _coerce_text(
+                        raw_post.get("nickname")
+                        or raw_post.get("nick_name")
+                        or raw_post.get("display_name")
+                    ).strip()
+                    if self._is_person_excluded(
+                        author_id,
+                        author_nick,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        continue
                     post = dict(raw_post)
                     raw_media = post.get("media")
                     if isinstance(raw_media, list):
@@ -582,11 +753,33 @@ class DossierBuilder:
         recalls_list: List[Dict[str, Any]] = []
         if self.recall_archive is not None:
             try:
-                recalls_list = list(
+                raw_recalls = list(
                     self.recall_archive.list_recalls(
                         limit=15, chatroom=username, since=since_ts
                     )
                 )
+                for rec in raw_recalls:
+                    if not isinstance(rec, dict):
+                        recalls_list.append(rec)
+                        continue
+                    rec_chat = _coerce_text(
+                        rec.get("chatroom") or rec.get("chatroom_id") or rec.get("session")
+                    ).strip()
+                    rec_sender_wxid = _coerce_text(rec.get("sender_wxid")).strip()
+                    rec_sender_name = _coerce_text(rec.get("sender") or rec.get("sender_name")).strip()
+                    if (
+                        self._is_excluded(
+                            rec_chat, tags_by_user=tags_by_user, meta_by_user=meta_by_user
+                        )
+                        or self._is_person_excluded(
+                            rec_sender_wxid,
+                            rec_sender_name,
+                            tags_by_user=tags_by_user,
+                            meta_by_user=meta_by_user,
+                        )
+                    ):
+                        continue
+                    recalls_list.append(rec)
             except Exception as exc:
                 logger.debug("Recalls query error in dossier: %s", exc)
 
@@ -596,18 +789,37 @@ class DossierBuilder:
             try:
                 fav_resp = self.favorites_reader.list_favorites(limit=200, since=since_ts)
                 all_favs = fav_resp.get("favorites", []) if isinstance(fav_resp, dict) else []
-                favorites_list = [
-                    {
-                        "local_id": f.get("local_id"),
-                        "type_name": f.get("type_name", ""),
-                        "title": f.get("title", ""),
-                        "url": f.get("url", ""),
-                        "update_time": f.get("update_time", 0),
-                    }
-                    for f in all_favs
-                    if isinstance(f, dict)
-                    and (f.get("from_user") == username or f.get("chat") == username)
-                ][:15]
+                for f in all_favs:
+                    if not isinstance(f, dict):
+                        continue
+                    from_user = _coerce_text(f.get("from_user")).strip()
+                    chat_user = _coerce_text(f.get("chat")).strip()
+                    if from_user != username and chat_user != username:
+                        continue
+                    if self._is_excluded(
+                        from_user,
+                        display_name=_coerce_text(f.get("from_name")),
+                        is_group=False,
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ) or self._is_excluded(
+                        chat_user,
+                        display_name=_coerce_text(f.get("chat_name")),
+                        tags_by_user=tags_by_user,
+                        meta_by_user=meta_by_user,
+                    ):
+                        continue
+                    favorites_list.append(
+                        {
+                            "local_id": f.get("local_id"),
+                            "type_name": f.get("type_name", ""),
+                            "title": f.get("title", ""),
+                            "url": f.get("url", ""),
+                            "update_time": f.get("update_time", 0),
+                        }
+                    )
+                    if len(favorites_list) >= 15:
+                        break
             except Exception as exc:
                 logger.debug("Favorites query error in dossier: %s", exc)
 

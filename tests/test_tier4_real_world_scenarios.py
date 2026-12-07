@@ -197,7 +197,7 @@ def test_scenario_04_mcp_client_session_emulation(synthetic_wechat_environment: 
     T4-SC-04: AI Agent MCP Client Session Emulation.
     Workflow:
     - Emulates external AI agent (Claude Desktop / Gemini) connecting to FastMCP server.
-    - 1. Client initializes and lists tools (verifies 40 tools).
+    - 1. Client initializes and lists tools (verifies 41 tools).
     - 2. Queries server health via wechat_core_health.
     - 3. Retrieves database stats via wechat_core_stats.
     - 4. Lists chat conversations via wechat_core_sessions.
@@ -208,7 +208,7 @@ def test_scenario_04_mcp_client_session_emulation(synthetic_wechat_environment: 
 
     # 1. List tools
     tools = mcp_client.list_tools()
-    assert len(tools) == 40
+    assert len(tools) == 41
 
     # 2. Health check
     health = mcp_client.call_tool("wechat_core_health")

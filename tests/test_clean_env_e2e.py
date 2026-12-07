@@ -63,6 +63,10 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         "LC_ALL": "en_US.UTF-8",
         "LANG": "en_US.UTF-8",
     }
+    repo_src = (Path(__file__).resolve().parents[1] / "src").resolve()
+    caller_pythonpath = os.environ.get("PYTHONPATH", "")
+    if any(Path(p).resolve() == repo_src for p in caller_pythonpath.split(os.pathsep) if p):
+        clean_env["PYTHONPATH"] = str(repo_src)
 
     # 1. Cold-start doctor must be strictly read-only (zero files created inside $HOME)
     doc = subprocess.run([exe, "doctor", "--json"], env=clean_env, capture_output=True, text=True, timeout=20, check=True)
@@ -165,8 +169,9 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         _send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools_resp = _read_json_line(out_q)
         tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-        assert len(tool_names) == 30
+        assert len(tool_names) == 31
         assert "wechat_core_health" in tool_names
+        assert "wechat_core_timeline" in tool_names
 
         def _call_tool(req_id: int, name: str, arguments: dict) -> dict:
             _send(

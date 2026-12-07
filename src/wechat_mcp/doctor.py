@@ -39,8 +39,10 @@ from wechat_mcp.config import (
 )
 from wechat_mcp.crypto.image_keys import derive_v2_image_keys
 from wechat_mcp.crypto.lldb_keys import find_wechat_pid
+from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
 from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.privacy import PrivacyPolicy
 from wechat_mcp.send import SendAdapterConfig, resolve_outbound_ledger_path
 from wechat_mcp.send_policy import SendSafetyPolicy
 
@@ -713,6 +715,113 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
     )
 
 
+def _check_external_key_sources(home: Path) -> Dict[str, Any]:
+    """Summarize external BYOK key/passphrase sources without reading secret material."""
+    discovered = discover_external_key_sources(home=home)
+    summaries = [
+        {
+            "source_format": item["source_format"],
+            "material_type": item["material_type"],
+            "exists": bool(item["exists"]),
+            "valid_format": bool(item["valid_format"]),
+            "entry_count": int(item["entry_count"]),
+        }
+        for item in discovered
+    ]
+    available = [s for s in summaries if s["exists"] and s["valid_format"] and s["entry_count"] > 0]
+    details = {"available_count": len(available), "sources": summaries}
+    if available:
+        desc = ", ".join(f"{s['source_format']}:{s['entry_count']}" for s in available)
+        return _make_check(
+            "external_byok_sources",
+            "External BYOK Sources",
+            "ok",
+            f"{len(available)} external BYOK source(s) detected ({desc})",
+            hint="Import into keys.json with `wechat-mcp keys --import <path>`.",
+            details=details,
+        )
+    return _make_check(
+        "external_byok_sources",
+        "External BYOK Sources",
+        "info",
+        "No external BYOK key sources detected",
+        details=details,
+    )
+
+
+def _check_privacy_policy(cfg: Optional[Config]) -> Dict[str, Any]:
+    """Report active PrivacyPolicy hide-list rule counts without exposing names or values."""
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    summary_dict = policy.summary()
+    if summary_dict["active"]:
+        return _make_check(
+            "privacy_policy",
+            "Privacy Hide-List",
+            "ok",
+            (
+                f"Active ({summary_dict['excluded_contacts_count']} contact(s), "
+                f"{summary_dict['excluded_groups_count']} group(s), "
+                f"{summary_dict['excluded_tags_count']} tag(s))"
+            ),
+            details=summary_dict,
+        )
+    return _make_check(
+        "privacy_policy",
+        "Privacy Hide-List",
+        "info",
+        "No privacy hide-list rules configured (0 contacts, 0 groups, 0 tags)",
+        details=summary_dict,
+    )
+
+
+def _check_agent_skill(home: Path) -> Dict[str, Any]:
+    """Check whether wechat-mcp agent SKILL.md is present in repo or local agent skill dirs."""
+    repo_skill = Path(__file__).resolve().parents[2] / "skills" / "wechat-mcp" / "SKILL.md"
+    installed_candidates = (
+        home / ".agents" / "skills" / "wechat-mcp" / "SKILL.md",
+        home / ".claude" / "skills" / "wechat-mcp" / "SKILL.md",
+        home / ".codex" / "skills" / "wechat-mcp" / "SKILL.md",
+    )
+    repo_present = repo_skill.is_file()
+    installed_count = sum(1 for p in installed_candidates if p.is_file())
+    details = {"repo_skill": repo_present, "installed_count": installed_count}
+    if repo_present or installed_count > 0:
+        parts = []
+        if repo_present:
+            parts.append("bundled")
+        if installed_count > 0:
+            parts.append(f"{installed_count} user install(s)")
+        return _make_check(
+            "agent_skill",
+            "Agent Skill (SKILL.md)",
+            "ok",
+            f"Agent SKILL.md present ({', '.join(parts)})",
+            details=details,
+        )
+    return _make_check(
+        "agent_skill",
+        "Agent Skill (SKILL.md)",
+        "info",
+        "Agent SKILL.md not installed locally",
+        hint="Install via `npx skills add Popcornnnnnnnn/wechat-mcp`.",
+        details=details,
+    )
+
+
+def _is_env_only_config_error(msg: str) -> bool:
+    """Return True when a config validation error comes from env vars rather than config.json."""
+    return any(
+        token in msg
+        for token in (
+            "WECHAT_SEND_",
+            "WECHAT_REPLY_",
+            "ONEBOT_",
+            "WECHAT_LIVE_SQLCIPHER",
+            "WECHAT_EXCLUDED_",
+        )
+    )
+
+
 def run_doctor(
     config_file: Optional[str] = None,
     db_dir: Optional[str] = None,
@@ -810,9 +919,7 @@ def run_doctor(
                     fb_msg = str(fb_exc)
                     if (
                         (target_cfg_path is not None or explicit_cfg)
-                        and "WECHAT_SEND_" not in fb_msg
-                        and "WECHAT_REPLY_" not in fb_msg
-                        and "ONEBOT_" not in fb_msg
+                        and not _is_env_only_config_error(fb_msg)
                     ):
                         pre_checks.append(
                             _make_check(
@@ -826,9 +933,7 @@ def run_doctor(
                         )
             elif (
                 (explicit_cfg or (target_cfg_path is not None and target_cfg_path.is_file()))
-                and "WECHAT_SEND_" not in err_msg
-                and "WECHAT_REPLY_" not in err_msg
-                and "ONEBOT_" not in err_msg
+                and not _is_env_only_config_error(err_msg)
             ):
                 pre_checks.append(
                     _make_check(
@@ -884,6 +989,9 @@ def run_doctor(
         _check_media_decoders(cfg),
         _check_multimodal_index(dec_dir),
         _check_outbound_send(cfg),
+        _check_external_key_sources(home),
+        _check_privacy_policy(cfg),
+        _check_agent_skill(home),
     ]
 
     counts = {"ok": 0, "warn": 0, "fail": 0, "info": 0}

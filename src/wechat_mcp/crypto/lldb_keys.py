@@ -20,12 +20,12 @@ import json
 import logging
 import os
 import re
-import shlex
 import stat
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from wechat_mcp.crypto.decrypt import PAGE_SZ, verify_page1_hmac
 from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
@@ -100,6 +100,69 @@ def get_key_registers(frame: Any) -> Tuple[Optional[int], Optional[int]]:
     return None, None
 
 
+def get_mode_key_registers(frame: Any) -> Tuple[Optional[int], Optional[int]]:
+    """Extract (key_ptr, key_len) for CCCryptorCreateWithMode (ARM64 x5/x6, x86_64 r9/stack)."""
+    # 1. ARM64 calling convention: arg5=x5 (key_ptr), arg6=x6 (key_len)
+    r_key = frame.FindRegister("x5")
+    r_len = frame.FindRegister("x6")
+    if r_key and r_key.IsValid() and r_len and r_len.IsValid():
+        return r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned()
+
+    # 2. x86_64 calling convention: arg5=r9 (key_ptr), arg6=[rsp+8] (key_len) with 32-byte fallback
+    r_key = frame.FindRegister("r9")
+    if r_key and r_key.IsValid():
+        key_ptr = r_key.GetValueAsUnsigned()
+        key_len: Optional[int] = None
+        r_rsp = frame.FindRegister("rsp")
+        if r_rsp and r_rsp.IsValid():
+            rsp_val = r_rsp.GetValueAsUnsigned()
+            if isinstance(rsp_val, int) and rsp_val > 0:
+                try:
+                    thread = frame.GetThread()
+                    process = thread.GetProcess() if thread else None
+                    if process is not None:
+                        try:
+                            import lldb  # type: ignore
+
+                            err = lldb.SBError()
+                        except ImportError:
+                            class _FallbackError:
+                                def Success(self) -> bool:
+                                    return True
+
+                            err = _FallbackError()
+                        raw_len = process.ReadMemory(rsp_val + 8, 8, err)
+                        if (
+                            err.Success()
+                            and isinstance(raw_len, (bytes, bytearray))
+                            and len(raw_len) == 8
+                        ):
+                            key_len = struct.unpack("<Q", raw_len)[0]
+                except Exception:
+                    pass
+        if key_len is None:
+            key_len = 32
+        return key_ptr, key_len
+
+    return None, None
+
+
+def get_pbkdf_passphrase_registers(
+    frame: Any,
+) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    """Extract (pw_ptr, pw_len, salt_ptr, salt_len) for CCKeyDerivationPBKDF."""
+    for reg_names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
+        regs = [frame.FindRegister(name) for name in reg_names]
+        if all(r is not None and r.IsValid() for r in regs):
+            return (
+                regs[0].GetValueAsUnsigned(),
+                regs[1].GetValueAsUnsigned(),
+                regs[2].GetValueAsUnsigned(),
+                regs[3].GetValueAsUnsigned(),
+            )
+    return None, None, None, None
+
+
 def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
     """Pre-scan db_storage and return dict of rel_path -> 4096-byte page 1."""
     targets: Dict[str, bytes] = {}
@@ -129,10 +192,14 @@ def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
     return targets
 
 
-def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
-    """Callback for CommonCrypto CCCrypt/CCCryptorCreate breakpoints."""
+def _grab_key_with_extractor(
+    frame: Any,
+    state: Dict[str, Any],
+    extractor: Callable[[Any], Tuple[Optional[int], Optional[int]]],
+) -> bool:
+    """Shared CommonCrypto key-capture logic parameterized by register extractor."""
     try:
-        key_ptr, key_len = get_key_registers(frame)
+        key_ptr, key_len = extractor(frame)
         if not key_ptr or key_len != 32:
             return False
 
@@ -140,6 +207,7 @@ def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
         try:
             # lldb SBProcess.ReadMemory(addr, size, error)
             import lldb  # type: ignore
+
             err = lldb.SBError()
             raw_key = process.ReadMemory(key_ptr, 32, err)
             if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
@@ -173,6 +241,16 @@ def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
     except Exception as e:
         logger.debug("Error in grab_key_from_frame: %s", e)
         return False
+
+
+def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
+    """Callback for CommonCrypto CCCrypt/CCCryptorCreate breakpoints."""
+    return _grab_key_with_extractor(frame, state, get_key_registers)
+
+
+def grab_mode_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
+    """Callback for CommonCrypto CCCryptorCreateWithMode breakpoints."""
+    return _grab_key_with_extractor(frame, state, get_mode_key_registers)
 
 
 def verify_keys_file(keys_file: Path, db_dir: Path) -> Dict[str, bool]:
@@ -373,69 +451,107 @@ discovered = {{}}
 seen_keys = set()
 output_path = Path({json.dumps(str(staged_keys))})
 
-def bp_callback(frame, bp_loc, dict_):
-    r_key = frame.FindRegister("x3")
-    r_len = frame.FindRegister("x4")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
-        r_key = frame.FindRegister("rcx")
-        r_len = frame.FindRegister("r8")
-    if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
-        return False
-    key_ptr = r_key.GetValueAsUnsigned()
-    key_len = r_len.GetValueAsUnsigned()
-    if key_len != 32:
-        return False
+def _record_key_from_ptr(frame, key_ptr, key_len):
+    try:
+        if not key_ptr or key_len != 32:
+            return False
 
-    process = frame.GetThread().GetProcess()
-    err = lldb.SBError()
-    raw_key = process.ReadMemory(key_ptr, 32, err)
-    if not err.Success() or not raw_key or len(raw_key) != 32:
-        return False
-    key_bytes = bytes(raw_key)
-    if key_bytes in seen_keys:
-        return False
-    seen_keys.add(key_bytes)
+        process = frame.GetThread().GetProcess()
+        err = lldb.SBError()
+        raw_key = process.ReadMemory(key_ptr, 32, err)
+        if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
+            return False
+        key_bytes = bytes(raw_key)
+        if key_bytes in seen_keys:
+            return False
+        seen_keys.add(key_bytes)
 
-    for rel, p1 in db_pages.items():
-        if rel in discovered:
-            continue
-        if verify_page1(p1, key_bytes):
-            discovered[rel] = {{"enc_key": key_bytes.hex()}}
-            tmp_name = None
-            try:
-                with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
-                    tmp_name = out_f.name
-                    os.fchmod(out_f.fileno(), 0o600)
-                    json.dump(discovered, out_f, indent=2)
-                    out_f.flush()
-                Path(tmp_name).replace(output_path)
+        for rel, p1 in db_pages.items():
+            if rel in discovered:
+                continue
+            if verify_page1(p1, key_bytes):
+                discovered[rel] = {{"enc_key": key_bytes.hex()}}
                 tmp_name = None
-            finally:
-                if tmp_name is not None:
-                    Path(tmp_name).unlink(missing_ok=True)
+                try:
+                    with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
+                        tmp_name = out_f.name
+                        os.fchmod(out_f.fileno(), 0o600)
+                        json.dump(discovered, out_f, indent=2)
+                        out_f.flush()
+                    Path(tmp_name).replace(output_path)
+                    tmp_name = None
+                finally:
+                    if tmp_name is not None:
+                        Path(tmp_name).unlink(missing_ok=True)
 
-    if db_pages and len(discovered) >= len(db_pages):
-        try:
-            process.Detach()
-        except Exception:
-            pass
-        return True
-    return False
+        if db_pages and len(discovered) >= len(db_pages):
+            try:
+                process.Detach()
+            except Exception:
+                pass
+            return True
+        return False
+    except Exception:
+        return False
+
+def bp_callback(frame, bp_loc, dict_):
+    try:
+        r_key = frame.FindRegister("x3")
+        r_len = frame.FindRegister("x4")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            r_key = frame.FindRegister("rcx")
+            r_len = frame.FindRegister("r8")
+        if not (r_key and r_key.IsValid() and r_len and r_len.IsValid()):
+            return False
+        return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+    except Exception:
+        return False
+
+def bp_mode_callback(frame, bp_loc, dict_):
+    try:
+        r_key = frame.FindRegister("x5")
+        r_len = frame.FindRegister("x6")
+        if r_key and r_key.IsValid() and r_len and r_len.IsValid():
+            return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), r_len.GetValueAsUnsigned())
+        r_key = frame.FindRegister("r9")
+        if not (r_key and r_key.IsValid()):
+            return False
+        key_len = 32
+        r_rsp = frame.FindRegister("rsp")
+        if r_rsp and r_rsp.IsValid():
+            err = lldb.SBError()
+            raw_len = frame.GetThread().GetProcess().ReadMemory(r_rsp.GetValueAsUnsigned() + 8, 8, err)
+            if err.Success() and isinstance(raw_len, (bytes, bytearray)) and len(raw_len) == 8:
+                key_len = struct.unpack("<Q", raw_len)[0]
+        return _record_key_from_ptr(frame, r_key.GetValueAsUnsigned(), key_len)
+    except Exception:
+        return False
 """
         script_file.write(script_code)
         script_file_path = script_file.name
 
+    script_mod = Path(script_file_path).stem
     try:
         lldb_cmd = [
             "lldb",
+            "--batch",
+            "--no-lldbinit",
             "-p",
             str(target_pid),
             "-o",
-            f"command script import {shlex.quote(str(script_file_path))}",
+            f"command script import {json.dumps(str(script_file_path))}",
             "-o",
-            "breakpoint set -n CCCrypt -F bp_callback",
+            "breakpoint set -n CCCrypt",
             "-o",
-            "breakpoint set -n CCCryptorCreate -F bp_callback",
+            f"breakpoint command add -F {script_mod}.bp_callback",
+            "-o",
+            "breakpoint set -n CCCryptorCreate",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_callback",
+            "-o",
+            "breakpoint set -n CCCryptorCreateWithMode",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_mode_callback",
             "-o",
             "continue",
             "-o",

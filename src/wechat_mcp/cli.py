@@ -16,13 +16,15 @@
 """Command-line interface entrypoints for wechat-mcp."""
 from __future__ import annotations
 
+import datetime
 from ipaddress import ip_address
 import json
 import logging
 from pathlib import Path
+import re
 import sys
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 import click
 
@@ -38,7 +40,7 @@ from wechat_mcp.config import (
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.db.moments_refresh import refresh_moments
-from wechat_mcp.private_files import invoking_user_owner, private_output
+from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
 from wechat_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -143,6 +145,48 @@ def info(ctx: click.Context, config: str | None, db_dir: str | None, wxid: str |
         click.echo(f"  Error discovering accounts: {e}")
 
 
+def _redact_key_cli_error(exc: Exception) -> str:
+    """Redact paths, wxids, tokens, and 64-hex key/passphrase material from CLI errors."""
+    from wechat_mcp.mcp.errors import redact_sensitive
+    from wechat_mcp.privacy import redact_text
+
+    msg = redact_sensitive(str(exc) or type(exc).__name__)
+    msg, _ = redact_text(msg)
+    return re.sub(
+        r"(?<![0-9a-fA-F])(?:0[xX])?[0-9a-fA-F]{64}(?![0-9a-fA-F])",
+        "[REDACTED_HEX]",
+        msg,
+    )
+
+
+def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
+    """Validate and atomically merge key entries into *target_output* with 0600 permissions."""
+    if target_output.is_symlink():
+        raise click.ClickException(
+            f"Refusing to overwrite symlink keys file: {target_output}"
+        )
+    existing: dict[str, Any] = {}
+    if target_output.exists():
+        if not target_output.is_file():
+            raise click.ClickException(
+                f"Refusing to overwrite non-file keys path: {target_output}"
+            )
+        try:
+            loaded = json.loads(target_output.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(
+                f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            raise click.ClickException(
+                f"Refusing to overwrite non-object JSON keys file: {target_output}"
+            )
+        existing = loaded
+    existing.update(updates)
+    with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
+        json.dump(existing, out_f, indent=2)
+
+
 @main.command()
 @click.option("--method", "-m", type=click.Choice(["auto", "lldb", "vm"]), default="auto", help="Key extraction method")
 @click.option("--output", "-o", type=click.Path(), default=None, help="Path to output keys.json")
@@ -150,6 +194,20 @@ def info(ctx: click.Context, config: str | None, db_dir: str | None, wxid: str |
 @click.option("--pid", type=int, default=None, help="WeChat process PID (auto-discovered if omitted)")
 @click.option("--timeout", type=int, default=180, help="Timeout in seconds for LLDB extraction")
 @click.option("--image-keys-only", is_flag=True, default=False, help="Derive V2 DAT image keys offline and merge into keys.json")
+@click.option("--shadow-bootstrap", is_flag=True, default=False, help="Capture SQLCipher passphrase/keys via no-SIP shadow WeChat bundle")
+@click.option("--wechat-app", type=click.Path(), default=None, help="Source WeChat.app bundle path for --shadow-bootstrap")
+@click.option("--passphrase-hex", default=None, help="64-hex SQLCipher 4 passphrase to derive DB keys offline (prefer --passphrase-file)")
+@click.option("--passphrase-file", type=click.Path(dir_okay=False), default=None, help="Private file (0600) with 64-hex or 32-byte passphrase")
+@click.option("--discover-external", is_flag=True, default=False, help="Discover external BYOK key/passphrase files without reading secrets")
+@click.option("--import", "--import-path", "import_path", type=click.Path(dir_okay=False), default=None, help="Import and verify external BYOK keys/passphrase file")
+@click.option(
+    "--import-format",
+    type=click.Choice(["auto", "wxkey", "wechat-cli", "wcdb-key-tool", "greenbubbles"]),
+    default="auto",
+    show_default=True,
+    help="External BYOK key source format",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
 def keys(
@@ -160,12 +218,56 @@ def keys(
     pid: int | None,
     timeout: int,
     image_keys_only: bool,
+    shadow_bootstrap: bool,
+    wechat_app: str | None,
+    passphrase_hex: str | None,
+    passphrase_file: str | None,
+    discover_external: bool,
+    import_path: str | None,
+    import_format: str,
+    as_json: bool,
     config: str | None,
 ) -> None:
-    """Extract SQLite and V2 DAT image keys from running or local WeChat storage."""
+    """Extract, derive, discover, or import SQLite and V2 DAT image keys."""
+    from wechat_mcp.crypto import passphrase_keys
     from wechat_mcp.crypto.image_keys import derive_v2_image_keys
     from wechat_mcp.crypto.lldb_keys import find_wechat_pid, run_lldb_extraction
     from wechat_mcp.crypto.vm_scan import scan_process_keys
+
+    active_modes = sum([
+        bool(image_keys_only),
+        bool(shadow_bootstrap),
+        bool(passphrase_hex is not None),
+        bool(passphrase_file is not None),
+        bool(discover_external),
+        bool(import_path is not None),
+    ])
+    if active_modes > 1:
+        raise click.UsageError(
+            "Specify at most one key mode (--discover-external, --import, "
+            "--passphrase-hex, --passphrase-file, --shadow-bootstrap, or --image-keys-only)."
+        )
+
+    if discover_external:
+        sources = passphrase_keys.discover_external_key_sources()
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {"schema": "wechat.core.keys-discovery.v1", "sources": sources},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return
+        click.echo("External BYOK Key Sources:")
+        for src in sources:
+            tag = "FOUND" if src.get("exists") else "MISSING"
+            click.echo(
+                f"  [{tag:<7}] {src['source_format']:<14} "
+                f"valid_format={src['valid_format']} entry_count={src['entry_count']} "
+                f"path={src['path']}"
+            )
+        return
 
     config_file = _resolve_config_path(ctx, config)
     cfg = None
@@ -174,56 +276,233 @@ def keys(
     except Exception as e:
         logger.debug("Config load note: %s", e)
 
-    target_db_dir = Path(db_dir).expanduser().resolve() if db_dir else (cfg.db_dir if cfg else None)
+    raw_db_path = Path(db_dir).expanduser().resolve() if db_dir else (cfg.db_dir if cfg else None)
+    if (
+        raw_db_path is not None
+        and raw_db_path.is_dir()
+        and raw_db_path.name != "db_storage"
+        and (raw_db_path / "db_storage").is_dir()
+    ):
+        target_base_dir: Optional[Path] = raw_db_path
+        target_db_dir: Optional[Path] = raw_db_path / "db_storage"
+    else:
+        target_db_dir = raw_db_path
+        target_base_dir = (
+            target_db_dir.parent
+            if (target_db_dir is not None and target_db_dir.name == "db_storage")
+            else (cfg.wechat_base_dir if cfg is not None else target_db_dir)
+        )
     target_output = Path(output).expanduser().resolve() if output else (cfg.keys_file if cfg else Path("keys.json"))
-    target_base_dir = (
-        target_db_dir.parent
-        if (target_db_dir is not None and target_db_dir.name == "db_storage")
-        else (cfg.wechat_base_dir if cfg is not None else target_db_dir)
-    )
 
     def _merge_v2_image_keys() -> Optional[dict]:
         derived = derive_v2_image_keys(target_base_dir, wxid=cfg.wxid if cfg else None)
         if not derived:
             return None
-        existing: dict = {}
-        if target_output.exists():
-            try:
-                loaded = json.loads(target_output.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise click.ClickException(
-                    f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
-                ) from exc
-            if not isinstance(loaded, dict):
-                raise click.ClickException(
-                    f"Refusing to overwrite non-object JSON keys file: {target_output}"
-                )
-            existing = loaded
-        existing["_image_aes_key"] = derived["image_aes_key"]
+        updates: dict[str, Any] = {"_image_aes_key": derived["image_aes_key"]}
         if derived.get("image_xor_key") is not None:
-            existing["_image_xor_key"] = derived["image_xor_key"]
-        with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
-            json.dump(existing, out_f, indent=2)
+            updates["_image_xor_key"] = derived["image_xor_key"]
+        _merge_keys_file(target_output, updates)
         return derived
+
+    def _require_db_dir() -> Path:
+        if target_db_dir is None or not target_db_dir.is_dir():
+            msg = "Error: WeChat db_storage directory not found. Pass --db-dir or configure wechat-mcp."
+            if as_json:
+                click.echo(json.dumps({"schema": "wechat.core.error.v1", "error": msg}))
+            else:
+                click.secho(msg, fg="red", err=True)
+            sys.exit(1)
+        return target_db_dir
+
+    def _emit_key_op_result(
+        payload: dict[str, Any],
+        *,
+        success_msg: str,
+        empty_msg: str,
+    ) -> None:
+        verified_dbs = payload.get("verified_dbs") or []
+        if as_json:
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif verified_dbs:
+            click.secho(success_msg, fg="green")
+            for rel in verified_dbs:
+                click.echo(f"  {rel}")
+        else:
+            click.secho(empty_msg, fg="yellow", err=True)
+        if not verified_dbs:
+            sys.exit(1)
 
     if image_keys_only:
         derived = _merge_v2_image_keys()
-        if derived:
+        payload = {
+            "schema": "wechat.core.keys-image.v1",
+            "output": str(target_output),
+            "verified_samples": int(derived["verified_samples"]) if derived else 0,
+            "has_aes_key": bool(derived and derived.get("image_aes_key")),
+            "has_xor_key": bool(derived and derived.get("image_xor_key") is not None),
+        }
+        if as_json:
+            click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif derived:
             click.secho(
                 f"Derived and verified V2 image keys ({derived['verified_samples']} sample(s)) -> {target_output}",
                 fg="green",
             )
-            return
-        click.secho("No verifiable V2 image keys found in local WeChat container.", fg="yellow", err=True)
-        sys.exit(1)
+        else:
+            click.secho("No verifiable V2 image keys found in local WeChat container.", fg="yellow", err=True)
+        if not derived:
+            sys.exit(1)
+        return
+
+    if passphrase_hex is not None or passphrase_file is not None:
+        pp_hex_warning = (
+            "--passphrase-hex exposes secret material in shell history and process argv (`ps`); prefer --passphrase-file."
+        )
+        if passphrase_hex is not None:
+            if not as_json:
+                click.secho(f"Warning: {pp_hex_warning}", fg="yellow", err=True)
+            try:
+                pp_bytes = passphrase_keys.parse_passphrase_bytes(passphrase_hex)
+            except ValueError:
+                msg = "Invalid passphrase hex: expected 64 hexadecimal characters (32 bytes)."
+                if as_json:
+                    click.echo(json.dumps({"schema": "wechat.core.keys-derive.v1", "error": msg, "warning": pp_hex_warning}))
+                else:
+                    click.secho(msg, fg="red", err=True)
+                sys.exit(1)
+        else:
+            pf = Path(passphrase_file).expanduser()
+            try:
+                with open_private_input(pf, require_owner=True, mode="rb") as raw_f:
+                    raw_bytes = raw_f.read(257)
+                if len(raw_bytes) > 256:
+                    raise ValueError("Passphrase file exceeds maximum length (256 bytes)")
+                if len(raw_bytes) == 32:
+                    pp_bytes = passphrase_keys.parse_passphrase_bytes(raw_bytes)
+                else:
+                    try:
+                        decoded_pp = raw_bytes.decode("utf-8").strip()
+                    except UnicodeDecodeError as exc:
+                        raise ValueError("Passphrase file must be 32 raw bytes or UTF-8 64-hex text") from exc
+                    pp_bytes = passphrase_keys.parse_passphrase_bytes(decoded_pp)
+            except Exception as exc:
+                msg = f"Invalid passphrase file: {_redact_key_cli_error(exc)}"
+                if as_json:
+                    click.echo(json.dumps({"schema": "wechat.core.keys-derive.v1", "error": msg}))
+                else:
+                    click.secho(msg, fg="red", err=True)
+                sys.exit(1)
+
+        resolved_db = _require_db_dir()
+        try:
+            verified = passphrase_keys.derive_all_db_keys_from_passphrase(pp_bytes, resolved_db)
+            if verified:
+                _merge_keys_file(target_output, verified)
+                _merge_v2_image_keys()
+        except click.ClickException:
+            raise
+        except Exception as exc:
+            msg = f"Error deriving keys: {_redact_key_cli_error(exc)}"
+            if as_json:
+                err_payload: dict[str, Any] = {"schema": "wechat.core.keys-derive.v1", "error": msg}
+                if passphrase_hex is not None:
+                    err_payload["warning"] = pp_hex_warning
+                click.echo(json.dumps(err_payload))
+            else:
+                click.secho(msg, fg="red", err=True)
+            sys.exit(1)
+        payload = {
+            "schema": "wechat.core.keys-derive.v1",
+            "output": str(target_output),
+            "derived_count": len(verified),
+            "verified_dbs": sorted(verified.keys()),
+        }
+        if passphrase_hex is not None:
+            payload["warning"] = pp_hex_warning
+        _emit_key_op_result(
+            payload,
+            success_msg=f"Derived and verified {len(verified)} database key(s) -> {target_output}",
+            empty_msg=f"No database keys verified against {resolved_db} for the provided passphrase.",
+        )
+        return
+
+    if import_path is not None:
+        resolved_db = _require_db_dir()
+        fmt = None if import_format == "auto" else import_format
+        try:
+            res = passphrase_keys.import_external_keys(
+                Path(import_path),
+                resolved_db,
+                output_keys_file=target_output,
+                source_format=fmt,
+            )
+        except Exception as exc:
+            click.secho(f"Error importing keys: {_redact_key_cli_error(exc)}", fg="red", err=True)
+            sys.exit(1)
+        payload = {"schema": "wechat.core.keys-import.v1", "output": str(target_output), **res}
+        _emit_key_op_result(
+            payload,
+            success_msg=(
+                f"Imported {len(res.get('verified_dbs') or [])} verified key(s) "
+                f"({res.get('source_format')}) -> {target_output}"
+            ),
+            empty_msg=(
+                f"No matching database keys verified from {import_path} "
+                f"(skipped={res.get('skipped_count', 0)})."
+            ),
+        )
+        return
+
+    if shadow_bootstrap:
+        resolved_db = _require_db_dir()
+        account_dir = (
+            resolved_db.parent
+            if resolved_db.name == "db_storage"
+            else (target_base_dir or resolved_db)
+        )
+        try:
+            bootstrap = passphrase_keys.ShadowWeChatBootstrap()
+            capture_kwargs: dict[str, Any] = {
+                "output_keys_file": target_output,
+                "db_dir": resolved_db,
+                "timeout_seconds": timeout,
+                "pid": pid,
+            }
+            if wechat_app:
+                capture_kwargs["source_app"] = Path(wechat_app).expanduser()
+            res = bootstrap.run_shadow_passphrase_capture(account_dir, **capture_kwargs)
+            if res.get("verified_dbs"):
+                _merge_v2_image_keys()
+        except Exception as exc:
+            click.secho(
+                f"Shadow bootstrap failed: {_redact_key_cli_error(exc)}",
+                fg="red",
+                err=True,
+            )
+            sys.exit(1)
+        payload = {"schema": "wechat.core.keys-shadow.v1", "output": str(target_output), **res}
+        _emit_key_op_result(
+            payload,
+            success_msg=(
+                f"Shadow bootstrap verified {len(res.get('verified_dbs') or [])} database key(s) "
+                f"(captured={res.get('captured_count', 0)}, derived={res.get('derived_count', 0)}) -> {target_output}"
+            ),
+            empty_msg="Shadow bootstrap completed but no matching database keys were verified.",
+        )
+        return
 
     target_pid = pid or find_wechat_pid()
 
     if not target_pid:
-        click.secho("Error: WeChat process is not running. Please start WeChat first.", fg="red", err=True)
+        msg = "Error: WeChat process is not running. Please start WeChat first."
+        if as_json:
+            click.echo(json.dumps({"schema": "wechat.core.keys-extract.v1", "method": method, "extracted_count": 0, "extracted_dbs": [], "error": msg}))
+        else:
+            click.secho(msg, fg="red", err=True)
         sys.exit(1)
 
-    click.echo(f"Extracting WeChat encryption keys (method={method}, pid={target_pid})...")
+    if not as_json:
+        click.echo(f"Extracting WeChat encryption keys (method={method}, pid={target_pid})...")
     discovered_keys: dict[str, str] = {}
 
     try:
@@ -237,7 +516,10 @@ def keys(
                 )
             except Exception as e:
                 if method == "auto":
-                    logger.info("LLDB extraction failed (%s); falling back to Mach VM scan", e)
+                    logger.info(
+                        "LLDB extraction failed (%s); falling back to Mach VM scan",
+                        _redact_key_cli_error(e),
+                    )
                 else:
                     raise
 
@@ -245,10 +527,21 @@ def keys(
             discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
             if discovered_keys:
                 formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
-                with private_output(target_output, "w", owner=invoking_user_owner()) as f:
-                    json.dump(formatted, f, indent=2)
+                _merge_keys_file(target_output, formatted)
 
         derived_img = _merge_v2_image_keys()
+
+        if as_json:
+            extract_payload = {
+                "schema": "wechat.core.keys-extract.v1",
+                "method": method,
+                "output": str(target_output),
+                "extracted_count": len(discovered_keys),
+                "extracted_dbs": sorted(discovered_keys.keys()),
+                "image_keys_verified_samples": int(derived_img["verified_samples"]) if derived_img else 0,
+            }
+            click.echo(json.dumps(extract_payload, ensure_ascii=False, indent=2))
+            return
 
         if discovered_keys:
             click.secho(f"Successfully extracted {len(discovered_keys)} keys -> {target_output}", fg="green")
@@ -262,7 +555,11 @@ def keys(
                 fg="green",
             )
     except Exception as e:
-        click.secho(f"Error extracting keys: {e}", fg="red", err=True)
+        err_msg = _redact_key_cli_error(e)
+        if as_json:
+            click.echo(json.dumps({"schema": "wechat.core.keys-extract.v1", "method": method, "error": f"Error extracting keys: {err_msg}"}))
+        else:
+            click.secho(f"Error extracting keys: {err_msg}", fg="red", err=True)
         sys.exit(1)
 
 
@@ -328,7 +625,7 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--core-only", is_flag=True, default=False, help="Expose only the 30 wechat_core_* tools (omit 10 legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Expose only the 31 wechat_core_* tools (omit 10 legacy aliases)")
 @click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
@@ -343,7 +640,7 @@ def mcp(
     demo: bool,
     demo_dir: str | None,
 ) -> None:
-    """Run the FastMCP server exposing 40 tools (or 30 with --core-only)."""
+    """Run the FastMCP server exposing 41 tools (or 31 with --core-only)."""
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
@@ -989,18 +1286,30 @@ def reply(
         click.echo("\nStopping reply pipeline.")
 
 
-def _load_reader_context(ctx: click.Context, db_dir: Optional[str]):
+def _load_reader_context(
+    ctx: click.Context, db_dir: Optional[str], config: Optional[str] = None
+):
     from wechat_mcp.db.reader import HistoryReader
 
-    config_file = _resolve_config_path(ctx, None)
-    cfg = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except Exception as exc:
-        logger.debug("Config load note: %s", exc)
-    target_db_dir = Path(db_dir) if db_dir else (cfg.decrypted_dir if cfg else None)
+    config_file = _resolve_config_path(ctx, config)
+    cfg, snapshot_dir = _load_cli_config_strict(
+        config_file,
+        db_dir=db_dir,
+        allow_snapshot_fallback=True,
+    )
+    target_db_dir = (
+        Path(db_dir).expanduser().resolve()
+        if db_dir
+        else (snapshot_dir or (cfg.decrypted_dir if cfg is not None else None))
+    )
     if target_db_dir is None:
-        raise click.ClickException("No decrypted database directory found. Pass --db-dir or configure wechat-mcp.")
+        raise click.ClickException(
+            "No decrypted database directory found. Pass --db-dir or configure wechat-mcp."
+        )
+    if not target_db_dir.is_dir():
+        raise click.ClickException(
+            f"Decrypted database directory not found: {target_db_dir}"
+        )
     reader = HistoryReader(target_db_dir)
     return cfg, target_db_dir, reader
 
@@ -1010,6 +1319,7 @@ def _load_reader_context(ctx: click.Context, db_dir: Optional[str]):
 @click.option("--days", type=int, default=90, show_default=True, help="Lookback window in days (0 = all)")
 @click.option("--max-messages", type=int, default=100, show_default=True, help="Max DMs scanned for loops")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.pass_context
 def dossier_cmd(
@@ -1018,36 +1328,43 @@ def dossier_cmd(
     days: int,
     max_messages: int,
     db_dir: Optional[str],
+    config: Optional[str],
     as_json: bool,
 ) -> None:
     """Build an offline pre-meeting person dossier (DMs, groups, Moments, files, recalls, open loops)."""
     from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.moments import MomentsReader
+    from wechat_mcp.privacy import PrivacyPolicy
     from wechat_mcp.watcher.recall import RecallArchive
 
-    cfg, data_dir, reader = _load_reader_context(ctx, db_dir)
-    moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
-    recall_path = (
-        cfg.recall_archive_path
-        if cfg is not None and cfg.recall_archive_path is not None
-        else (data_dir / "recall-archive.sqlite")
-    )
-    recall_archive = None
-    if recall_path.is_file():
-        try:
-            recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
-        except Exception:
-            recall_archive = None
-    fav_reader = FavoritesReader(data_dir, reader=reader)
-    builder = DossierBuilder(
-        reader,
-        moments_reader=moments_reader,
-        recall_archive=recall_archive,
-        favorites_reader=fav_reader,
-        self_wxid=cfg.wxid if cfg else None,
-    )
-    res = builder.build(contact, days=days, max_messages=max_messages)
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        moments_reader = MomentsReader(data_dir, container_dir=cfg.wechat_base_dir if cfg else None)
+        recall_path = (
+            cfg.recall_archive_path
+            if cfg is not None and cfg.recall_archive_path is not None
+            else (data_dir / "recall-archive.sqlite")
+        )
+        recall_archive = None
+        if recall_path.is_file():
+            try:
+                recall_archive = RecallArchive(data_dir, archive_path=recall_path, reader=reader)
+            except Exception:
+                recall_archive = None
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        builder = DossierBuilder(
+            reader,
+            moments_reader=moments_reader,
+            recall_archive=recall_archive,
+            favorites_reader=fav_reader,
+            self_wxid=cfg.wxid if cfg else None,
+            privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
+        )
+        res = builder.build(contact, days=days, max_messages=max_messages)
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
     if as_json:
         click.echo(json.dumps(res, ensure_ascii=False, indent=2))
     else:
@@ -1097,6 +1414,156 @@ def favorites_cmd(
         title = item.get("title") or item.get("description") or item.get("url") or "(untitled)"
         tags_str = f" [{', '.join(item['tags'])}]" if item.get("tags") else ""
         click.echo(f"- [{item['type_name']}] #{item['local_id']} {title[:90]}{tags_str}")
+
+
+def _parse_timestamp_arg(raw: Optional[str], *, name: str) -> Optional[int]:
+    """Parse Unix epoch integer or ISO-8601 date/datetime string into epoch seconds."""
+    if raw is None or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    iso_text = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso_text):
+            d = datetime.date.fromisoformat(iso_text)
+            dt = datetime.datetime.combine(d, datetime.time.min)
+        else:
+            dt = datetime.datetime.fromisoformat(iso_text)
+        return int(dt.timestamp())
+    except ValueError as exc:
+        raise click.BadParameter(
+            f"Expected Unix epoch seconds or ISO-8601 timestamp, got {raw!r}",
+            param_hint=f"--{name}",
+        ) from exc
+
+
+@main.command("timeline")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option(
+    "--session-type",
+    "--type",
+    "session_type",
+    type=click.Choice(["all", "dm", "group"]),
+    default="all",
+    show_default=True,
+    help="Filter sessions by conversation type",
+)
+@click.option("--since", default=None, help="Start timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--until", default=None, help="End timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--query", "--search", "-q", "query", default=None, help="Case-insensitive keyword filter on message content")
+@click.option("--sender", "sender_only", default=None, help="Filter by sender wxid, remark, nickname, or alias")
+@click.option("--limit", type=int, default=50, show_default=True, help="Maximum messages to return (1-1000)")
+@click.option("--order", type=click.Choice(["desc", "asc"]), default="desc", show_default=True, help="Chronological sort order")
+@click.option("--cursor", default=None, help="Opaque pagination cursor from a previous timeline call")
+@click.option("--redact", is_flag=True, default=False, help="Redact phone numbers, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include sessions matched by configured privacy hide-lists")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def timeline_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session_type: str,
+    since: Optional[str],
+    until: Optional[str],
+    query: Optional[str],
+    sender_only: Optional[str],
+    limit: int,
+    order: str,
+    cursor: Optional[str],
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Query unified chronological messages across decrypted sessions with privacy filtering."""
+    import sqlite3
+
+    from wechat_mcp.db.reader import HistoryReader
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+
+    since_val = _parse_timestamp_arg(since, name="since")
+    until_val = _parse_timestamp_arg(until, name="until")
+    config_file = _resolve_config_path(ctx, config)
+    cfg, snapshot_dir = _load_cli_config_strict(
+        config_file,
+        db_dir=db_dir,
+        allow_snapshot_fallback=True,
+    )
+    target_db_dir = (
+        Path(db_dir).expanduser().resolve()
+        if db_dir
+        else (snapshot_dir or (cfg.decrypted_dir if cfg is not None else None))
+    )
+    if target_db_dir is None:
+        raise click.ClickException(
+            "No decrypted database directory found. Pass --db-dir or configure wechat-mcp."
+        )
+    if not target_db_dir.is_dir():
+        raise click.ClickException(
+            f"Decrypted database directory not found: {target_db_dir}"
+        )
+
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    privacy_bypassed = bool(include_hidden and not policy.is_empty)
+    reader = HistoryReader(target_db_dir)
+    try:
+        tl = TimelineReader(reader, privacy_policy=policy)
+        res = tl.query_timeline(
+            since=since_val or 0,
+            until=until_val,
+            limit=limit,
+            cursor=cursor,
+            order=order,
+            session_type=session_type,
+            sender_only=sender_only,
+            query=query,
+            redact=redact,
+            include_hidden=include_hidden,
+        )
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        reader.shards.close()
+
+    meta = dict(res.get("meta") or {})
+    if privacy_bypassed:
+        meta["privacy_bypassed"] = True
+        res = dict(res)
+        res["meta"] = meta
+
+    payload = {"schema": "wechat.core.v1", **res}
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if privacy_bypassed:
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this query.",
+            fg="yellow",
+            err=True,
+        )
+
+    click.echo(
+        f"Timeline ({res['count']} message(s), order={order}, "
+        f"excluded_sessions={meta.get('excluded_count', 0)}, "
+        f"redacted={bool(meta.get('redacted'))}):"
+    )
+    for msg in res.get("messages", []):
+        ts_label = msg.get("time") or str(msg.get("create_time") or "")
+        sess_label = msg.get("session_display_name") or msg.get("session") or ""
+        sender_label = msg.get("sender") or msg.get("sender_wxid") or ""
+        content = str(msg.get("content") or "").replace("\n", " ")
+        click.echo(f"  [{ts_label}] ({sess_label}) {sender_label}: {content[:200]}")
+    if res.get("has_more") and res.get("next_cursor"):
+        click.echo(f"\nNext page cursor: {res['next_cursor']}")
 
 
 @main.command("index")
@@ -1340,7 +1807,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (30 core tools without legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (31 core tools without legacy aliases)")
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")

@@ -408,14 +408,14 @@ def test_f3_06_connection_pool_reuse_and_concurrency(synthetic_wechat_environmen
 
 
 # ===========================================================================
-# Feature F4: FastMCP Server (40 Tools) (6 Tests)
+# Feature F4: FastMCP Server (41 Tools) (6 Tests)
 # ===========================================================================
 
 
-def test_f4_01_tool_surface_exact_40_count_and_names(mock_mcp_server: MCPServerTestAdapter):
-    """F4-1: Server advertises exactly 40 tools (30 Core + 10 legacy aliases)."""
+def test_f4_01_tool_surface_exact_41_count_and_names(mock_mcp_server: MCPServerTestAdapter):
+    """F4-1: Server advertises exactly 41 tools (31 Core + 10 legacy aliases)."""
     tools = mock_mcp_server.list_tools()
-    assert len(tools) == 40
+    assert len(tools) == 41
     # Check key core tools
     assert "wechat_core_messages" in tools
     assert "wechat_core_stats" in tools

@@ -916,7 +916,7 @@ class MultimodalIndex:
                     conn,
                     doc_key=doc_key,
                     source_kind="favorite",
-                    session=item.get("chat") or "",
+                    session=item.get("chat") or item.get("from_user") or "",
                     source_id=str(lid),
                     title=title,
                     text=text,
@@ -926,6 +926,7 @@ class MultimodalIndex:
                         "type_name": item.get("type_name"),
                         "tags": item.get("tags", []),
                         "url": item.get("url", ""),
+                        "from_user": item.get("from_user", ""),
                         "from_name": item.get("from_name", ""),
                     },
                 )
