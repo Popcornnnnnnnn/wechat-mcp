@@ -8,6 +8,29 @@ on:
 jobs:
   test-macos:
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies (with dev and media extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,media]"
+
+      - name: Run full pytest suite (including blank-HOME E2E and sanitization)
+        run: pytest -q
+
+  lint-and-packaging:
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,10 +40,46 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies (with media extra)
+      - name: Install lint, test, and build tooling
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,media]"
+          pip install ruff pytest build
 
-      - name: Run full pytest suite (including blank-HOME E2E and sanitization)
-        run: pytest -q
+      - name: Run Ruff lint gate
+        run: ruff check src tests
+
+      - name: Run sanitization and license compliance checks
+        run: pytest -q tests/test_sanitization.py
+
+      - name: Build wheel and sdist
+        run: |
+          rm -rf dist build
+          python -m build
+
+      - name: Smoke-test built wheel in isolated venv with blank HOME
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          BLANK_HOME="$SMOKE_DIR/blank_home"
+          TMPDEMO="$SMOKE_DIR/demo"
+          mkdir -p "$BLANK_HOME"
+          python -m venv "$SMOKE_DIR/venv"
+          "$SMOKE_DIR/venv/bin/pip" install --upgrade pip
+          WHL_PATH="$(ls dist/*.whl | head -n 1)"
+          "$SMOKE_DIR/venv/bin/pip" install "$WHL_PATH"
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" --version
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" doctor --json > "$SMOKE_DIR/doctor.json"
+          python -c '
+          import json, pathlib, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert data["schema"] == "wechat.core.doctor.v1"
+          entries = list(pathlib.Path(sys.argv[2]).iterdir())
+          assert entries == [], f"Unexpected files written to blank HOME: {entries}"
+          ' "$SMOKE_DIR/doctor.json" "$BLANK_HOME"
+          HOME="$BLANK_HOME" "$SMOKE_DIR/venv/bin/wechat-mcp" demo --dir "$TMPDEMO" --json > "$SMOKE_DIR/demo.json"
+          python -c '
+          import json, pathlib, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert data["schema"] == "wechat.core.demo.v1"
+          assert pathlib.Path(data["decrypted_dir"]).is_dir()
+          ' "$SMOKE_DIR/demo.json"

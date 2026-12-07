@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a reproducible bug in wechat-mcp
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy Warning:** NEVER paste `keys.json`, `api-token`, SQLCipher/AES keys, Bearer tokens, real `wxid` or `uin` values, raw chat contents, or personal `/Users/USERNAME` paths in public issues.
+
+  - type: input
+    id: version
+    attributes:
+      label: wechat-mcp Version
+      description: Run `wechat-mcp --version`
+      placeholder: "wechat-mcp, version 0.2.2"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: macOS & WeChat Version
+      description: Your macOS version, architecture, Python version, and macOS WeChat 4.x build
+      placeholder: "macOS 15.x (arm64), Python 3.12, WeChat 4.1.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce
+      description: What happened, what you expected, and exact CLI/MCP steps to reproduce (verify against `wechat-mcp demo` when possible).
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: Redacted `wechat-mcp doctor --json` Output
+      description: Paste the output of `wechat-mcp doctor --json` after verifying no local usernames or private paths remain.
+      render: json
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / Traceback
+      description: Paste any relevant traceback or stderr output with personal identifiers removed.
+
+  - type: checkboxes
+    id: privacy_confirm
+    attributes:
+      label: Privacy & Sanitization Check
+      options:
+        - label: I confirm this report contains NO `keys.json`, `api-token`, decryption keys, Bearer tokens, real `wxid`/`uin`, or raw chat data.
+          required: true

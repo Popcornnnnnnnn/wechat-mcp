@@ -32,7 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple
 import zlib
 
 try:
@@ -83,6 +83,9 @@ from wechat_mcp.watcher.recall import RecallArchive
 from wechat_mcp.cli import main
 from wechat_mcp.config import Config, discover_wechat_db_dir, load_config
 from wechat_mcp.crypto.lldb_keys import get_key_registers
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 

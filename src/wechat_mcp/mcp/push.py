@@ -20,7 +20,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, unquote
 
 from pydantic import AnyUrl
