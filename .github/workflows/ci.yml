@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (with media extra)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,media]"
+
+      - name: Run full pytest suite (including blank-HOME E2E and sanitization)
+        run: pytest -q

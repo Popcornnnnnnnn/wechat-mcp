@@ -296,28 +296,50 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--core-only", is_flag=True, default=False, help="Expose only the 30 wechat_core_* tools (omit 10 legacy aliases)")
+@click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
+@click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
-def mcp(ctx: click.Context, transport: str, host: str | None, port: int | None, db_dir: str | None, config: str | None, core_only: bool) -> None:
+def mcp(
+    ctx: click.Context,
+    transport: str,
+    host: str | None,
+    port: int | None,
+    db_dir: str | None,
+    config: str | None,
+    core_only: bool,
+    demo: bool,
+    demo_dir: str | None,
+) -> None:
     """Run the FastMCP server exposing 40 tools (or 30 with --core-only)."""
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
-    config_file = _resolve_config_path(ctx, config)
-    cfg = None
-    snapshot_dir = None
-    try:
-        cfg = load_config(config_file=config_file, db_dir=db_dir)
-    except WeChatConfigError as e:
-        snapshot_dir = configured_decrypted_dir(config_file)
-        logger.debug("Config load note: %s", e)
-    except Exception as e:
-        logger.debug("Config load note: %s", e)
+    if demo:
+        from wechat_mcp.demo import create_demo_workspace
 
-    if snapshot_dir is not None and snapshot_dir.is_dir():
-        logger.info("Using configured decrypted history because the WeChat source is unavailable")
-        server = create_mcp_server(reader=HistoryReader(snapshot_dir), core_only=core_only)
+        ws = create_demo_workspace(demo_dir)
+        click.echo(
+            f"Starting FastMCP DEMO server (synthetic data only) at {ws.root_dir}...",
+            err=True,
+        )
+        server = create_mcp_server(ws.config, reader=HistoryReader(ws.decrypted_dir), core_only=core_only)
     else:
-        server = create_mcp_server(cfg, core_only=core_only)
+        config_file = _resolve_config_path(ctx, config)
+        cfg = None
+        snapshot_dir = None
+        try:
+            cfg = load_config(config_file=config_file, db_dir=db_dir)
+        except WeChatConfigError as e:
+            snapshot_dir = configured_decrypted_dir(config_file)
+            logger.debug("Config load note: %s", e)
+        except Exception as e:
+            logger.debug("Config load note: %s", e)
+
+        if snapshot_dir is not None and snapshot_dir.is_dir():
+            logger.info("Using configured decrypted history because the WeChat source is unavailable")
+            server = create_mcp_server(reader=HistoryReader(snapshot_dir), core_only=core_only)
+        else:
+            server = create_mcp_server(cfg, core_only=core_only)
     click.echo(f"Starting FastMCP server with transport={transport}...", err=True)
     if transport == "stdio":
         server.run(transport="stdio")
@@ -932,6 +954,160 @@ def doctor_cmd(
         click.echo(format_doctor_report(report))
     if strict and report.get("overall") == "fail":
         sys.exit(1)
+
+
+@main.command("demo")
+@click.option("--dir", "demo_dir", type=click.Path(), default=None, help="Directory for the synthetic demo sandbox")
+@click.option("--reset", is_flag=True, default=False, help="Rebuild the demo sandbox from scratch")
+@click.option("--clean", is_flag=True, default=False, help="Remove the demo sandbox directory")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -> None:
+    """Create, inspect, or remove an isolated synthetic demo sandbox."""
+    from wechat_mcp.demo import clean_demo_workspace, create_demo_workspace, default_demo_dir
+
+    if clean:
+        try:
+            removed = clean_demo_workspace(demo_dir)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        target = str(Path(demo_dir).expanduser().resolve()) if demo_dir else str(default_demo_dir().resolve())
+        if as_json:
+            click.echo(json.dumps({"removed": removed, "root_dir": target}, indent=2))
+        elif removed:
+            click.secho(f"Removed demo sandbox at {target}", fg="green")
+        else:
+            click.echo(f"Demo sandbox not present at {target}")
+        return
+
+    ws = create_demo_workspace(demo_dir, force=reset)
+    payload = {
+        "schema": "wechat.core.demo.v1",
+        "root_dir": str(ws.root_dir),
+        "decrypted_dir": str(ws.decrypted_dir),
+        "account_dir": str(ws.account_dir),
+        "sessions": ws.sessions,
+        "sample_ids": ws.sample_ids,
+        "summary": ws.summary,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    click.secho(f"Demo sandbox ready -> {ws.root_dir}", fg="green")
+    click.echo(f"  Sessions: {', '.join(ws.sessions)}")
+    click.echo(
+        f"  Decrypted: {ws.decrypted_dir}\n"
+        f"  Try CLI:   wechat-mcp dossier wxid_alice --db-dir {ws.decrypted_dir}\n"
+        f"             wechat-mcp find Coffee --db-dir {ws.decrypted_dir}\n"
+        f"  Try MCP:   wechat-mcp mcp --demo --core-only\n"
+        f"  Client:    wechat-mcp setup --client claude-desktop --demo --print"
+    )
+
+
+@main.command("setup")
+@click.option(
+    "--client",
+    type=click.Choice(["claude-desktop", "cursor", "claude-code", "codex", "antigravity"]),
+    default=None,
+    help="Target MCP client to generate or write config for",
+)
+@click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
+@click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (30 core tools without legacy aliases)")
+@click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
+@click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
+@click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+def setup_cmd(
+    client: Optional[str],
+    demo: bool,
+    demo_dir: Optional[str],
+    core_only: bool,
+    print_only: bool,
+    do_write: bool,
+    config_path: Optional[str],
+    as_json: bool,
+) -> None:
+    """Guided onboarding checklist and MCP client configuration helper."""
+    from wechat_mcp.doctor import run_doctor
+    from wechat_mcp.setup_wizard import (
+        build_client_snippet,
+        build_onboarding_steps,
+        detect_installed_clients,
+        write_client_config,
+    )
+
+    if do_write and not client:
+        raise click.UsageError("Specify `--client` when using `--write`.")
+    if print_only and not client:
+        raise click.UsageError("Specify `--client` when using `--print`.")
+
+    if client:
+        if do_write:
+            try:
+                res = write_client_config(
+                    client,
+                    config_path=Path(config_path) if config_path else None,
+                    demo=demo,
+                    core_only=core_only,
+                    demo_dir=demo_dir,
+                )
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            if print_only:
+                snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
+                click.echo(snip["snippet"])
+                return
+            if as_json:
+                click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+                return
+            click.secho(f"Configured `{res['server_name']}` in {res['config_path']}", fg="green")
+            if res.get("backup_path"):
+                click.echo(f"Backup saved: {res['backup_path']}")
+            click.echo("Restart your MCP client to load the server.")
+            return
+
+        snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
+        if print_only:
+            click.echo(snip["snippet"])
+            return
+        if as_json:
+            click.echo(json.dumps(snip, ensure_ascii=False, indent=2))
+            return
+        click.echo(f"Client: {snip['client']} ({snip['format']})")
+        if snip.get("config_path"):
+            click.echo(f"Target: {snip['config_path']}")
+        click.echo("-" * 40)
+        click.echo(snip["snippet"])
+        return
+
+    report = run_doctor()
+    clients = detect_installed_clients()
+    steps = build_onboarding_steps(report)
+    payload = {
+        "schema": "wechat.core.setup.v1",
+        "overall": report.get("overall", "warn"),
+        "steps": steps,
+        "clients": clients,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    click.echo(f"wechat-mcp setup — environment status: {str(payload['overall']).upper()}")
+    click.echo("=" * 60)
+    click.echo("Next Steps:")
+    for step in steps:
+        click.echo(f"  {step}")
+    click.echo("\nDetected MCP Clients:")
+    for item in clients:
+        mark = "detected" if item["installed"] else "not found"
+        mode = "auto-write (--write)" if item["writable"] else "snippet (--print)"
+        click.echo(f"  - {item['client']:<15} [{mark:<9}] {mode}")
+    click.echo("\nExamples:")
+    click.echo("  wechat-mcp setup --client claude-desktop --write")
+    click.echo("  wechat-mcp setup --client claude-desktop --demo --write")
+    click.echo("  wechat-mcp setup --client codex --print")
 
 
 if __name__ == "__main__":

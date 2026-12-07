@@ -1,0 +1,148 @@
+# Copyright (C) 2026 wechat-mcp contributors
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Unit tests for `wechat-mcp setup` config generation, safe merge, and checklist."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from click.testing import CliRunner
+import pytest
+
+from wechat_mcp.cli import main
+from wechat_mcp.setup_wizard import (
+    SUPPORTED_CLIENTS,
+    build_client_snippet,
+    build_onboarding_steps,
+    write_client_config,
+)
+
+
+def test_build_client_snippet_for_all_supported_clients():
+    """Snippets generate valid JSON, TOML, or CLI commands across all 5 clients."""
+    for client in SUPPORTED_CLIENTS:
+        live = build_client_snippet(client, command="/opt/homebrew/bin/wechat-mcp")
+        demo = build_client_snippet(client, command="/opt/homebrew/bin/wechat-mcp", demo=True, core_only=True)
+
+        assert live["server_name"] == "wechat"
+        assert demo["server_name"] == "wechat-demo"
+        assert "--demo" in demo["entry"]["args"]
+        assert "--core-only" in demo["entry"]["args"]
+
+        if live["format"] == "json":
+            parsed = json.loads(live["snippet"])
+            assert "wechat" in parsed["mcpServers"]
+        elif live["format"] == "toml":
+            assert "[mcp_servers.wechat]" in live["snippet"]
+            assert "[mcp_servers.wechat-demo]" in demo["snippet"]
+        else:
+            assert "claude mcp add wechat --" in live["snippet"]
+
+
+def test_write_client_config_preserves_existing_servers_and_creates_backup(tmp_path: Path):
+    """--write safely merges mcpServers with .bak backup and refuses corrupt JSON."""
+    cfg_file = tmp_path / "claude_desktop_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "globalShortcut": "Option+Space",
+                "mcpServers": {
+                    "other-tool": {"command": "other", "args": []},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    res = write_client_config(
+        "claude-desktop",
+        config_path=cfg_file,
+        command="/opt/homebrew/bin/wechat-mcp",
+        demo=True,
+    )
+    assert Path(res["backup_path"]).is_file()
+    merged = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert merged["globalShortcut"] == "Option+Space"
+    assert "other-tool" in merged["mcpServers"]
+    assert merged["mcpServers"]["wechat-demo"]["args"] == ["mcp", "--transport", "stdio", "--demo"]
+    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+
+    # Refuses corrupt JSON without overwriting
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError):
+        write_client_config("cursor", config_path=corrupt, command="/opt/homebrew/bin/wechat-mcp")
+    assert corrupt.read_text(encoding="utf-8") == "{broken"
+
+    # Rejects non-JSON clients for --write
+    with pytest.raises(ValueError):
+        write_client_config("codex")
+
+
+def test_setup_cli_print_write_and_overview(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """CLI `setup --print`, `--write`, and `--json` overview behave cleanly without mutating user home."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("WECHAT_MCP_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.run_doctor",
+        lambda config_file=None, db_dir=None: {
+            "schema": "wechat.core.doctor.v1",
+            "version": "0.2.1",
+            "overall": "warn",
+            "counts": {"ok": 4, "warn": 3, "fail": 0, "info": 1},
+            "checks": [
+                {"id": "full_disk_access", "status": "warn"},
+                {"id": "keys_file", "status": "warn"},
+                {"id": "sip_and_lldb", "status": "info"},
+                {"id": "decrypted_snapshots", "status": "warn"},
+            ],
+        },
+    )
+
+    runner = CliRunner()
+    res_print = runner.invoke(main, ["setup", "--client", "cursor", "--demo", "--print"])
+    assert res_print.exit_code == 0
+    parsed = json.loads(res_print.output)
+    assert "wechat-demo" in parsed["mcpServers"]
+
+    target = tmp_path / "custom_cursor.json"
+    res_write = runner.invoke(
+        main,
+        ["setup", "--client", "cursor", "--demo", "--write", "--config-path", str(target), "--json"],
+    )
+    assert res_write.exit_code == 0
+    assert json.loads(target.read_text(encoding="utf-8"))["mcpServers"]["wechat-demo"]
+
+    res_overview = runner.invoke(main, ["setup", "--json"])
+    assert res_overview.exit_code == 0
+    overview = json.loads(res_overview.output)
+    assert overview["schema"] == "wechat.core.setup.v1"
+    assert any("--demo" in s for s in overview["steps"])
+
+    steps = build_onboarding_steps(
+        {
+            "checks": [
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "keys_file", "status": "ok"},
+                {"id": "decrypted_snapshots", "status": "ok"},
+            ]
+        }
+    )
+    assert len(steps) == 1
+    assert "ready" in steps[0].lower()
