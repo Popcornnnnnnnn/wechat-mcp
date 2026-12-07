@@ -248,13 +248,14 @@ def export_obsidian_markdown(
     tags: Optional[Sequence[str] | str] = None,
     copy_media: bool = False,
     session_id: Optional[str] = None,
+    filename_stem: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export a WeChat session to an Obsidian Markdown note with YAML frontmatter and callouts."""
     out_dir = Path(output_dir)
     _make_private_directory(out_dir, None)
     out_dir_resolved = out_dir.resolve()
 
-    safe_stem = _safe_filename_stem(session_name, fallback="wechat-session")
+    safe_stem = _safe_filename_stem(filename_stem or session_name, fallback="wechat-session")
     md_path = (out_dir_resolved / f"{safe_stem}.md").resolve()
     if not md_path.is_relative_to(out_dir_resolved):
         raise ValueError("Unsafe output path outside output_dir")

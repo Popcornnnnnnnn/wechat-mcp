@@ -456,6 +456,12 @@ def import_forward_zip(
     dbp = Path(archive_db_path)
     mdir = Path(media_dir) if media_dir is not None else None
 
+    if (
+        dbp.parent.name
+        and str(dbp.parent) not in {"/tmp", "/var", "/etc"}
+        and dbp.parent.is_symlink()
+    ):
+        raise ZipImportError(f"Refusing symlink archive directory: {dbp.parent.name}")
     try:
         st_db = os.lstat(dbp)
     except FileNotFoundError:
@@ -770,10 +776,19 @@ class ImportedArchiveReader:
         self.db_path = Path(archive_db_path)
 
     def available(self) -> bool:
-        """Return True when a non-symlink archive SQLite file exists on disk."""
+        """Return True when a non-symlink archive SQLite file exists in a non-symlink dir."""
+        if self.db_path.parent.name and str(self.db_path.parent) not in {"/tmp", "/var", "/etc"}:
+            if self.db_path.parent.is_symlink():
+                return False
         return self.db_path.is_file() and not self.db_path.is_symlink()
 
     def _connect_ro(self) -> sqlite3.Connection:
+        if self.db_path.is_symlink() or (
+            self.db_path.parent.name
+            and str(self.db_path.parent) not in {"/tmp", "/var", "/etc"}
+            and self.db_path.parent.is_symlink()
+        ):
+            raise ZipImportError(f"Refusing symlink archive path: {self.db_path.name}")
         conn = sqlite3.connect(
             f"file:{self.db_path.resolve().as_posix()}?mode=ro",
             uri=True,

@@ -579,8 +579,17 @@ def _check_imported_archive(
                 raw_rt = os.environ.get("WECHAT_RUNTIME_DIR") or (
                     json_cfg.get("runtime_dir") if isinstance((json_cfg or {}).get("runtime_dir"), str) else None
                 )
-                rt_dir = Path(raw_rt).expanduser() if raw_rt else (base_home / ".local/share/wechat-mcp/runtime")
-                archive_path = rt_dir / "imported" / "imported.sqlite"
+                rt_dir = (
+                    Path(raw_rt).expanduser().resolve()
+                    if raw_rt
+                    else (base_home / ".local/share/wechat-mcp/runtime").resolve()
+                )
+                imported_dir = rt_dir / "imported"
+                if imported_dir.is_symlink():
+                    raise WeChatConfigError(
+                        "Invalid imported archive directory: symlink is not permitted"
+                    )
+                archive_path = imported_dir / "imported.sqlite"
     except (WeChatConfigError, OSError, ValueError) as exc:
         return _make_check(
             "imported_archive",
@@ -590,7 +599,11 @@ def _check_imported_archive(
             details={"exists": False, "valid": False},
         )
 
-    if archive_path.is_symlink():
+    if archive_path.is_symlink() or (
+        archive_path.parent.name
+        and str(archive_path.parent) not in {"/tmp", "/var", "/etc"}
+        and archive_path.parent.is_symlink()
+    ):
         return _make_check(
             "imported_archive",
             "Imported ZIP Archive",

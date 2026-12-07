@@ -45,7 +45,7 @@ from wechat_mcp.db.timeline import TimelineReader, load_contact_tags
 from wechat_mcp.importers.forward_zip import ImportedArchiveReader, import_forward_zip
 from wechat_mcp.mcp.errors import redact_sensitive, safe_error
 from wechat_mcp.mcp.push import install_event_push
-from wechat_mcp.privacy import PrivacyPolicy, redact_message
+from wechat_mcp.privacy import PrivacyPolicy, redact_message, redact_text
 from wechat_mcp.reply.ledger import OutboundLedger
 from wechat_mcp.send import (
     SendAdapterConfig,
@@ -1231,6 +1231,33 @@ def create_mcp_server(
             return False
         return True
 
+    def _sanitize_imported_hit_redacted(
+        hit: Mapping[str, Any],
+        query_tokens: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        clean_hit, _ = redact_message(dict(hit))
+        for fld in ("sender", "source_file"):
+            if isinstance(clean_hit.get(fld), str) and clean_hit[fld]:
+                clean_hit[fld] = redact_sensitive(redact_text(clean_hit[fld])[0])
+        raw_atts = clean_hit.get("attachments")
+        if isinstance(raw_atts, list):
+            safe_atts: List[Dict[str, Any]] = []
+            for att in raw_atts:
+                if not isinstance(att, Mapping):
+                    continue
+                att_copy = {k: v for k, v in att.items() if k != "extracted_path"}
+                for att_fld in ("name", "zip_entry", "ref"):
+                    if isinstance(att_copy.get(att_fld), str) and att_copy[att_fld]:
+                        att_copy[att_fld] = redact_sensitive(redact_text(att_copy[att_fld])[0])
+                safe_atts.append(att_copy)
+            clean_hit["attachments"] = safe_atts
+
+        if query_tokens:
+            haystack = f"{clean_hit.get('sender') or ''}\n{clean_hit.get('body') or ''}".casefold()
+            if not all(tok in haystack for tok in query_tokens):
+                return None
+        return clean_hit
+
     @server.tool()
     def wechat_core_import_zip(
         zip_path: str,
@@ -1269,6 +1296,8 @@ def create_mcp_server(
         def _impl() -> dict:
             eff_limit = max(1, min(int(limit), 500))
             archive_db, _ = _resolve_imported_paths()
+            if archive_db.is_symlink():
+                raise PermissionError("Refusing symlink imported archive path")
             archive_reader = ImportedArchiveReader(archive_db)
             if not archive_reader.available():
                 return {
@@ -1317,25 +1346,26 @@ def create_mcp_server(
                     "freshness": int(time.time()),
                 }
 
-            if policy.is_empty:
-                raw = archive_reader.search(query, session=session, limit=eff_limit)
-                hits = list(raw.get("results") or [])
-                total = int(raw.get("total") or len(hits))
-                tokenizer = raw.get("tokenizer")
-            else:
-                fetch_limit = min(500, max(eff_limit * 5, 200))
-                raw = archive_reader.search(query, session=session, limit=fetch_limit)
-                raw_hits = list(raw.get("results") or [])
-                visible_hits = policy.filter_messages(
-                    [h for h in raw_hits if _imported_hit_visible(policy, h, meta_map)],
+            needs_post_filter = (not policy.is_empty) or bool(redact)
+            fetch_limit = 500 if needs_post_filter else eff_limit
+            raw = archive_reader.search(query, session=session, limit=fetch_limit)
+            hits = list(raw.get("results") or [])
+            tokenizer = raw.get("tokenizer")
+            if not policy.is_empty:
+                hits = policy.filter_messages(
+                    [h for h in hits if _imported_hit_visible(policy, h, meta_map)],
                     session_meta_map=meta_map,
                 )
-                hits = visible_hits[:eff_limit]
-                total = len(hits)
-                tokenizer = raw.get("tokenizer")
-
             if redact:
-                hits = [redact_message(h)[0] for h in hits]
+                q_tokens = [tok.casefold() for tok in str(query).split() if tok]
+                redacted_hits: List[Dict[str, Any]] = []
+                for h in hits:
+                    sanitized = _sanitize_imported_hit_redacted(h, q_tokens)
+                    if sanitized is not None:
+                        redacted_hits.append(sanitized)
+                hits = redacted_hits
+            total = len(hits) if needs_post_filter else int(raw.get("total") or len(hits))
+            hits = hits[:eff_limit]
 
             return {
                 "schema": "wechat.core.v1",

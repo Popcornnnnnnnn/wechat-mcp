@@ -375,20 +375,31 @@ def _read_config_file_strict(
     return path, data
 
 
+def _no_symlink_parent(path: Path, *, source: str, allow_leaf_symlink: bool = False) -> Path:
+    """Resolve parent safely without dereferencing a symlinked parent dir or leaf."""
+    expanded = path.expanduser()
+    parent = expanded.parent
+    if parent.name and str(parent) not in {"/tmp", "/var", "/etc"} and parent.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink directory is not permitted")
+    if not allow_leaf_symlink and expanded.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink path is not permitted")
+    parent_resolved = parent.resolve() if str(parent) not in {"", "."} else Path(".").resolve()
+    candidate = parent_resolved / expanded.name
+    if not allow_leaf_symlink and candidate.is_symlink():
+        raise WeChatConfigError(f"Invalid {source}: symlink path is not permitted")
+    if not candidate.is_symlink() and candidate.is_dir():
+        raise WeChatConfigError(f"Invalid {source}: expected a file path, got directory")
+    return candidate
+
+
 def _validate_imported_archive_path_str(raw_val: str, *, source: str) -> Optional[Path]:
-    """Validate and resolve a string path for the imported forward-ZIP archive."""
+    """Validate an imported forward-ZIP archive path without dereferencing leaf symlinks."""
     if not raw_val:
         return None
     cleaned = raw_val.strip()
     if not cleaned or "\x00" in cleaned:
         raise WeChatConfigError(f"Invalid {source}: expected a non-empty file path")
-    expanded = Path(cleaned).expanduser()
-    if expanded.is_symlink():
-        raise WeChatConfigError(f"Invalid {source}: symlink path is not permitted")
-    resolved = expanded.resolve()
-    if resolved.is_dir():
-        raise WeChatConfigError(f"Invalid {source}: expected a file path, got directory")
-    return resolved
+    return _no_symlink_parent(Path(cleaned), source=source)
 
 
 def _extract_imported_archive_path(json_cfg: Dict[str, Any]) -> Optional[Path]:
@@ -409,9 +420,13 @@ def resolve_imported_archive_path(
     *,
     ignore_env: bool = False,
 ) -> Path:
-    """Resolve the imported forward-ZIP SQLite path cleanly without creating files."""
+    """Resolve the imported forward-ZIP SQLite path without dereferencing imported/ or leaf."""
     if config is not None and config.imported_archive_path is not None:
-        return Path(config.imported_archive_path).expanduser().resolve()
+        return _no_symlink_parent(
+            Path(config.imported_archive_path),
+            source="imported_archive_path",
+            allow_leaf_symlink=True,
+        )
     if not ignore_env:
         raw_env = os.environ.get("WECHAT_IMPORTED_ARCHIVE_PATH")
         if raw_env is not None and raw_env != "":
@@ -421,15 +436,19 @@ def resolve_imported_archive_path(
             if resolved_env is not None:
                 return resolved_env
     if config is not None and config.runtime_dir is not None:
-        base_rt = Path(config.runtime_dir).expanduser()
+        base_rt = Path(config.runtime_dir)
     else:
         env_rt = os.environ.get("WECHAT_RUNTIME_DIR") if not ignore_env else None
         base_rt = (
-            Path(env_rt).expanduser()
+            Path(env_rt)
             if env_rt
             else (get_user_home() / ".local/share/wechat-mcp/runtime")
         )
-    return (base_rt / "imported" / "imported.sqlite").resolve()
+    rt_resolved = base_rt.expanduser().resolve()
+    imported_dir = rt_resolved / "imported"
+    if imported_dir.is_symlink():
+        raise WeChatConfigError("Invalid imported archive directory: symlink is not permitted")
+    return imported_dir / "imported.sqlite"
 
 
 def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
@@ -808,7 +827,7 @@ def load_config(
             resolved_wxid = p.name
         else:
             resolved_db_dir = p
-            resolved_wxid = str(explicit_wxid or json_cfg.get("wxid") or "").strip() or p.parent.name
+            resolved_wxid = str(explicit_wxid or json_cfg.get("wxid") or "").strip()
 
     # 2. If not directly set, discover accounts
     if not resolved_db_dir:

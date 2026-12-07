@@ -709,3 +709,498 @@ def test_mcp_zip_import_and_imported_search_privacy_and_doctor(
     assert imp_chk_warn["details"]["permissions_ok"] is False
 
     reader.shards.close()
+
+
+def test_p1_sender_level_privacy_in_visible_group_across_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
+    base_ts = 1790000000
+    t_team = md5_table("team_work@chatroom")
+    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+        # Bob (excluded contact / tag='personal') speaks inside visible team_work@chatroom
+        mdb.execute(
+            f'INSERT INTO "{t_team}" VALUES(2, 3002, 1, 2, 3, ?, 3, "", "TOPSECRET_BOB_IN_TEAM_GROUP", NULL, 0, 0);',
+            (base_ts + 310,),
+        )
+        # Alice (visible) also speaks in team_work@chatroom
+        mdb.execute(
+            f'INSERT INTO "{t_team}" VALUES(3, 3003, 1, 3, 2, ?, 3, "", "Visible Alice group update", NULL, 0, 0);',
+            (base_ts + 320,),
+        )
+        mdb.commit()
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob")
+    monkeypatch.setenv("WECHAT_EXCLUDED_GROUPS", "hidden_ops@chatroom")
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"db_dir": str(dec_dir), "wxid": "wxid_self"}), encoding="utf-8")
+
+    runner = CliRunner()
+    for args in (
+        ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "--json"],
+        ["report", "style", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "--owner", "wxid_bob", "--json"],
+    ):
+        res = runner.invoke(main, args)
+        assert res.exit_code == 0, res.output
+        assert "TOPSECRET_BOB_IN_TEAM_GROUP" not in res.output
+
+    # Tag-based sender exclusion inside visible group across all 4 export formats
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.setenv("WECHAT_EXCLUDED_TAGS", "personal")
+    vault_dir = tmp_path / "vault"
+    html_out = tmp_path / "out.html"
+    csv_out = tmp_path / "out.csv"
+    jsonl_out = tmp_path / "out.jsonl"
+
+    assert runner.invoke(main, ["export", "obsidian", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(vault_dir), "--json"]).exit_code == 0
+    assert runner.invoke(main, ["export", "html", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(html_out), "--json"]).exit_code == 0
+    assert runner.invoke(main, ["export", "csv", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(csv_out), "--json"]).exit_code == 0
+    assert runner.invoke(main, ["export", "jsonl", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(jsonl_out), "--json"]).exit_code == 0
+
+    for path in list(vault_dir.glob("*.md")) + [html_out, csv_out, jsonl_out]:
+        txt = path.read_text(encoding="utf-8")
+        assert "TOPSECRET_BOB_IN_TEAM_GROUP" not in txt
+    assert "Visible Alice group update" in (vault_dir / "Engineering Team.md").read_text(encoding="utf-8")
+    assert "Visible Alice group update" in html_out.read_text(encoding="utf-8")
+    assert "Visible Alice group update" in csv_out.read_text(encoding="utf-8")
+    assert "Visible Alice group update" in jsonl_out.read_text(encoding="utf-8")
+
+
+def test_p1_resolve_imported_archive_path_no_symlink_dereference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.importers.forward_zip import ImportedArchiveReader, ZipImportError, import_forward_zip
+
+    dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_sqlite = outside_dir / "real.sqlite"
+    sample_zip = _make_forward_zip(tmp_path / "sample.zip")
+    import_forward_zip(sample_zip, outside_sqlite, media_dir=outside_dir / "media")
+    before_bytes = outside_sqlite.read_bytes()
+
+    # 1. Symlinked runtime/imported directory refused everywhere
+    rt_dir = tmp_path / "rt_sym_dir"
+    rt_dir.mkdir()
+    (rt_dir / "imported").symlink_to(outside_dir)
+    cfg_dir_sym = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=rt_dir,
+        wxid="wxid_self",
+    )
+    with pytest.raises(WeChatConfigError):
+        resolve_imported_archive_path(cfg_dir_sym, ignore_env=True)
+
+    monkeypatch.setenv("WECHAT_RUNTIME_DIR", str(rt_dir))
+    monkeypatch.delenv("WECHAT_IMPORTED_ARCHIVE_PATH", raising=False)
+    doc_dir_env = run_doctor(db_dir=str(dec_dir), wechat_app_path=tmp_path / "NoApp.app")
+    assert {c["id"]: c for c in doc_dir_env["checks"]}["imported_archive"]["status"] == "warn"
+
+    cfg_path = tmp_path / "cfg_dir_sym.json"
+    cfg_path.write_text(json.dumps({"db_dir": str(dec_dir), "runtime_dir": str(rt_dir)}), encoding="utf-8")
+    runner = CliRunner()
+    res_cli_dir = runner.invoke(main, ["import-zip", str(sample_zip), "-c", str(cfg_path)])
+    assert res_cli_dir.exit_code != 0
+
+    reader = HistoryReader(dec_dir)
+    server_dir = create_mcp_server(config=cfg_dir_sym, reader=reader)
+    assert server_dir.call_tool_sync("wechat_core_imported_search", {"query": "release"})["schema"] == ERROR_SCHEMA
+    assert server_dir.call_tool_sync("wechat_core_import_zip", {"zip_path": str(sample_zip)})["schema"] == ERROR_SCHEMA
+
+    # 2. Symlinked runtime/imported/imported.sqlite leaf preserved un-dereferenced and refused everywhere
+    rt_file = tmp_path / "rt_sym_file"
+    (rt_file / "imported").mkdir(parents=True)
+    leaf_sym = rt_file / "imported" / "imported.sqlite"
+    leaf_sym.symlink_to(outside_sqlite)
+    cfg_file_sym = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded",
+        runtime_dir=rt_file,
+        wxid="wxid_self",
+    )
+    resolved_leaf = resolve_imported_archive_path(cfg_file_sym, ignore_env=True)
+    assert resolved_leaf == rt_file.resolve() / "imported" / "imported.sqlite"
+    assert resolved_leaf.is_symlink() is True
+    assert ImportedArchiveReader(resolved_leaf).available() is False
+    with pytest.raises(ZipImportError):
+        import_forward_zip(sample_zip, resolved_leaf, media_dir=rt_file / "imported" / "media")
+
+    monkeypatch.setenv("WECHAT_RUNTIME_DIR", str(rt_file))
+    doc_leaf = run_doctor(db_dir=str(dec_dir), wechat_app_path=tmp_path / "NoApp.app")
+    leaf_chk = {c["id"]: c for c in doc_leaf["checks"]}["imported_archive"]
+    assert leaf_chk["status"] == "warn"
+    assert leaf_chk["details"]["is_symlink"] is True
+
+    cfg_file_path = tmp_path / "cfg_file_sym.json"
+    cfg_file_path.write_text(json.dumps({"db_dir": str(dec_dir), "runtime_dir": str(rt_file)}), encoding="utf-8")
+    res_cli_leaf = runner.invoke(main, ["import-zip", str(sample_zip), "-c", str(cfg_file_path)])
+    assert res_cli_leaf.exit_code != 0
+    assert outside_sqlite.read_bytes() == before_bytes
+
+    server_file = create_mcp_server(config=cfg_file_sym, reader=reader)
+    assert server_file.call_tool_sync("wechat_core_imported_search", {"query": "release"})["schema"] == ERROR_SCHEMA
+    assert server_file.call_tool_sync("wechat_core_import_zip", {"zip_path": str(sample_zip)})["schema"] == ERROR_SCHEMA
+
+    # 3. Explicit WECHAT_IMPORTED_ARCHIVE_PATH pointing to symlink fails closed on load_config
+    monkeypatch.setenv("WECHAT_IMPORTED_ARCHIVE_PATH", str(leaf_sym))
+    with pytest.raises(WeChatConfigError):
+        load_config(db_dir=str(dec_dir), config_file=tmp_path / "missing.json")
+    reader.shards.close()
+
+
+def test_p1_report_portrait_unconfigured_snapshot_validate_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.reports.evidence import EvidenceValidator
+
+    # Snapshot directory with NO config.json and NO db_storage/wxid_* parent
+    snap_parent = tmp_path / "tmp_like_parent"
+    snap_dir = snap_parent / "decrypted"
+    (snap_dir / "message").mkdir(parents=True)
+    (snap_dir / "contact").mkdir(parents=True)
+    (snap_dir / "session").mkdir(parents=True)
+
+    with sqlite3.connect(snap_dir / "contact" / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_alice', 'alice_a', 'Alice', 'Alice', '');")
+        cdb.commit()
+    with sqlite3.connect(snap_dir / "session" / "session.db") as sdb:
+        sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, type INT, unread_count INT, summary TEXT, last_timestamp INT, sort_timestamp INT);")
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_alice', 1, 0, 'Yes, shipped already!', 1790000200, 1790000200);")
+        sdb.commit()
+    with sqlite3.connect(snap_dir / "message" / "message_0.db") as mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(1790000300);")
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_alice', 0);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(2, 'wxid_owner_unknown', 0);")
+        t_alice = md5_table("wxid_alice")
+        mdb.execute(
+            f"""
+            CREATE TABLE "{t_alice}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        # Incoming from Alice (real_sender_id=1 -> wxid_alice), outgoing with unresolved real_sender_id=0, and outgoing with unconfigured wxid_owner_unknown
+        mdb.execute(
+            f'INSERT INTO "{t_alice}" VALUES(1, 101, 1, 1, 1, 1790000100, 3, "", "Can we launch Friday?", NULL, 0, 0);'
+        )
+        mdb.execute(
+            f'INSERT INTO "{t_alice}" VALUES(2, 102, 1, 2, 0, 1790000200, 2, "", "Yes, shipped already!", NULL, 0, 0);'
+        )
+        mdb.execute(
+            f'INSERT INTO "{t_alice}" VALUES(3, 103, 1, 3, 2, 1790000250, 2, "", "Tagging release now.", NULL, 0, 0);'
+        )
+        mdb.commit()
+
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.delenv("WECHAT_WXID", raising=False)
+    monkeypatch.delenv("WECHAT_DB_DIR", raising=False)
+    monkeypatch.delenv("WECHAT_CONFIG", raising=False)
+    cfg = load_config(db_dir=str(snap_dir))
+    assert cfg.wxid == ""
+
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        [
+            "report",
+            "portrait",
+            "--db-dir",
+            str(snap_dir),
+            "--session",
+            "wxid_alice",
+            "--days",
+            "0",
+            "--validate-evidence",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["meta"]["evidence_validation"]["valid"] is True
+    assert len(data["excerpts"]) == 3
+    assert data["self_count"] == 2
+    assert data["contact_count"] == 1
+
+    # Ensure M4 P1 speaker_mismatch rule remains strict when self_wxid & sender_wxid are non-empty
+    validator = EvidenceValidator(
+        [
+            {
+                "local_id": 1,
+                "session": "wxid_alice",
+                "sender": "Me",
+                "sender_wxid": "wxid_alice",
+                "content": "Spoofed self speaker",
+                "create_time": 1790000100,
+            }
+        ],
+        self_wxid="wxid_self",
+    )
+    strict_res = validator.validate_claims(
+        [
+            {
+                "claim": "Test claim",
+                "citations": [{"msg_id": "wxid_alice:1", "speaker": "Owner", "quote": "Spoofed self speaker"}],
+            }
+        ]
+    )
+    assert strict_res["valid"] is False
+    assert "speaker_mismatch" in strict_res["rejected_citations"][0]["reason"]
+
+
+def test_p2_obsidian_export_deduplicates_colliding_display_names(tmp_path: Path) -> None:
+    dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
+    base_ts = 1790000000
+    with sqlite3.connect(dec_dir / "contact" / "contact.db") as cdb:
+        cdb.execute("INSERT INTO contact VALUES(6, 'wxid_dup_1', 'd1', 'Alice', 'Alice', '');")
+        cdb.execute("INSERT INTO contact VALUES(7, 'wxid_dup_2', 'd2', 'alice', 'alice', '');")
+        cdb.commit()
+    with sqlite3.connect(dec_dir / "session" / "session.db") as sdb:
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_dup_1', 1, 0, 'First Alice msg', ?, ?);", (base_ts + 400, base_ts + 400))
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_dup_2', 1, 0, 'Second Alice msg', ?, ?);", (base_ts + 410, base_ts + 410))
+        sdb.commit()
+    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(6, 'wxid_dup_1', 0);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(7, 'wxid_dup_2', 0);")
+        for idx, (uname, text) in enumerate(
+            [("wxid_dup_1", "Unique message from dup 1"), ("wxid_dup_2", "Unique message from dup 2")],
+            start=1,
+        ):
+            tname = md5_table(uname)
+            mdb.execute(
+                f"""
+                CREATE TABLE "{tname}"(
+                    local_id INT, server_id INT, local_type INT, sort_seq INT,
+                    real_sender_id INT, create_time INT, status INT, source TEXT,
+                    message_content TEXT, compress_content TEXT,
+                    WCDB_CT_message_content INT, WCDB_CT_source INT
+                );
+                """
+            )
+            mdb.execute(
+                f'INSERT INTO "{tname}" VALUES(1, ?, 1, 1, ?, ?, 3, "", ?, NULL, 0, 0);',
+                (9000 + idx, 5 + idx, base_ts + 400 + idx, text),
+            )
+        mdb.commit()
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"db_dir": str(dec_dir), "wxid": "wxid_self"}), encoding="utf-8")
+    vault_dir = tmp_path / "vault"
+    res = CliRunner().invoke(
+        main,
+        ["export", "obsidian", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(vault_dir), "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    paths = [Path(item["path"]) for item in data["files"]]
+    assert len({p.name.casefold() for p in paths}) == len(paths)
+    combined = "\n".join(p.read_text(encoding="utf-8") for p in paths)
+    assert "Unique message from dup 1" in combined
+    assert "Unique message from dup 2" in combined
+
+
+def test_p2_mcp_imported_search_500_window_and_redacted_attachments_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
+    archive_target = tmp_path / "configured" / "imported.sqlite"
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        imported_archive_path=archive_target,
+        excluded_contacts=["wxid_bob"],
+    )
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+
+    reader = HistoryReader(dec_dir)
+    server = create_mcp_server(config=cfg, reader=reader)
+
+    # 1 visible message (older ts) with phone + secret attachment name
+    alice_zip = _make_forward_zip(
+        tmp_path / "alice.zip",
+        session_title="wxid_alice",
+        messages=[
+            ("2026-12-01 08:00:00", "Alice", "Milestone kickoff call 13899998888 [文件: sk-live-secret99999999.txt]")
+        ],
+        attachments={"attachments/sk-live-secret99999999.txt": b"doc\n"},
+    )
+    assert server.call_tool_sync("wechat_core_import_zip", {"zip_path": str(alice_zip)})["status"] == "ok"
+
+    # 260 newer excluded messages matching "Milestone" -> exceeds 200/250 window, fits in 500
+    bob_rows = [
+        (f"2026-12-03 {10 + (i // 60):02d}:{i % 60:02d}:00", "Bob", f"Milestone excluded item {i}")
+        for i in range(260)
+    ]
+    bob_zip = _make_forward_zip(
+        tmp_path / "bob.zip",
+        session_title="wxid_bob",
+        messages=bob_rows,
+        attachments={},
+    )
+    assert server.call_tool_sync("wechat_core_import_zip", {"zip_path": str(bob_zip)})["status"] == "ok"
+
+    # Non-starvation past 260 excluded hits
+    res_visible = server.call_tool_sync(
+        "wechat_core_imported_search", {"query": "Milestone", "limit": 10, "redact": True}
+    )
+    assert res_visible["count"] == 1
+    hit = res_visible["results"][0]
+    assert hit["session"] == "wxid_alice"
+    assert "[REDACTED_PHONE]" in hit["body"]
+    assert "13899998888" not in json.dumps(res_visible)
+    assert hit["attachments"]
+    assert "extracted_path" not in hit["attachments"][0]
+    assert "sk-live-secret99999999" not in json.dumps(hit["attachments"])
+
+    # PII probe against redacted field returns zero hits
+    res_probe = server.call_tool_sync(
+        "wechat_core_imported_search", {"query": "13899998888", "redact": True}
+    )
+    assert res_probe["count"] == 0
+    assert res_probe["results"] == []
+    reader.shards.close()
+
+
+def test_p2_favorites_nested_redact_and_report_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    dec_dir = _build_w2_decrypted_db(tmp_path / "decrypted")
+    now_ts = int(time.time())
+    with sqlite3.connect(dec_dir / "favorite" / "favorite.db") as fdb:
+        fdb.execute(
+            """
+            INSERT INTO fav_db_item VALUES(
+                3, 503, 17, ?,
+                '<favitem><title>Nested Chat Log</title><datalist><dataitem><datatitle>Log 13812345678</datatitle><datadesc>Secret sk-live-secret12345678 mail alice@example.com</datadesc><datafmt>txt</datafmt></dataitem></datalist><fromusr>wxid_alice</fromusr></favitem>',
+                's3', 'wxid_alice', 'wxid_alice', 0
+            );
+            """,
+            (now_ts - 100,),
+        )
+        fdb.commit()
+
+    t_alice = md5_table("wxid_alice")
+    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+        mdb.execute("UPDATE TimeStamp SET timestamp = ?;", (now_ts,))
+        # msg_type=0 system notice should NOT be treated as msg_type=1 text citation
+        mdb.execute(
+            f'INSERT INTO "{t_alice}" VALUES(10, 1010, 0, 10, 2, ?, 3, "", "SYSTEM_TYPE_ZERO_NOTICE?", NULL, 0, 0);',
+            (now_ts - 600,),
+        )
+        # 4 recent type=1 messages in the last hour
+        for idx in range(1, 5):
+            mdb.execute(
+                f'INSERT INTO "{t_alice}" VALUES(?, ?, 1, ?, 2, ?, 3, "", ?, NULL, 0, 0);',
+                (10 + idx, 1010 + idx, 10 + idx, now_ts - (5 - idx) * 60, f"Recent msg {idx}"),
+            )
+        mdb.commit()
+
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"db_dir": str(dec_dir), "wxid": "wxid_self"}), encoding="utf-8")
+    runner = CliRunner()
+
+    # Nested favorite items redacted recursively
+    fav_res = runner.invoke(
+        main,
+        ["report", "favorites", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "--redact", "--json"],
+    )
+    assert fav_res.exit_code == 0, fav_res.output
+    assert "13812345678" not in fav_res.output
+    assert "sk-live-secret12345678" not in fav_res.output
+    assert "alice@example.com" not in fav_res.output
+    fav_payload = json.loads(fav_res.output)
+    nested_rec = next(f for f in fav_payload["favorites"] if f["title"] == "Nested Chat Log")
+    assert "[REDACTED_PHONE]" in nested_rec["items"][0]["title"]
+    assert "[REDACTED_TOKEN]" in nested_rec["items"][0]["description"]
+
+    # --days 7 --limit 2 retains the 2 NEWEST messages (reversed to chronological order), not oldest!
+    daily_res = runner.invoke(
+        main,
+        [
+            "report",
+            "daily",
+            "--db-dir",
+            str(dec_dir),
+            "-c",
+            str(cfg_path),
+            "--session",
+            "wxid_alice",
+            "--days",
+            "7",
+            "--limit",
+            "2",
+            "--json",
+        ],
+    )
+    assert daily_res.exit_code == 0, daily_res.output
+    daily_data = json.loads(daily_res.output)
+    quotes = [c["quote"] for c in daily_data["sessions"][0]["citations"]]
+    assert quotes == ["Recent msg 3", "Recent msg 4"]
+
+    # msg_type=0 not treated as text type=1 in larger window
+    daily_zero = runner.invoke(
+        main,
+        [
+            "report",
+            "daily",
+            "--db-dir",
+            str(dec_dir),
+            "-c",
+            str(cfg_path),
+            "--session",
+            "wxid_alice",
+            "--days",
+            "7",
+            "--limit",
+            "10",
+            "--json",
+        ],
+    )
+    assert daily_zero.exit_code == 0, daily_zero.output
+    assert "SYSTEM_TYPE_ZERO_NOTICE" not in daily_zero.output
+
+    # Exception sanitization via redact_sensitive
+    sym_out = tmp_path / "wxid_realuser12345.json"
+    sym_out.symlink_to(tmp_path / "nonexistent_target.txt")
+    err_res = runner.invoke(
+        main,
+        ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(sym_out)],
+    )
+    assert err_res.exit_code != 0
+    assert "wxid_realuser12345" not in err_res.output
+    assert "[REDACTED_WXID]" in err_res.output
+
+    bad_user_path = Path("/Users/test_user/nonexistent_dir_12345/wxid_realuser12345.json")
+    err_path_res = runner.invoke(
+        main,
+        ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(bad_user_path)],
+    )
+    assert err_path_res.exit_code != 0
+    assert "/Users/test_user" not in err_path_res.output
+    assert "/Users/[USER]" in err_path_res.output
+    assert "wxid_realuser12345" not in err_path_res.output
+

@@ -1926,22 +1926,36 @@ def _build_cli_meta_map(reader: Any, tl: Any) -> tuple[list[dict[str, Any]], dic
             meta_map.setdefault(md5_table(uname), sess)
 
     sender = getattr(reader, "sender", None)
+    if sender is not None and hasattr(sender, "_ensure_loaded"):
+        sender._ensure_loaded()
     contact_cache = dict(getattr(sender, "_contact_cache", {}) or {}) if sender is not None else {}
     contact_db = getattr(reader, "contact_db", None)
     tags_by_user = load_contact_tags(contact_db if isinstance(contact_db, Path) else None)
     for uname, info in contact_cache.items():
-        if not uname or uname in meta_map:
+        if not uname:
             continue
         remark = str(info.get("remark") or "")
         nick = str(info.get("nick_name") or "")
         alias = str(info.get("alias") or "")
+        ctags = tags_by_user.get(uname, [])
+        if uname in meta_map:
+            existing = meta_map[uname]
+            if not existing.get("tags") and ctags:
+                existing["tags"] = ctags
+            if not existing.get("remark") and remark:
+                existing["remark"] = remark
+            if not existing.get("nick_name") and nick:
+                existing["nick_name"] = nick
+            if not existing.get("alias") and alias:
+                existing["alias"] = alias
+            continue
         entry = {
             "username": uname,
             "display_name": remark or nick or alias or uname,
             "remark": remark,
             "nick_name": nick,
             "alias": alias,
-            "tags": tags_by_user.get(uname, []),
+            "tags": ctags,
             "is_group": uname.lower().endswith(("@chatroom", "@im.chatroom")),
         }
         meta_map[uname] = entry
@@ -2040,7 +2054,7 @@ def _fetch_cli_messages(
 
     eff_limit = min(int(limit), 5000)
     eff_since = since_ts if since_ts is not None else (int(time.time()) - days * 86400 if days > 0 else 0)
-    order = "asc" if (eff_since > 0 or until_ts is not None) else "desc"
+    order = "asc" if (since_ts is not None and days == 0) else "desc"
 
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     policy = PrivacyPolicy.from_env_and_config(cfg)
@@ -2079,7 +2093,9 @@ def _fetch_cli_messages(
     except click.ClickException:
         raise
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        from wechat_mcp.mcp.errors import redact_sensitive
+
+        raise click.ClickException(redact_sensitive(str(exc) or type(exc).__name__)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -2091,10 +2107,33 @@ def _fetch_cli_messages(
         collected = policy.filter_messages(collected, session_meta_map=meta_map)
 
     self_wxid = (cfg.wxid if cfg else "").strip()
-    if self_wxid:
-        for msg in collected:
-            if msg.get("is_sender") is None and msg.get("sender_wxid"):
-                msg["is_sender"] = str(msg["sender_wxid"]).strip() == self_wxid
+    for msg in collected:
+        if msg.get("is_sender") is not None:
+            continue
+        s_wxid = str(msg.get("sender_wxid") or "").strip()
+        s_name = str(msg.get("sender") or "").strip()
+        sess_id = str(msg.get("session") or "").strip()
+        is_grp = bool(msg.get("is_group")) or sess_id.lower().endswith(("@chatroom", "@im.chatroom"))
+        unresolved_wxid = (not s_wxid) or s_wxid.isdigit()
+        if not unresolved_wxid and self_wxid:
+            msg["is_sender"] = s_wxid == self_wxid
+        elif not unresolved_wxid and sess_id and not is_grp and s_wxid == sess_id:
+            msg["is_sender"] = False
+        elif (
+            not self_wxid
+            and not unresolved_wxid
+            and sess_id
+            and not is_grp
+            and s_wxid != sess_id
+            and msg.get("status") == 2
+        ):
+            msg["is_sender"] = True
+        elif unresolved_wxid and msg.get("status") == 2:
+            msg["is_sender"] = True
+        elif (s_wxid.casefold() in {"wxid_self", "self"}) or (
+            s_name.casefold() in {"me", "self", "我", "owner"}
+        ):
+            msg["is_sender"] = True
 
     meta: dict[str, Any] = {
         "excluded_count": 0 if include_hidden else excluded_count,
@@ -2112,13 +2151,39 @@ def _fetch_cli_messages(
     return cfg, data_dir, collected, meta, policy, meta_map
 
 
+def _safe_cli_error(exc: Exception) -> str:
+    """Redact personal paths, wxids, and tokens from CLI exception text."""
+    from wechat_mcp.mcp.errors import redact_sensitive
+
+    return redact_sensitive(str(exc) or type(exc).__name__)
+
+
+def _redact_favorite_value(value: Any, redact_fn: Any) -> Any:
+    """Recursively redact PII strings across nested favorite dicts/lists."""
+    if isinstance(value, str):
+        return redact_fn(value)[0]
+    if isinstance(value, list):
+        return [_redact_favorite_value(item, redact_fn) for item in value]
+    if isinstance(value, dict):
+        skip_keys = {"data_format", "full_md5", "type", "fav_id", "local_id"}
+        return {
+            k: (v if k in skip_keys else _redact_favorite_value(v, redact_fn))
+            for k, v in value.items()
+        }
+    return value
+
+
 def _write_private_text(output_path: Path, text: str) -> Path:
     """Atomically write a private 0600 text artifact, failing closed on symlink/OS errors."""
+    from wechat_mcp.mcp.errors import redact_sensitive
+
     try:
         with private_output(output_path, "w", owner=invoking_user_owner()) as fh:
             fh.write(text)
     except (OSError, ValueError) as exc:
-        raise click.ClickException(f"Failed writing output '{output_path}': {exc}") from exc
+        raise click.ClickException(
+            redact_sensitive(f"Failed writing output '{output_path}': {exc}")
+        ) from exc
     return output_path
 
 
@@ -2173,7 +2238,11 @@ def _validate_claims_arg(
             with open_private_input(cf_path, mode="r") as fh:
                 raw_obj = json.load(fh)
         except (OSError, ValueError) as exc:
-            raise click.ClickException(f"Failed reading claims file '{cf_path}': {exc}") from exc
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            raise click.ClickException(
+                redact_sensitive(f"Failed reading claims file '{cf_path}': {exc}")
+            ) from exc
 
         if isinstance(raw_obj, list):
             raw_claims = raw_obj
@@ -2233,7 +2302,7 @@ def import_zip_cmd(
             else resolve_imported_archive_path(cfg)
         )
     except WeChatConfigError as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     target_media = (
         Path(media_dir).expanduser()
         if media_dir
@@ -2248,7 +2317,7 @@ def import_zip_cmd(
             session_label=session_name,
         )
     except (ZipImportError, OSError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
+        raise click.ClickException(_safe_cli_error(exc)) from exc
 
     payload = {"schema": "wechat.core.v1", **res}
     if as_json:
@@ -2335,7 +2404,8 @@ def report_daily_cmd(
         is_grp = bool(sess_msgs[-1].get("is_group")) or sess_id.lower().endswith(("@chatroom", "@im.chatroom"))
         text_items = [
             m for m in sess_msgs
-            if int(m.get("type") or 1) == 1 and str(m.get("content") or "").strip()
+            if (int(m["type"]) if m.get("type") not in (None, "") else 1) == 1
+            and str(m.get("content") or "").strip()
         ]
         citations: list[dict[str, Any]] = []
         for m in text_items[-3:]:
@@ -2466,6 +2536,7 @@ def report_favorites_cmd(
     as_json: bool,
 ) -> None:
     """Build an offline interactive Favorites HTML or JSON report."""
+    import sqlite3
     import time
 
     from wechat_mcp.db.favorites import FavoritesReader
@@ -2550,15 +2621,34 @@ def report_favorites_cmd(
                     clean_fav = dict(fav)
                     if redact:
                         clean_fav, _ = redact_message(clean_fav)
-                        for fld in ("from_name", "chat_name", "source"):
-                            if isinstance(clean_fav.get(fld), str) and clean_fav[fld]:
-                                clean_fav[fld] = redact_text(clean_fav[fld])[0]
+                        for fld in (
+                            "from_name",
+                            "chat_name",
+                            "source",
+                            "source_name",
+                            "title",
+                            "description",
+                            "snippet",
+                            "url",
+                            "items",
+                            "location",
+                            "inline_tags",
+                            "tags",
+                        ):
+                            if clean_fav.get(fld) is not None:
+                                clean_fav[fld] = _redact_favorite_value(
+                                    clean_fav[fld], redact_text
+                                )
                     kept.append(clean_fav)
                     if len(kept) >= eff_limit:
                         break
                 if len(kept) >= eff_limit or len(rows) < batch_size:
                     break
                 scan_offset += len(rows)
+    except click.ClickException:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise click.ClickException(_safe_cli_error(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()
@@ -2795,7 +2885,9 @@ def export_obsidian_cmd(
     as_json: bool,
 ) -> None:
     """Export conversations to private Obsidian Markdown notes with wikilinks and quote callouts."""
-    from wechat_mcp.reports.exporters import export_obsidian_markdown
+    import hashlib
+
+    from wechat_mcp.reports.exporters import _safe_filename_stem, export_obsidian_markdown
 
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
@@ -2835,8 +2927,19 @@ def export_obsidian_cmd(
                 res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=copy_media)
                 exported_files.append(res)
             else:
+                used_stems: set[str] = set()
                 for sid, sess_msgs in grouped.items():
                     sname = str(sess_msgs[0].get("session_display_name") or sid)
+                    base_stem = _safe_filename_stem(sname, fallback="wechat-session")
+                    stem = base_stem
+                    if stem.casefold() in used_stems:
+                        suffix = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:8]
+                        stem = f"{base_stem}-{suffix}"
+                        counter = 2
+                        while stem.casefold() in used_stems:
+                            stem = f"{base_stem}-{suffix}-{counter}"
+                            counter += 1
+                    used_stems.add(stem.casefold())
                     res = export_obsidian_markdown(
                         sname,
                         sess_msgs,
@@ -2844,10 +2947,11 @@ def export_obsidian_cmd(
                         tags=tags_list,
                         copy_media=copy_media,
                         session_id=sid,
+                        filename_stem=stem,
                     )
                     exported_files.append(res)
     except (OSError, ValueError) as exc:
-        raise click.ClickException(f"Obsidian export failed: {exc}") from exc
+        raise click.ClickException(f"Obsidian export failed: {_safe_cli_error(exc)}") from exc
 
     payload: dict[str, Any] = {
         "schema": "wechat.core.v1",
@@ -2920,7 +3024,11 @@ def _run_file_export_cmd(
         else:
             raise ValueError(f"Unsupported export format: {fmt}")
     except (OSError, ValueError) as exc:
-        raise click.ClickException(f"Export failed for '{out_path}': {exc}") from exc
+        from wechat_mcp.mcp.errors import redact_sensitive
+
+        raise click.ClickException(
+            redact_sensitive(f"Export failed for '{out_path}': {exc}")
+        ) from exc
 
     payload: dict[str, Any] = {
         "schema": "wechat.core.v1",
