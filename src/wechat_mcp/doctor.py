@@ -39,7 +39,11 @@ from wechat_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
-from wechat_mcp.crypto.image_keys import derive_v2_image_keys
+from wechat_mcp.crypto.image_keys import (
+    collect_v2_dat_samples,
+    derive_v2_image_keys,
+    discover_kvcomm_uins,
+)
 from wechat_mcp.crypto.lldb_keys import find_wechat_pid
 from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
@@ -319,6 +323,27 @@ def _check_sip_and_lldb() -> Dict[str, Any]:
     )
 
 
+def _derive_image_keys(
+    wechat_base_dir: Optional[Path],
+    wxid: Optional[str],
+) -> tuple[Optional[Dict[str, Any]], str]:
+    """Derive V2 image keys once and explain a failure instead of a bare not_found."""
+    if wechat_base_dir is None:
+        return None, "not_found"
+    base = Path(wechat_base_dir).expanduser()
+    if base.is_symlink() or not base.is_dir():
+        return None, "not_found"
+    samples = collect_v2_dat_samples(base)
+    if not samples:
+        return None, "no_v2_samples"
+    derived = derive_v2_image_keys(base, wxid=wxid, samples=samples)
+    if derived:
+        return derived, "derivable_offline"
+    if not discover_kvcomm_uins(base, wxid=wxid):
+        return None, "account_not_logged_in"
+    return None, "not_found"
+
+
 def _check_keys_file(
     keys_path: Path,
     cfg: Optional[Config],
@@ -329,23 +354,24 @@ def _check_keys_file(
         or os.environ.get("WECHAT_IMAGE_AES_KEY")
     )
     if not keys_path.is_file():
-        derived_img = (
-            derive_v2_image_keys(wechat_base_dir, wxid=cfg.wxid if cfg else None)
-            if (not has_env_or_cfg_img and wechat_base_dir is not None)
-            else None
-        )
+        if has_env_or_cfg_img:
+            derived_img, img_source = None, "configured"
+        else:
+            derived_img, img_source = _derive_image_keys(
+                wechat_base_dir, cfg.wxid if cfg else None
+            )
         image_keys_available = has_env_or_cfg_img or bool(derived_img)
-        img_source = (
-            "configured"
-            if has_env_or_cfg_img
-            else ("derivable_offline" if derived_img else "not_found")
-        )
         return _make_check(
             "keys_file",
             "Encryption Keys",
             "warn",
             f"keys.json not found yet (V2 image keys: {img_source})",
-            hint="Run `wechat-mcp keys` (for DB keys) or `wechat-mcp keys --image-keys-only` (offline V2 image keys).",
+            hint=(
+                "Log in to the WeChat desktop client once (a logged-out client clears its "
+                "kvcomm UIN), then rerun `wechat-mcp keys --image-keys-only`."
+                if img_source == "account_not_logged_in"
+                else "Run `wechat-mcp keys` (for DB keys) or `wechat-mcp keys --image-keys-only` (offline V2 image keys)."
+            ),
             details={
                 "exists": False,
                 "db_key_count": 0,
@@ -388,16 +414,14 @@ def _check_keys_file(
         or raw.get("_image_aes_key")
         or raw.get("image_aes_key")
     )
-    derived_img = None
-    if not has_cfg_img and wechat_base_dir is not None:
-        derived_img = derive_v2_image_keys(wechat_base_dir, wxid=cfg.wxid if cfg else None)
+    if has_cfg_img:
+        derived_img, img_source = None, "configured"
+    else:
+        derived_img, img_source = _derive_image_keys(
+            wechat_base_dir, cfg.wxid if cfg else None
+        )
 
     image_keys_available = has_cfg_img or bool(derived_img)
-    img_source = (
-        "configured"
-        if has_cfg_img
-        else ("derivable_offline" if derived_img else "not_found")
-    )
 
     if db_key_count == 0:
         return _make_check(

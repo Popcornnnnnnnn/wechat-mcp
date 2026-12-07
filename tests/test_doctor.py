@@ -23,8 +23,28 @@ from click.testing import CliRunner
 import pytest
 
 from wechat_mcp.cli import main
+from wechat_mcp.db import media_crypto
 from wechat_mcp.db.multimodal_index import INDEX_FILENAME
-from wechat_mcp.doctor import format_doctor_report, run_doctor
+from wechat_mcp.doctor import _derive_image_keys, format_doctor_report, run_doctor
+
+
+def test_derive_image_keys_separates_logged_out_from_missing_samples(tmp_path: Path):
+    """A logged-out container (cleared kvcomm UIN) must not be reported as a bare not_found."""
+    docs = tmp_path / "Documents"
+    base = docs / "xwechat_files" / "wxid_test"
+    attach = base / "msg" / "attach"
+    attach.mkdir(parents=True)
+
+    assert _derive_image_keys(None, None) == (None, "not_found")
+    assert _derive_image_keys(base, "wxid_test") == (None, "no_v2_samples")
+
+    (attach / "s.dat").write_bytes(media_crypto.V2_MAGIC + b"\x00" * 256)
+    assert _derive_image_keys(base, "wxid_test") == (None, "account_not_logged_in")
+
+    kv = docs / "app_data" / "net" / "kvcomm"
+    kv.mkdir(parents=True)
+    (kv / "key_778899_0.statistic").write_bytes(b"\x00")
+    assert _derive_image_keys(base, "wxid_test") == (None, "not_found")
 
 
 def test_doctor_cold_start_read_only_and_redacts_secrets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

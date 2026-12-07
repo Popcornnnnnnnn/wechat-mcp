@@ -29,7 +29,7 @@ from mcp.types import TextContent
 
 import pytest
 
-from wechat_mcp.config import Config
+from wechat_mcp.config import Config, WeChatConfigError
 from wechat_mcp.config import load_config
 from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.db import media_crypto
@@ -39,6 +39,27 @@ from wechat_mcp.mcp.errors import ERROR_SCHEMA, redact_sensitive, safe_error
 from wechat_mcp.mcp.push import EventPush
 from wechat_mcp.mcp.server import TOOL_REQUIRED, create_mcp_server
 from wechat_mcp.reply.ledger import OutboundLedger
+
+
+def test_mcp_startup_with_send_fallback_config_is_zero_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blank HOME + no WeChat account must not create the default decrypted/recall files."""
+    home = tmp_path / "blank_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("WECHAT_DECRYPTED_DIR", raising=False)
+    monkeypatch.delenv("WECHAT_RUNTIME_DIR", raising=False)
+
+    def no_accounts():
+        raise WeChatConfigError("No WeChat accounts found")
+
+    monkeypatch.setattr("wechat_mcp.mcp.server.load_config", no_accounts)
+    server = create_mcp_server(core_only=True)
+
+    share_dir = home / ".local" / "share" / "wechat-mcp"
+    assert not share_dir.exists()
+    assert server.recall_archive is not None
 
 
 @pytest.mark.parametrize("legacy_directory_exists", [False, True])
