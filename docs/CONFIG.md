@@ -109,7 +109,7 @@ check their ownership and permissions before reusing them.
 }
 ```
 
-### Cursor (`.cursor/mcp.json`) & Antigravity (`~/.config/gemini/mcp_config.json`)
+### Cursor (`.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json
 {
   "mcpServers": {

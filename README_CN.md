@@ -64,6 +64,7 @@ flowchart LR
    ```bash
    brew install Popcornnnnnnnn/tap/wechat-mcp
    ```
+   Homebrew 7+ 首次安装如提示信任 tap，运行一次 `brew trust --formula popcornnnnnnnn/tap/wechat-mcp` 即可。如当前网络拉取 `ghcr.io` 较慢，改用下方 ~250 KB 的 `uv tool install` wheel 安装会快得多。
    随时检查并升级：
    ```bash
    wechat-mcp upgrade
@@ -81,11 +82,13 @@ flowchart LR
 
 ```bash
 wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、密钥与解码器状态
+wechat-mcp setup --client claude-desktop --demo --write  # 可选：30 秒免 SIP / 免真实数据试用内置沙盒
+wechat-mcp setup --client claude-desktop --write         # 自动写入 Claude Desktop / Cursor / Antigravity 配置
 wechat-mcp info                                          # 识别当前微信账号与存储路径
 wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库与 V2 图片密钥
 wechat-mcp keys --image-keys-only                        # 无需挂载微信进程，离线推导 V2 图片密钥
 wechat-mcp sync                                          # 同步 WAL 并解密全部分片
-wechat-mcp mcp --transport stdio                         # 启动 FastMCP stdio 服务
+wechat-mcp mcp --transport stdio                         # 启动 FastMCP stdio 服务（可加 --demo 运行沙盒模式）
 wechat-mcp api                                           # 启动 REST API (127.0.0.1:8300)
 wechat-mcp recall --interval 2.0                         # 持续防撤回监控
 wechat-mcp dossier "Alice"                               # 生成离线会前联系人简报

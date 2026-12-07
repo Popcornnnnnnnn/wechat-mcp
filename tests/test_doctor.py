@@ -253,3 +253,18 @@ def test_doctor_invalid_config_and_offline_keys_without_keys_json(
     assert kf["status"] == "warn"
     assert kf["details"]["image_keys_available"] is True
     assert kf["details"]["image_key_source"] == "derivable_offline"
+
+    # Valid JSON config with wrong field types must fail cleanly instead of crashing
+    typed_bad_cfg = tmp_path / "typed_bad.json"
+    typed_bad_cfg.write_text(json.dumps({"keys_file": 123, "decrypted_dir": 456}), encoding="utf-8")
+    rep_typed_bad = run_doctor(config_file=str(typed_bad_cfg), wechat_app_path=tmp_path / "NoApp.app")
+    assert rep_typed_bad["overall"] == "fail"
+    assert {c["id"]: c for c in rep_typed_bad["checks"]}["config_file"]["status"] == "fail"
+
+    # Default ~/.config/wechat-mcp/config.json with invalid types also fails cleanly when --config is omitted
+    default_cfg_dir = home / ".config" / "wechat-mcp"
+    default_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (default_cfg_dir / "config.json").write_text(json.dumps({"keys_file": 999}), encoding="utf-8")
+    rep_default_bad = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
+    assert rep_default_bad["overall"] == "fail"
+    assert {c["id"]: c for c in rep_default_bad["checks"]}["config_file"]["status"] == "fail"

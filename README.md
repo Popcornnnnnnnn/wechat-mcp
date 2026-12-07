@@ -64,6 +64,7 @@ flowchart LR
    ```bash
    brew install Popcornnnnnnnn/tap/wechat-mcp
    ```
+   On Homebrew 7+, trust the formula once if prompted (`brew trust --formula popcornnnnnnnn/tap/wechat-mcp`). If `ghcr.io` bottle downloads are slow on your network, the ~250 KB `uv tool install` wheel below is much faster.
    Update anytime with:
    ```bash
    wechat-mcp upgrade
@@ -81,11 +82,13 @@ flowchart LR
 
 ```bash
 wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, keys & decoders
+wechat-mcp setup --client claude-desktop --demo --write  # optional: try synthetic sandbox in 30s (zero SIP/data)
+wechat-mcp setup --client claude-desktop --write         # connect Claude Desktop / Cursor / Codex / Antigravity
 wechat-mcp info                                          # discover active account & storage paths
 wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher + V2 image keys
 wechat-mcp keys --image-keys-only                        # derive V2 DAT image keys offline (no SIP change)
 wechat-mcp sync                                          # checkpoint WAL & decrypt all shards
-wechat-mcp mcp --transport stdio                         # FastMCP stdio server (Claude/Cursor/Antigravity)
+wechat-mcp mcp --transport stdio                         # FastMCP stdio server (add --demo for sandbox mode)
 wechat-mcp api                                           # REST API on http://127.0.0.1:8300
 wechat-mcp recall --interval 2.0                         # real-time anti-recall watcher
 wechat-mcp dossier "Alice"                               # offline pre-meeting contact dossier

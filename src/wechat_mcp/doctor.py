@@ -579,13 +579,21 @@ def run_doctor(
     """Run all read-only environment, permission, key, and decoder checks."""
     home = get_user_home()
     explicit_cfg = config_file or os.environ.get("WECHAT_CONFIG_FILE")
+    default_cfg = home / ".config/wechat-mcp/config.json"
     pre_checks: List[Dict[str, Any]] = []
     json_cfg: Dict[str, Any] = {}
     config_invalid = False
 
+    target_cfg_path: Optional[Path] = None
+    require_exists = False
     if explicit_cfg:
-        cfg_path = Path(explicit_cfg).expanduser()
-        if not cfg_path.is_file():
+        target_cfg_path = Path(explicit_cfg).expanduser()
+        require_exists = True
+    elif default_cfg.is_file():
+        target_cfg_path = default_cfg
+
+    if target_cfg_path is not None:
+        if require_exists and not target_cfg_path.is_file():
             pre_checks.append(
                 _make_check(
                     "config_file",
@@ -597,19 +605,36 @@ def run_doctor(
                 )
             )
             config_invalid = True
-        else:
+        elif target_cfg_path.is_file():
             try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                loaded = json.loads(target_cfg_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     json_cfg = loaded
+                    bad_fields = [
+                        k
+                        for k in ("db_dir", "keys_file", "decrypted_dir", "decoded_image_dir", "runtime_dir", "wxid")
+                        if k in json_cfg and json_cfg[k] is not None and not isinstance(json_cfg[k], str)
+                    ]
+                    if bad_fields:
+                        pre_checks.append(
+                            _make_check(
+                                "config_file",
+                                "Config File",
+                                "fail",
+                                f"Invalid config field type for {', '.join(bad_fields)} (expected string)",
+                                hint="Verify config.json fields (`db_dir`, `wxid`, `keys_file`, `decrypted_dir`) are strings.",
+                                details={"exists": True, "parse_ok": True, "load_ok": False},
+                            )
+                        )
+                        config_invalid = True
                 else:
                     pre_checks.append(
                         _make_check(
                             "config_file",
                             "Config File",
                             "fail",
-                            "Specified config file is not a JSON object",
-                            hint="Fix the config JSON object or omit --config to use defaults.",
+                            "Config file is not a JSON object",
+                            hint="Fix the config JSON object or remove the invalid config file.",
                             details={"exists": True, "parse_ok": False},
                         )
                     )
@@ -620,8 +645,8 @@ def run_doctor(
                         "config_file",
                         "Config File",
                         "fail",
-                        "Specified config file could not be read or parsed as JSON",
-                        hint="Fix the config file syntax/permissions or omit --config.",
+                        "Config file could not be read or parsed as JSON",
+                        hint="Fix the config file syntax/permissions or remove the invalid config file.",
                         details={"exists": True, "parse_ok": False},
                     )
                 )
@@ -646,20 +671,24 @@ def run_doctor(
                     )
                 )
 
+    raw_cfg_keys = json_cfg.get("keys_file")
+    cfg_keys_str = raw_cfg_keys.strip() if isinstance(raw_cfg_keys, str) and raw_cfg_keys.strip() else None
     raw_keys = (
         str(cfg.keys_file)
         if cfg is not None
-        else (os.environ.get("WECHAT_KEYS_FILE") or json_cfg.get("keys_file"))
+        else (os.environ.get("WECHAT_KEYS_FILE") or cfg_keys_str)
     )
     keys_path = (
         Path(raw_keys).expanduser().resolve()
         if raw_keys
         else (home / ".config/wechat-mcp/keys.json").resolve()
     )
+    raw_cfg_dec = json_cfg.get("decrypted_dir")
+    cfg_dec_str = raw_cfg_dec.strip() if isinstance(raw_cfg_dec, str) and raw_cfg_dec.strip() else None
     raw_dec = (
         str(cfg.decrypted_dir)
         if cfg is not None
-        else (os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir"))
+        else (os.environ.get("WECHAT_DECRYPTED_DIR") or cfg_dec_str)
     )
     dec_dir = (
         Path(raw_dec).expanduser().resolve()

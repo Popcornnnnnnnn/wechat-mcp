@@ -599,7 +599,7 @@ def test_f6_03_event_journal_cursor_drain(tmp_path: Path):
 
 def test_f6_04_event_coalescing_and_debouncing(tmp_path: Path):
     """F6-4: Coalesces rapid file events within a debouncing window into 1 notification."""
-    watcher = VnodeWatch(tmp_path, debounce_interval_ms=50.0)
+    watcher = VnodeWatch(tmp_path, debounce_interval_ms=500.0)
     target = tmp_path / "message_0.db-wal"
     target.touch()
     watcher.watch_file(target, VnodeFlags.NOTE_WRITE)

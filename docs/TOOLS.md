@@ -95,6 +95,8 @@ To preserve a compact **40-tool** schema (or **30** with `--core-only`), offline
   - `search_multimodal_recall(query)`
   - `group_digest(group, limit=50)`
 - **CLI Commands**:
+  - `wechat-mcp setup [--client claude-desktop|cursor|claude-code|codex|antigravity] [--demo] [--core-only] [--print] [--write] [--json]` — guided onboarding checklist plus copyable snippet (`--print`) or safe JSON config merge with `.bak` backup (`--write`).
+  - `wechat-mcp demo [--dir DIR] [--reset] [--clean] [--json]` and `wechat-mcp mcp --demo [--demo-dir DIR]` — create and serve an isolated synthetic sandbox (chats, V2 `.dat` image, SILK voice, Favorites, Moments, Recall) with zero SIP changes or real data access.
   - `wechat-mcp doctor [--config FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` when any check fails).
   - `wechat-mcp keys --image-keys-only [--db-dir DIR] [--output FILE]` — offline V2 `.dat` AES/XOR derivation & verification; exits non-zero if no verifiable V2 keys are found or if an existing `keys.json` cannot be safely parsed.
   - `wechat-mcp dossier <contact>`, `wechat-mcp favorites`, `wechat-mcp index`, `wechat-mcp find <query>`.
