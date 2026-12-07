@@ -251,6 +251,8 @@ def test_database_catalog_and_sync(synthetic_storage_tree, tmp_path: Path):
 
 def test_wal_checkpoint_pure_python(tmp_path: Path, synthetic_key: bytes):
     """Test pure-Python WAL frame replaying into base database file."""
+    from wechat_mcp.crypto.sync import _wal_checksum_bytes
+
     base_db = tmp_path / "test_wal.db"
     wal_file = tmp_path / "test_wal.db-wal"
 
@@ -258,14 +260,18 @@ def test_wal_checkpoint_pure_python(tmp_path: Path, synthetic_key: bytes):
     with open(base_db, "wb") as f:
         f.write(b"\x00" * 4096)
 
-    # Construct mock WAL header (32 bytes)
-    # Magic 0x377f0682, file format version 3007000, page size 4096, seq 1, salt1, salt2, cksum1, cksum2
-    wal_hdr = struct.pack(">IIIIIIII", 0x377F0682, 3007000, 4096, 1, 0x1111, 0x2222, 0x3333, 0x4444)
+    # Construct valid WAL header (32 bytes) with SQLite checksum
+    # Magic 0x377f0682, file format version 3007000, page size 4096, seq 1, salt1, salt2
+    hdr_prefix = struct.pack(">IIIIII", 0x377F0682, 3007000, 4096, 1, 0x1111, 0x2222)
+    s0, s1 = _wal_checksum_bytes(hdr_prefix, True)
+    wal_hdr = hdr_prefix + struct.pack(">II", s0, s1)
 
-    # Frame 1 for page 1 (24 bytes frame header + 4096 bytes data)
+    # Frame 1 for page 1 (commit db_size=1, 24 bytes frame header + 4096 bytes data)
     new_page_data = b"W" * 4096
-    frame_hdr = struct.pack(">IIIIII", 1, 0, 0x1111, 0x2222, 0x5555, 0x6666)
-    frame = frame_hdr + new_page_data
+    fh_prefix = struct.pack(">IIII", 1, 1, 0x1111, 0x2222)
+    s0, s1 = _wal_checksum_bytes(fh_prefix[:8], True, s0, s1)
+    s0, s1 = _wal_checksum_bytes(new_page_data, True, s0, s1)
+    frame = fh_prefix + struct.pack(">II", s0, s1) + new_page_data
 
     with open(wal_file, "wb") as f:
         f.write(wal_hdr + frame)

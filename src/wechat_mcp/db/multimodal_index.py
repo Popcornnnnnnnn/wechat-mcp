@@ -17,22 +17,28 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Union
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
+from wechat_mcp.db.decompress import decompress_content
 from wechat_mcp.db.media_crypto import (
     AudioDecoderUnavailableError,
     ImageKeyRequiredError,
     MediaDecodeError,
 )
+from wechat_mcp.db.shards import md5_table
 from wechat_mcp.private_files import prepare_private_database
 
 logger = logging.getLogger("wechat_mcp.db.multimodal_index")
@@ -77,6 +83,9 @@ if let data = try? JSONSerialization.data(withJSONObject: results, options: []),
 """
 
 
+_VISION_SCRIPT_HASH = hashlib.sha256(_VISION_SWIFT_SCRIPT.encode("utf-8")).hexdigest()[:12]
+
+
 class OCRBackend(Protocol):
     """Protocol for offline image OCR backends."""
 
@@ -100,7 +109,7 @@ class TranscriberBackend(Protocol):
 
 
 class VisionOCRBackend:
-    """macOS Apple Vision OCR via /usr/bin/swift (supports zh-Hans, zh-Hant, en-US)."""
+    """macOS Apple Vision OCR via cached compiled swiftc binary or /usr/bin/swift fallback."""
 
     name = "apple_vision"
 
@@ -109,13 +118,79 @@ class VisionOCRBackend:
         swift_bin: str = "/usr/bin/swift",
         batch_size: int = 20,
         timeout_seconds: int = 60,
+        cache_dir: Optional[Union[str, Path]] = None,
+        swiftc_bin: Optional[str] = None,
     ) -> None:
         self.swift_bin = swift_bin
         self.batch_size = max(1, int(batch_size))
         self.timeout_seconds = max(5, int(timeout_seconds))
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else None
+        self._swiftc_bin = swiftc_bin
 
     def available(self) -> bool:
         return sys.platform == "darwin" and Path(self.swift_bin).is_file()
+
+    def _resolve_swiftc(self) -> Optional[str]:
+        if self._swiftc_bin is not None:
+            return self._swiftc_bin if (self._swiftc_bin and Path(self._swiftc_bin).is_file()) else None
+        sibling = Path(self.swift_bin).with_name("swiftc")
+        if sibling.is_file():
+            return str(sibling)
+        if self.swift_bin == "/usr/bin/swift":
+            found = shutil.which("swiftc")
+            if found and Path(found).is_file():
+                return found
+        return None
+
+    def _cache_binary_path(self) -> Path:
+        base = self._cache_dir if self._cache_dir is not None else (Path.home() / ".cache" / "wechat-mcp")
+        return base / f"vision-ocr-{_VISION_SCRIPT_HASH}"
+
+    def _ensure_compiled_binary(self) -> Optional[Path]:
+        target = self._cache_binary_path()
+        if target.is_file() and os.access(target, os.X_OK):
+            return target
+
+        swiftc_exe = self._resolve_swiftc()
+        if not swiftc_exe:
+            return None
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            logger.debug("Cannot create Vision OCR cache dir %s: %s", target.parent, exc)
+            return None
+
+        tmp_bin = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with tempfile.TemporaryDirectory(prefix=".vision-src-", dir=str(target.parent)) as src_dir:
+                src_swift = Path(src_dir) / "vision_ocr.swift"
+                src_swift.write_text(_VISION_SWIFT_SCRIPT, encoding="utf-8")
+                proc = subprocess.run(
+                    [swiftc_exe, "-O", str(src_swift), "-o", str(tmp_bin)],
+                    text=True,
+                    capture_output=True,
+                    timeout=max(30, self.timeout_seconds),
+                    check=False,
+                )
+            if proc.returncode != 0 or not tmp_bin.is_file():
+                logger.debug(
+                    "swiftc compile failed (%s), falling back to %s -",
+                    proc.returncode,
+                    self.swift_bin,
+                )
+                return None
+            os.chmod(tmp_bin, 0o755)
+            os.replace(tmp_bin, target)
+            return target
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.debug("swiftc compile error, falling back to swift -: %s", exc)
+            return None
+        finally:
+            try:
+                tmp_bin.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def extract_batch(self, image_paths: Sequence[Path]) -> Dict[str, str]:
         paths = [str(Path(p)) for p in image_paths if Path(p).is_file()]
@@ -123,20 +198,38 @@ class VisionOCRBackend:
         if not paths or not self.available():
             return out
 
+        compiled = self._ensure_compiled_binary()
+
         for start in range(0, len(paths), self.batch_size):
             chunk = paths[start : start + self.batch_size]
-            try:
-                proc = subprocess.run(
-                    [self.swift_bin, "-", *chunk],
-                    input=_VISION_SWIFT_SCRIPT,
-                    text=True,
-                    capture_output=True,
-                    timeout=self.timeout_seconds,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                logger.debug("Vision OCR invocation failed: %s", exc)
-                continue
+            proc: Optional[subprocess.CompletedProcess[str]] = None
+            if compiled is not None:
+                try:
+                    proc = subprocess.run(
+                        [str(compiled), *chunk],
+                        text=True,
+                        capture_output=True,
+                        timeout=self.timeout_seconds,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.debug("Compiled Vision OCR invocation failed, falling back: %s", exc)
+                    compiled = None
+                    proc = None
+
+            if proc is None:
+                try:
+                    proc = subprocess.run(
+                        [self.swift_bin, "-", *chunk],
+                        input=_VISION_SWIFT_SCRIPT,
+                        text=True,
+                        capture_output=True,
+                        timeout=self.timeout_seconds,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    logger.debug("Vision OCR invocation failed: %s", exc)
+                    continue
 
             if proc.returncode != 0:
                 logger.debug("Vision OCR exited with %s: %s", proc.returncode, proc.stderr.strip()[:200])
@@ -455,6 +548,12 @@ class MultimodalIndex:
                     source_kind TEXT NOT NULL,
                     processed_at INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'ok'
+                );
+                CREATE TABLE IF NOT EXISTS index_cursors (
+                    scope TEXT PRIMARY KEY,
+                    last_create_time INTEGER NOT NULL DEFAULT 0,
+                    last_local_id INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
@@ -1010,4 +1109,223 @@ class MultimodalIndex:
             "scanned": scanned,
             "indexed": indexed,
             "skipped_unavailable": skipped_unavailable,
+        }
+
+    def index_chats(
+        self,
+        reader: Any,
+        *,
+        session: str = "",
+        limit: Optional[int] = None,
+        batch_size: int = 500,
+    ) -> Dict[str, Any]:
+        """Opt-in incremental FTS5 indexing of chat messages using per-table cursors."""
+        if reader is None:
+            return {"status": "skipped", "reason": "Reader unavailable", "scanned": 0, "indexed": 0}
+
+        try:
+            self._ensure_schema()
+        except (sqlite3.Error, OSError) as exc:
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            return {
+                "status": "error",
+                "reason": redact_sensitive(str(exc)),
+                "scanned": 0,
+                "indexed": 0,
+            }
+
+        batch_size = max(1, int(batch_size))
+        table_to_session: Dict[str, str] = {}
+        if session:
+            table_to_session[md5_table(session)] = session
+        else:
+            for db_path, sql in (
+                (getattr(reader, "session_db", None), "SELECT username FROM SessionTable;"),
+                (getattr(reader, "contact_db", None), "SELECT username FROM contact;"),
+            ):
+                if db_path is not None and Path(db_path).is_file():
+                    try:
+                        with contextlib.closing(
+                            sqlite3.connect(
+                                f"file:{Path(db_path).resolve().as_posix()}?mode=ro",
+                                uri=True,
+                            )
+                        ) as meta_conn:
+                            for (uname,) in meta_conn.execute(sql).fetchall():
+                                if uname:
+                                    table_to_session.setdefault(md5_table(str(uname)), str(uname))
+                    except sqlite3.Error:
+                        pass
+
+        scanned = 0
+        indexed = 0
+        with reader.shards._lock:
+            if not reader.shards.discover_shards():
+                return {"status": "ok", "tables": 0, "scanned": 0, "indexed": 0}
+
+            conn = reader.shards.get_connection()
+            attached_tables = set(reader.shards.list_chat_tables())
+            overflow_tables = reader.shards.get_overflow_tables()
+
+            if session:
+                tname = md5_table(session)
+                target_tables = [tname] if reader.shards.table_exists_anywhere(tname) else []
+            else:
+                target_tables = reader.shards.list_all_chat_tables()
+
+            with contextlib.closing(sqlite3.connect(self.index_path)) as idx_conn:
+                cursor_rows = idx_conn.execute(
+                    "SELECT scope, last_create_time, last_local_id FROM index_cursors;"
+                ).fetchall()
+                cursors: Dict[str, Tuple[int, int]] = {
+                    str(r[0]): (int(r[1]), int(r[2])) for r in cursor_rows
+                }
+
+                for tname in target_tables:
+                    if limit is not None and scanned >= limit:
+                        break
+
+                    scope = f"chat:{tname}"
+                    last_ct, last_lid = cursors.get(scope, (0, 0))
+                    high_ct, high_lid = last_ct, last_lid
+
+                    overflow_entries = overflow_tables.get(tname, ())
+                    in_attached = tname in attached_tables and reader.shards.ensure_table_view(tname)
+
+                    row_batches: List[List[Tuple[Any, Optional[str]]]] = []
+                    where_sql = "WHERE (create_time > ?) OR (create_time = ? AND local_id > ?)"
+                    order_sql = "ORDER BY create_time ASC, local_id ASC"
+
+                    if not overflow_entries and in_attached:
+                        try:
+                            cur = conn.cursor()
+                            cur.row_factory = None
+                            cur.execute(
+                                f"""
+                                SELECT local_id, server_id, local_type, create_time,
+                                       message_content, compress_content, WCDB_CT_message_content,
+                                       _shard, real_sender_id
+                                FROM "v_{tname}"
+                                {where_sql}
+                                {order_sql};
+                                """,
+                                (last_ct, last_ct, last_lid),
+                            )
+                            with contextlib.closing(cur):
+                                while True:
+                                    raw_rows = cur.fetchmany(batch_size)
+                                    if not raw_rows:
+                                        break
+                                    row_batches.append([(r, None) for r in raw_rows])
+                        except sqlite3.OperationalError:
+                            continue
+                    else:
+                        merged: List[Tuple[Any, Optional[str]]] = []
+                        if in_attached:
+                            try:
+                                cur = conn.cursor()
+                                cur.row_factory = None
+                                cur.execute(
+                                    f"""
+                                    SELECT local_id, server_id, local_type, create_time,
+                                           message_content, compress_content, WCDB_CT_message_content,
+                                           _shard, real_sender_id
+                                    FROM "v_{tname}"
+                                    {where_sql}
+                                    {order_sql};
+                                    """,
+                                    (last_ct, last_ct, last_lid),
+                                )
+                                merged.extend((r, None) for r in cur.fetchall())
+                                cur.close()
+                            except sqlite3.OperationalError:
+                                pass
+                        for shard_tag, oconn in overflow_entries:
+                            try:
+                                cur = oconn.cursor()
+                                cur.row_factory = None
+                                cur.execute(
+                                    f"""
+                                    SELECT local_id, server_id, local_type, create_time,
+                                           message_content, compress_content, WCDB_CT_message_content,
+                                           NULL, real_sender_id
+                                    FROM "{tname}"
+                                    {where_sql}
+                                    {order_sql};
+                                    """,
+                                    (last_ct, last_ct, last_lid),
+                                )
+                                merged.extend((r, shard_tag) for r in cur.fetchall())
+                                cur.close()
+                            except sqlite3.OperationalError:
+                                pass
+                        if merged:
+                            merged.sort(key=lambda item: (int(item[0][3] or 0), int(item[0][0] or 0)))
+                            row_batches.append(merged)
+
+                    sess_label = session or table_to_session.get(tname, tname)
+                    for batch in row_batches:
+                        for r, forced_shard in batch:
+                            if limit is not None and scanned >= limit:
+                                break
+                            scanned += 1
+                            lid = int(r[0] or 0)
+                            sid = r[1]
+                            ct = int(r[3] or 0)
+                            text = (decompress_content(r[4], r[6], r[5]) or "").strip()
+                            if text:
+                                shard_tag = forced_shard or r[7] or "main"
+                                sender_wxid, sender_name = reader.sender.resolve(
+                                    shard_tag, r[8] or 0
+                                )
+                                raw_type = r[2] or 0
+                                base_type = raw_type & 0xFFFFFFFF if raw_type > 0xFFFFFFFF else raw_type
+                                doc_key = f"chat:{tname}:{shard_tag}:{lid}"
+                                self._upsert_entry(
+                                    idx_conn,
+                                    doc_key=doc_key,
+                                    source_kind="chat",
+                                    session=sess_label,
+                                    source_id=str(sid or lid),
+                                    title=sender_name,
+                                    text=text,
+                                    created_at=ct,
+                                    backend="chat_history",
+                                    metadata={
+                                        "table": tname,
+                                        "local_id": lid,
+                                        "server_id": sid,
+                                        "shard": shard_tag,
+                                        "sender": sender_name,
+                                        "sender_wxid": sender_wxid,
+                                        "type": base_type,
+                                    },
+                                )
+                                indexed += 1
+                            if (ct, lid) > (high_ct, high_lid):
+                                high_ct, high_lid = ct, lid
+                        if limit is not None and scanned >= limit:
+                            break
+
+                    if (high_ct, high_lid) > (last_ct, last_lid):
+                        idx_conn.execute(
+                            """
+                            INSERT INTO index_cursors(scope, last_create_time, last_local_id, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(scope) DO UPDATE SET
+                                last_create_time=excluded.last_create_time,
+                                last_local_id=excluded.last_local_id,
+                                updated_at=excluded.updated_at;
+                            """,
+                            (scope, high_ct, high_lid, int(time.time())),
+                        )
+
+                idx_conn.commit()
+
+        return {
+            "status": "ok",
+            "tables": len(target_tables),
+            "scanned": scanned,
+            "indexed": indexed,
         }

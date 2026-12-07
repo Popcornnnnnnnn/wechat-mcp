@@ -16,25 +16,173 @@
 """Database cataloging, snapshot isolation, 3-tier WAL checkpointing, and atomic sync."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import json
 import logging
 import os
+import re
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from wechat_mcp.config import Config, WeChatConfig, load_config
-from wechat_mcp.crypto.decrypt import decrypt_database
-from wechat_mcp.private_files import open_private_input, restrict_existing_database
+from wechat_mcp.config import WeChatConfig, load_config
+from wechat_mcp.crypto.decrypt import (
+    KEY_SZ,
+    PAGE_SZ,
+    RESERVE_SZ,
+    SALT_SZ,
+    _decrypt_page_raw,
+    _verify_page_hmac_raw,
+    decrypt_database,
+    derive_mac_key,
+)
+from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.private_files import (
+    _make_private_directory,
+    open_private_input,
+    private_output,
+    restrict_existing_database,
+)
 
 logger = logging.getLogger("wechat_mcp.crypto.sync")
+
+_HEX_KEY_RE = re.compile(r"[0-9a-fA-F]{64}")
+_WAL_MAGIC_LE = 0x377F0682
+_WAL_MAGIC_BE = 0x377F0683
+_WAL_VERSION = 3007000
+_WAL_HDR_STRUCT = struct.Struct(">IIIIIIII")
+_WAL_FRAME_HDR_STRUCT = struct.Struct(">IIIIII")
+_WAL_WORDS_LE = struct.Struct("<II")
+_WAL_WORDS_BE = struct.Struct(">II")
+_WAL_WORDS_LE_64 = struct.Struct("<" + "II" * 8)
+_WAL_WORDS_BE_64 = struct.Struct(">" + "II" * 8)
+_CLONEFILE_FN = None
+_CLONEFILE_CHECKED = False
+
+
+def _clonefile_apfs(src: Path, dst: Path) -> bool:
+    """Clone file via macOS libSystem clonefile(2) without spawning /bin/cp."""
+    global _CLONEFILE_FN, _CLONEFILE_CHECKED
+    if sys.platform != "darwin":
+        return False
+    if not _CLONEFILE_CHECKED:
+        _CLONEFILE_CHECKED = True
+        try:
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            fn = libc.clonefile
+            fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+            fn.restype = ctypes.c_int
+            _CLONEFILE_FN = fn
+        except Exception:
+            _CLONEFILE_FN = None
+    if _CLONEFILE_FN is None:
+        return False
+    try:
+        return _CLONEFILE_FN(os.fsencode(src), os.fsencode(dst), 0) == 0
+    except OSError:
+        return False
+_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_SQLCIPHER_LIB_PATHS = (
+    "/opt/homebrew/lib/libsqlcipher.dylib",
+    "/usr/local/lib/libsqlcipher.dylib",
+    "/opt/homebrew/opt/sqlcipher/lib/libsqlcipher.dylib",
+    "/usr/local/opt/sqlcipher/lib/libsqlcipher.dylib",
+    "/usr/lib/libsqlcipher.so",
+    "/usr/lib/libsqlcipher.so.0",
+    "/usr/lib/x86_64-linux-gnu/libsqlcipher.so.0",
+    "/usr/lib/aarch64-linux-gnu/libsqlcipher.so.0",
+)
+
+_TARGET_LOCKS_GUARD = threading.Lock()
+_TARGET_LOCKS: "weakref.WeakValueDictionary[Path, threading.Lock]" = weakref.WeakValueDictionary()
+
+
+def _get_target_lock(dst_path: Path) -> threading.Lock:
+    resolved = dst_path.resolve()
+    with _TARGET_LOCKS_GUARD:
+        lock = _TARGET_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _TARGET_LOCKS[resolved] = lock
+        return lock
+
+
+def _stat_regular_nofollow(path: Path) -> Optional[os.stat_result]:
+    """Lstat path and return stat_result only if it is a regular file (no symlink follow)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _read_regular_prefix(path: Path, nbytes: int) -> Optional[bytes]:
+    """Safely open a regular file with O_NOFOLLOW | O_NONBLOCK and read up to nbytes."""
+    try:
+        fd = os.open(path, _NOFOLLOW_FLAGS)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            return f.read(nbytes)
+    except OSError:
+        return None
+
+
+def _copy_regular_snapshot(src: Path, dst: Path) -> bool:
+    """Safely copy regular file using O_NOFOLLOW | O_NONBLOCK + fstat(S_ISREG)."""
+    try:
+        fd = os.open(src, _NOFOLLOW_FLAGS)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, "rb") as fin:
+        st = os.fstat(fin.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular file: {src.name}")
+        out_fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(out_fd, "wb") as fout:
+            shutil.copyfileobj(fin, fout, length=1024 * 1024)
+    return True
+
+
+def _redact_sync_error(exc: Exception, rel_path: str, src_path: Path, dst_path: Path) -> str:
+    msg = str(exc) or type(exc).__name__
+    for raw, repl in (
+        (str(src_path), rel_path),
+        (str(dst_path), f"decrypted/{rel_path}"),
+        (str(src_path.parent), "<src>"),
+        (str(dst_path.parent), "<dst>"),
+    ):
+        if raw:
+            msg = msg.replace(raw, repl)
+    return redact_sensitive(msg)
+
+
+def _coerce_sync_key(key: Union[str, bytes]) -> Optional[Tuple[bytes, str]]:
+    if isinstance(key, str):
+        if not _HEX_KEY_RE.fullmatch(key):
+            return None
+        return bytes.fromhex(key), key
+    if isinstance(key, (bytes, bytearray)):
+        key_bytes = bytes(key)
+        if len(key_bytes) != KEY_SZ:
+            return None
+        return key_bytes, key_bytes.hex()
+    return None
 
 
 class DatabaseCategory(str, Enum):
@@ -84,11 +232,16 @@ class SyncSummary:
 
 
 def is_sqlite_plaintext(path: Path) -> bool:
-    """Check if file starts with standard SQLite format header."""
-    if not path.is_file() or path.stat().st_size < 16:
+    """Check if file starts with standard SQLite format header without following symlinks."""
+    try:
+        fd = os.open(path, _NOFOLLOW_FLAGS)
+    except OSError:
         return False
     try:
-        with open(path, "rb") as f:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 16:
+                return False
             return f.read(16) == b"SQLite format 3\x00"
     except OSError:
         return False
@@ -110,20 +263,22 @@ class DatabaseCatalog:
             for f in sorted(files):
                 if not f.endswith(".db"):
                     continue
-                if f.endswith(("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")):
-                    continue
 
                 abs_p = Path(root) / f
                 try:
                     rel_p = abs_p.relative_to(self.db_dir).as_posix()
-                    st = abs_p.stat()
-                except OSError:
+                except ValueError:
+                    continue
+
+                st = _stat_regular_nofollow(abs_p)
+                if st is None:
                     continue
 
                 wal_p = Path(str(abs_p) + "-wal")
-                has_wal = wal_p.is_file()
-                wal_size = wal_p.stat().st_size if has_wal else 0
-                wal_mtime = wal_p.stat().st_mtime if has_wal else 0.0
+                wal_st = _stat_regular_nofollow(wal_p)
+                has_wal = wal_st is not None
+                wal_size = wal_st.st_size if wal_st is not None else 0
+                wal_mtime = wal_st.st_mtime if wal_st is not None else 0.0
 
                 # Determine category
                 cat = DatabaseCategory.AUXILIARY
@@ -151,8 +306,128 @@ class DatabaseCatalog:
         return entries
 
 
+def _wal_checksum_bytes(
+    data: Union[bytes, memoryview],
+    little_endian_words: bool,
+    s0: int = 0,
+    s1: int = 0,
+) -> Tuple[int, int]:
+    """Compute SQLite walChecksumBytes over an 8-byte-aligned buffer."""
+    if len(data) >= 64 and len(data) % 64 == 0:
+        unpack64 = _WAL_WORDS_LE_64 if little_endian_words else _WAL_WORDS_BE_64
+        for (
+            w0, w1, w2, w3, w4, w5, w6, w7,
+            w8, w9, w10, w11, w12, w13, w14, w15,
+        ) in unpack64.iter_unpack(data):
+            s0 = (s0 + w0 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w1 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w2 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w3 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w4 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w5 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w6 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w7 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w8 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w9 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w10 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w11 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w12 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w13 + s0) & 0xFFFFFFFF
+            s0 = (s0 + w14 + s1) & 0xFFFFFFFF
+            s1 = (s1 + w15 + s0) & 0xFFFFFFFF
+        return s0, s1
+    unpacker = _WAL_WORDS_LE if little_endian_words else _WAL_WORDS_BE
+    for w0, w1 in unpacker.iter_unpack(data):
+        s0 = (s0 + w0 + s1) & 0xFFFFFFFF
+        s1 = (s1 + w1 + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def parse_committed_wal_frames(
+    wal_path: Path,
+    page_size: Optional[int] = None,
+) -> Tuple[Dict[int, bytes], int]:
+    """Validate SQLite WAL header & frames and return (committed_pages, committed_db_size)."""
+    if not wal_path.is_file():
+        return {}, 0
+    try:
+        wal_size = wal_path.stat().st_size
+    except OSError:
+        return {}, 0
+    if wal_size < 32:
+        return {}, 0
+
+    with open(wal_path, "rb", buffering=1024 * 1024) as f_wal:
+        hdr = f_wal.read(32)
+        if len(hdr) < 32:
+            return {}, 0
+
+        magic, version, hdr_page_size, _seq, hdr_salt1, hdr_salt2, hdr_cksum1, hdr_cksum2 = (
+            _WAL_HDR_STRUCT.unpack(hdr)
+        )
+        if magic == _WAL_MAGIC_LE:
+            le_words = True
+        elif magic == _WAL_MAGIC_BE:
+            le_words = False
+        else:
+            raise ValueError(f"Invalid WAL magic: {hex(magic)}")
+
+        if version != _WAL_VERSION:
+            raise ValueError(f"Unsupported WAL version: {version}")
+
+        if not (512 <= hdr_page_size <= 65536 and (hdr_page_size & (hdr_page_size - 1)) == 0):
+            raise ValueError(f"Invalid WAL page_size: {hdr_page_size}")
+
+        if page_size is not None and hdr_page_size != page_size:
+            raise ValueError(f"WAL page_size {hdr_page_size} != expected {page_size}")
+
+        calc_hdr_cksum = _wal_checksum_bytes(hdr[:24], le_words)
+        if calc_hdr_cksum != (hdr_cksum1, hdr_cksum2):
+            raise ValueError("Invalid WAL header checksum")
+
+        s0, s1 = hdr_cksum1, hdr_cksum2
+        hdr_salt = (hdr_salt1, hdr_salt2)
+        frame_len = 24 + hdr_page_size
+        pending: Dict[int, bytes] = {}
+        committed_pages: Dict[int, bytes] = {}
+        committed_db_size = 0
+
+        while True:
+            frame = f_wal.read(frame_len)
+            if len(frame) < frame_len:
+                break
+
+            pgno, db_size, f_salt1, f_salt2, f_cksum1, f_cksum2 = _WAL_FRAME_HDR_STRUCT.unpack(
+                frame[:24]
+            )
+            if pgno == 0:
+                break
+            if (f_salt1, f_salt2) != hdr_salt:
+                break
+
+            s0, s1 = _wal_checksum_bytes(frame[:8], le_words, s0, s1)
+            s0, s1 = _wal_checksum_bytes(memoryview(frame)[24:frame_len], le_words, s0, s1)
+            if (s0, s1) != (f_cksum1, f_cksum2):
+                break
+
+            pending[pgno] = frame[24:frame_len]
+            if db_size > 0:
+                committed_pages.update(pending)
+                pending.clear()
+                committed_db_size = db_size
+
+    if committed_db_size <= 0:
+        return {}, 0
+
+    filtered = {p: d for p, d in committed_pages.items() if 1 <= p <= committed_db_size}
+    return filtered, committed_db_size
+
+
 def checkpoint_wal_cli(sqlcipher_bin: Path, snap_db: Path, key_hex: str, timeout: int = 60) -> bool:
     """Tier 1: Checkpoint WAL using sqlcipher CLI executable."""
+    if not isinstance(key_hex, str) or not _HEX_KEY_RE.fullmatch(key_hex):
+        logger.warning("Refusing sqlcipher CLI checkpoint with non-hex key")
+        return False
     commands = f"""PRAGMA key = "x'{key_hex}'";
 PRAGMA wal_checkpoint(TRUNCATE);
 """
@@ -163,36 +438,63 @@ PRAGMA wal_checkpoint(TRUNCATE);
         text=True,
         timeout=timeout,
     )
-    return res.returncode == 0
+    if res.returncode != 0:
+        return False
+    stdout = res.stdout if isinstance(res.stdout, str) else ""
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.lower() == "ok":
+            continue
+        if line.lower().startswith("error"):
+            return False
+        parts = [p.strip() for p in re.split(r"[|,]", line)]
+        if parts and parts[0].lstrip("-").isdigit() and int(parts[0]) != 0:
+            return False
+    return True
 
 
 def checkpoint_wal_ctypes(snap_db: Path, key_bytes: bytes) -> bool:
-    """Tier 2: Checkpoint WAL by dynamically loading libsqlcipher shared library."""
-    import ctypes
-    lib_names = [
-        "/opt/homebrew/lib/libsqlcipher.dylib",
-        "/usr/local/lib/libsqlcipher.dylib",
-        "libsqlcipher.dylib",
-        "libsqlcipher.so",
-        "libsqlcipher.so.0",
-    ]
+    """Tier 2: Checkpoint WAL by dynamically loading libsqlcipher from trusted absolute paths."""
+    if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != KEY_SZ:
+        return False
     lib = None
-    for name in lib_names:
+    for lib_path in _SQLCIPHER_LIB_PATHS:
+        candidate = Path(lib_path)
+        if not candidate.is_absolute() or not candidate.is_file():
+            continue
         try:
-            lib = ctypes.CDLL(name)
+            lib = ctypes.CDLL(str(candidate))
             break
         except OSError:
             continue
     if not lib:
         return False
 
-    db_ptr = ctypes.c_void_p()
-    if lib.sqlite3_open(str(snap_db).encode("utf-8"), ctypes.byref(db_ptr)) != 0:
-        return False
+    lib.sqlite3_open.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.sqlite3_open.restype = ctypes.c_int
+    lib.sqlite3_key.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    lib.sqlite3_key.restype = ctypes.c_int
+    lib.sqlite3_exec.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.sqlite3_exec.restype = ctypes.c_int
+    lib.sqlite3_close.argtypes = [ctypes.c_void_p]
+    lib.sqlite3_close.restype = ctypes.c_int
+    lib.sqlite3_free.argtypes = [ctypes.c_void_p]
+    lib.sqlite3_free.restype = None
 
+    db_ptr = ctypes.c_void_p()
+    errmsg = ctypes.c_void_p()
     try:
-        lib.sqlite3_key(db_ptr, key_bytes, len(key_bytes))
-        errmsg = ctypes.c_char_p()
+        if lib.sqlite3_open(str(snap_db).encode("utf-8"), ctypes.byref(db_ptr)) != 0:
+            return False
+        raw_key_spec = f"x'{bytes(key_bytes).hex()}'".encode("ascii")
+        if lib.sqlite3_key(db_ptr, raw_key_spec, len(raw_key_spec)) != 0:
+            return False
         rc = lib.sqlite3_exec(
             db_ptr,
             b"PRAGMA wal_checkpoint(TRUNCATE);",
@@ -202,34 +504,31 @@ def checkpoint_wal_ctypes(snap_db: Path, key_bytes: bytes) -> bool:
         )
         return rc == 0
     finally:
-        lib.sqlite3_close(db_ptr)
+        if errmsg.value:
+            lib.sqlite3_free(errmsg)
+        if db_ptr.value:
+            lib.sqlite3_close(db_ptr)
 
 
 def checkpoint_wal_pure_python(snap_db: Path, snap_wal: Path, page_size: int = 4096) -> bool:
     """Tier 3: Pure-Python SQLite WAL frame replayer (zero external binary dependencies)."""
-    if not snap_wal.is_file() or snap_wal.stat().st_size <= 32:
+    if not snap_wal.is_file():
+        return True
+    try:
+        if snap_wal.stat().st_size < 32:
+            return True
+    except OSError:
         return True
 
     try:
-        with open(snap_wal, "rb") as f_wal, open(snap_db, "r+b") as f_db:
-            wal_hdr = f_wal.read(32)
-            if len(wal_hdr) < 32:
-                return False
-
-            frame_len = 24 + page_size
-            while True:
-                frame = f_wal.read(frame_len)
-                if len(frame) < frame_len:
-                    break
-                pgno = struct.unpack(">I", frame[:4])[0]
-                if pgno == 0:
-                    continue
-                page_data = frame[24:frame_len]
-                offset = (pgno - 1) * page_size
-                f_db.seek(offset)
-                f_db.write(page_data)
-
-            f_db.flush()
+        committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
+        if committed_db_size > 0:
+            with open(snap_db, "r+b") as f_db:
+                for pgno, page_data in sorted(committed_pages.items()):
+                    f_db.seek((pgno - 1) * page_size)
+                    f_db.write(page_data)
+                f_db.truncate(committed_db_size * page_size)
+                f_db.flush()
 
         # Truncate WAL file to 0 bytes
         with open(snap_wal, "wb") as f_wal:
@@ -247,11 +546,19 @@ def checkpoint_wal(
     sqlcipher_bin: Optional[Path] = None,
 ) -> bool:
     """Execute WAL checkpoint using the highest available tier."""
-    if not snap_wal.is_file() or snap_wal.stat().st_size == 0:
+    if not snap_wal.is_file():
+        return True
+    try:
+        if snap_wal.stat().st_size == 0:
+            return True
+    except OSError:
         return True
 
-    key_hex = key if isinstance(key, str) else key.hex()
-    key_bytes = bytes.fromhex(key) if isinstance(key, str) else key
+    coerced = _coerce_sync_key(key)
+    if coerced is None:
+        logger.warning("Invalid key passed to checkpoint_wal")
+        return False
+    key_bytes, key_hex = coerced
 
     # Tier 1: CLI
     if sqlcipher_bin and sqlcipher_bin.is_file():
@@ -274,25 +581,231 @@ def checkpoint_wal(
 
 def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     """Check if source database or its WAL has newer writes than the decrypted file."""
-    if not dst_path.is_file():
+    try:
+        dst_st = os.lstat(dst_path)
+    except OSError:
+        return True
+
+    if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
         return True
 
     try:
-        dst_mtime = dst_path.stat().st_mtime
+        dst_mtime = dst_st.st_mtime
         if isinstance(src, DatabaseEntry):
             if src.mtime > dst_mtime:
                 return True
             if src.has_wal and src.wal_size > 0 and src.wal_mtime > dst_mtime:
                 return True
         else:
-            if src.stat().st_mtime > dst_mtime:
+            src_st = src.stat()
+            if src_st.st_mtime > dst_mtime:
                 return True
             wal_p = Path(str(src) + "-wal")
-            if wal_p.is_file() and wal_p.stat().st_size > 0 and wal_p.stat().st_mtime > dst_mtime:
-                return True
+            try:
+                wal_st = wal_p.stat()
+                if stat.S_ISREG(wal_st.st_mode) and wal_st.st_size > 0 and wal_st.st_mtime > dst_mtime:
+                    return True
+            except OSError:
+                pass
     except OSError:
         return True
     return False
+
+
+def _syncstate_path(dst_path: Path) -> Path:
+    return Path(str(dst_path) + ".syncstate.json")
+
+
+def _write_syncstate(
+    dst_path: Path,
+    src_stat: os.stat_result,
+    page1_salt: bytes,
+    page_size: int = PAGE_SZ,
+    reserve: int = RESERVE_SZ,
+) -> None:
+    payload = {
+        "src_dev": int(src_stat.st_dev),
+        "src_ino": int(src_stat.st_ino),
+        "src_size": int(src_stat.st_size),
+        "src_mtime_ns": int(src_stat.st_mtime_ns),
+        "page1_salt_hex": page1_salt.hex(),
+        "page_size": int(page_size),
+        "reserve": int(reserve),
+    }
+    with private_output(_syncstate_path(dst_path), "w") as out:
+        json.dump(payload, out)
+
+
+def _make_private_staging_dir(dst_path: Path) -> Path:
+    try:
+        _make_private_directory(dst_path.parent, None)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".wxmcp_sync_", dir=str(dst_path.parent)))
+    except OSError:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="wxmcp_sync_"))
+    os.chmod(tmp_dir, 0o700)
+    return tmp_dir
+
+
+def _try_incremental_wal_sync(
+    entry: DatabaseEntry,
+    dst_path: Path,
+    key_bytes: bytes,
+    tmp_dir: Path,
+) -> bool:
+    """Attempt safe incremental WAL page-level decryption. Returns False to fall back."""
+    dst_st = _stat_regular_nofollow(dst_path)
+    if dst_st is None or dst_st.st_size < PAGE_SZ or dst_st.st_size % PAGE_SZ != 0:
+        return False
+
+    state_file = _syncstate_path(dst_path)
+    try:
+        with open_private_input(state_file, require_owner=True) as f:
+            state = json.load(f)
+    except Exception:
+        return False
+
+    if not isinstance(state, dict):
+        return False
+
+    page_size = state.get("page_size")
+    reserve = state.get("reserve")
+    salt_hex = state.get("page1_salt_hex")
+    if (
+        page_size != PAGE_SZ
+        or reserve != RESERVE_SZ
+        or not isinstance(salt_hex, str)
+        or len(salt_hex) != SALT_SZ * 2
+    ):
+        return False
+    try:
+        salt = bytes.fromhex(salt_hex)
+    except ValueError:
+        return False
+
+    st_before = _stat_regular_nofollow(entry.abs_path)
+    if st_before is None:
+        return False
+    if (
+        state.get("src_dev") != st_before.st_dev
+        or state.get("src_ino") != st_before.st_ino
+        or state.get("src_size") != st_before.st_size
+        or state.get("src_mtime_ns") != st_before.st_mtime_ns
+    ):
+        return False
+
+    src_salt = _read_regular_prefix(entry.abs_path, SALT_SZ)
+    if src_salt != salt:
+        return False
+
+    src_wal = Path(str(entry.abs_path) + "-wal")
+    wal_st = _stat_regular_nofollow(src_wal)
+    if wal_st is None or wal_st.st_size < 32:
+        return False
+    if not (
+        wal_st.st_mtime_ns > dst_st.st_mtime_ns
+        or wal_st.st_mtime > dst_st.st_mtime
+        or entry.wal_mtime > dst_st.st_mtime
+    ):
+        return False
+
+    snap_wal = tmp_dir / "inc.db-wal"
+    if not _copy_regular_snapshot(src_wal, snap_wal):
+        return False
+
+    st_after = _stat_regular_nofollow(entry.abs_path)
+    if st_after is None or (
+        st_after.st_dev,
+        st_after.st_ino,
+        st_after.st_size,
+        st_after.st_mtime_ns,
+    ) != (
+        st_before.st_dev,
+        st_before.st_ino,
+        st_before.st_size,
+        st_before.st_mtime_ns,
+    ):
+        return False
+
+    try:
+        committed_pages, committed_db_size = parse_committed_wal_frames(snap_wal, page_size=page_size)
+    except Exception:
+        return False
+
+    if not committed_pages or committed_db_size <= 0:
+        return False
+
+    if 1 in committed_pages and committed_pages[1][:SALT_SZ] != salt:
+        return False
+
+    mac_key = derive_mac_key(key_bytes, salt)
+    for pgno, enc_page in committed_pages.items():
+        if not _verify_page_hmac_raw(enc_page, pgno, mac_key, page_size, reserve):
+            return False
+
+    staged_dst = tmp_dir / "staged.db"
+    cloned = _clonefile_apfs(dst_path, staged_dst)
+    if not cloned and sys.platform == "darwin":
+        staged_dst.unlink(missing_ok=True)
+        try:
+            cp_res = subprocess.run(
+                ["/bin/cp", "-c", str(dst_path), str(staged_dst)],
+                capture_output=True,
+                check=False,
+            )
+            cloned = (
+                cp_res.returncode == 0
+                and staged_dst.is_file()
+                and staged_dst.stat().st_size == dst_st.st_size
+            )
+        except OSError:
+            cloned = False
+    if not cloned:
+        staged_dst.unlink(missing_ok=True)
+        shutil.copyfile(dst_path, staged_dst)
+
+    pad_zeros = b"\x00" * reserve
+    with open(staged_dst, "r+b") as f_out:
+        run_start_pgno: Optional[int] = None
+        run_expected_next: int = 0
+        run_chunks: List[bytes] = []
+
+        for pgno in sorted(committed_pages):
+            dec_page = _decrypt_page_raw(
+                key_bytes,
+                committed_pages[pgno],
+                pgno,
+                page_size,
+                reserve,
+                pad_zeros,
+            )
+            if pgno == 1 and len(dec_page) >= 20 and dec_page[18:20] == b"\x02\x02":
+                dec_page = dec_page[:18] + b"\x01\x01" + dec_page[20:]
+            if run_start_pgno is None:
+                run_start_pgno = pgno
+                run_expected_next = pgno + 1
+                run_chunks = [dec_page]
+            elif pgno == run_expected_next:
+                run_chunks.append(dec_page)
+                run_expected_next += 1
+            else:
+                f_out.seek((run_start_pgno - 1) * page_size)
+                f_out.write(b"".join(run_chunks))
+                run_start_pgno = pgno
+                run_expected_next = pgno + 1
+                run_chunks = [dec_page]
+
+        if run_start_pgno is not None and run_chunks:
+            f_out.seek((run_start_pgno - 1) * page_size)
+            f_out.write(b"".join(run_chunks))
+
+        f_out.truncate(committed_db_size * page_size)
+        f_out.flush()
+        os.fsync(f_out.fileno())
+
+    os.chmod(staged_dst, 0o600)
+    os.replace(staged_dst, dst_path)
+    _write_syncstate(dst_path, st_before, salt, page_size=page_size, reserve=reserve)
+    return True
 
 
 def sync_database_file(
@@ -304,54 +817,117 @@ def sync_database_file(
     max_retries: int = 3,
 ) -> SyncResult:
     """Perform snapshot copy, WAL checkpoint, and atomic decryption with retry."""
-    t0 = time.time()
-    if not entry.abs_path.is_file():
-        return SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_SRC)
+    t0 = time.monotonic()
+    src_st = _stat_regular_nofollow(entry.abs_path)
+    if src_st is None:
+        if not entry.abs_path.exists():
+            return SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_SRC)
+        return SyncResult(
+            entry.rel_path,
+            SyncStatus.FAILED,
+            error="Refusing non-regular source database",
+        )
 
-    if not force and not is_stale(entry, dst_path):
-        try:
-            restrict_existing_database(dst_path)
-        except FileNotFoundError:
-            pass  # A concurrent removal means there is nothing to reuse.
-        except OSError as error:
-            return SyncResult(entry.rel_path, SyncStatus.FAILED, error=str(error))
-        else:
-            return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
+    coerced = _coerce_sync_key(key)
+    if coerced is None:
+        return SyncResult(
+            entry.rel_path,
+            SyncStatus.FAILED,
+            error="Invalid encryption key format or length",
+        )
+    key_bytes, _ = coerced
 
-    key_bytes = bytes.fromhex(key) if isinstance(key, str) else key
-    last_error: Optional[Exception] = None
+    target_lock = _get_target_lock(dst_path)
+    with target_lock:
+        if not force and not is_stale(entry, dst_path):
+            try:
+                restrict_existing_database(dst_path)
+            except FileNotFoundError:
+                pass  # A concurrent removal means there is nothing to reuse.
+            except OSError as error:
+                return SyncResult(
+                    entry.rel_path,
+                    SyncStatus.FAILED,
+                    error=_redact_sync_error(error, entry.rel_path, entry.abs_path, dst_path),
+                )
+            else:
+                return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
 
-    for attempt in range(1, max_retries + 1):
-        tmp_dir = tempfile.mkdtemp(prefix="wxmcp_sync_")
-        try:
-            snap_db = Path(tmp_dir) / "data.db"
-            snap_wal = Path(tmp_dir) / "data.db-wal"
-            snap_shm = Path(tmp_dir) / "data.db-shm"
+        last_error: Optional[Exception] = None
+        attempts = max(1, max_retries)
 
-            # 1. Snapshot copy
-            shutil.copy2(entry.abs_path, snap_db)
-            src_wal = Path(str(entry.abs_path) + "-wal")
-            if src_wal.is_file():
-                shutil.copy2(src_wal, snap_wal)
-            src_shm = Path(str(entry.abs_path) + "-shm")
-            if src_shm.is_file():
-                shutil.copy2(src_shm, snap_shm)
+        for attempt in range(1, attempts + 1):
+            tmp_dir = _make_private_staging_dir(dst_path)
+            try:
+                if not force and _try_incremental_wal_sync(entry, dst_path, key_bytes, tmp_dir):
+                    return SyncResult(
+                        entry.rel_path,
+                        SyncStatus.SYNCED,
+                        (time.monotonic() - t0) * 1000,
+                    )
 
-            # 2. Checkpoint WAL into snap_db
-            checkpoint_wal(snap_db, snap_wal, key, sqlcipher_bin)
+                snap_db = tmp_dir / "data.db"
+                snap_wal = tmp_dir / "data.db-wal"
 
-            # Decryption publishes a private file atomically.
-            if decrypt_database(snap_db, dst_path, key_bytes):
-                return SyncResult(entry.rel_path, SyncStatus.SYNCED, (time.time() - t0) * 1000)
-            raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
+                st_before = _stat_regular_nofollow(entry.abs_path)
+                if st_before is None:
+                    raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
 
-        except Exception as e:
-            last_error = e
-            time.sleep(0.2 * attempt)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+                # 1. Snapshot copy (omit live -shm)
+                if not _copy_regular_snapshot(entry.abs_path, snap_db):
+                    raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
+                src_wal = Path(str(entry.abs_path) + "-wal")
+                _copy_regular_snapshot(src_wal, snap_wal)
+                st_after = _stat_regular_nofollow(entry.abs_path)
+                stable_src = st_after is not None and (
+                    st_after.st_dev,
+                    st_after.st_ino,
+                    st_after.st_size,
+                    st_after.st_mtime_ns,
+                ) == (
+                    st_before.st_dev,
+                    st_before.st_ino,
+                    st_before.st_size,
+                    st_before.st_mtime_ns,
+                )
 
-    return SyncResult(entry.rel_path, SyncStatus.FAILED, (time.time() - t0) * 1000, str(last_error))
+                # 2. Checkpoint WAL into snap_db
+                if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
+                    raise RuntimeError("WAL checkpoint failed")
+
+                snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
+
+                # Decryption publishes a private file atomically.
+                if decrypt_database(snap_db, dst_path, key_bytes):
+                    if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
+                        _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
+                    else:
+                        _syncstate_path(dst_path).unlink(missing_ok=True)
+                    return SyncResult(
+                        entry.rel_path,
+                        SyncStatus.SYNCED,
+                        (time.monotonic() - t0) * 1000,
+                    )
+                raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
+
+            except Exception as e:
+                last_error = e
+                if attempt < attempts:
+                    time.sleep(0.2 * attempt)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        err_msg = (
+            _redact_sync_error(last_error, entry.rel_path, entry.abs_path, dst_path)
+            if last_error
+            else "Unknown sync error"
+        )
+        return SyncResult(
+            entry.rel_path,
+            SyncStatus.FAILED,
+            (time.monotonic() - t0) * 1000,
+            err_msg,
+        )
 
 
 def sync_one_database(
@@ -363,20 +939,39 @@ def sync_one_database(
     max_retries: int = 3,
 ) -> str:
     """Sync single database with atomic snapshot, WAL checkpoint, and decrypt."""
-    src_db = Path(src_root) / rel_path
-    dst_db = Path(dst_root) / rel_path
-    if not src_db.is_file():
+    rel = Path(rel_path)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"Unsafe relative database path: {rel_path}")
+
+    src_root_resolved = Path(src_root).resolve()
+    dst_root_resolved = Path(dst_root).resolve()
+    src_raw = src_root_resolved / rel
+    if src_raw.is_symlink():
+        raise ValueError(f"Symlink source database rejected: {rel_path}")
+    src_db = src_raw.resolve()
+    dst_db = (dst_root_resolved / rel).resolve()
+    if not src_db.is_relative_to(src_root_resolved) or not dst_db.is_relative_to(dst_root_resolved):
+        raise ValueError(f"Database path escapes root: {rel_path}")
+
+    src_st = _stat_regular_nofollow(src_db)
+    if src_st is None:
         return "skip(no src)"
 
+    wal_p = Path(str(src_db) + "-wal")
+    wal_st = _stat_regular_nofollow(wal_p)
+    has_wal = wal_st is not None
+    wal_size = wal_st.st_size if wal_st is not None else 0
+    wal_mtime = wal_st.st_mtime if wal_st is not None else 0.0
+
     entry = DatabaseEntry(
-        rel_path=rel_path,
+        rel_path=rel.as_posix(),
         abs_path=src_db,
         category=DatabaseCategory.AUXILIARY,
         is_encrypted=not is_sqlite_plaintext(src_db),
-        has_wal=Path(str(src_db) + "-wal").is_file(),
-        wal_size=Path(str(src_db) + "-wal").stat().st_size if Path(str(src_db) + "-wal").is_file() else 0,
-        mtime=src_db.stat().st_mtime,
-        wal_mtime=Path(str(src_db) + "-wal").stat().st_mtime if Path(str(src_db) + "-wal").is_file() else 0.0,
+        has_wal=has_wal,
+        wal_size=wal_size,
+        mtime=src_st.st_mtime,
+        wal_mtime=wal_mtime,
     )
     result = sync_database_file(
         entry=entry,
@@ -399,24 +994,34 @@ def sync_all_databases(
     catalog = DatabaseCatalog(db_dir)
     entries = catalog.scan()
 
-    for rel_path, entry in entries.items():
+    tasks: List[Tuple[DatabaseEntry, Path, Any]] = []
+    for rel_path in sorted(entries):
+        entry = entries[rel_path]
         if rel_path not in keys:
             summary["skipped"] += 1
             continue
-
         raw_val = keys[rel_path]
-        key_hex = raw_val["enc_key"] if isinstance(raw_val, dict) else raw_val
+        key_hex = raw_val.get("enc_key") if isinstance(raw_val, dict) else raw_val
         dst_path = decrypted_dir / rel_path
+        tasks.append((entry, dst_path, key_hex))
 
-        res = sync_database_file(entry, dst_path, key_hex, force=force)
-        if res.status == SyncStatus.SYNCED:
-            summary["synced"] += 1
-        elif res.status == SyncStatus.UP_TO_DATE:
-            summary["up-to-date"] += 1
-        elif res.status == SyncStatus.FAILED:
-            summary["failed"] += 1
-        else:
-            summary["skipped"] += 1
+    if tasks:
+        max_workers = min(4, os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(sync_database_file, entry, dst_path, key_hex, force=force)
+                for entry, dst_path, key_hex in tasks
+            ]
+            for fut in futures:
+                res = fut.result()
+                if res.status == SyncStatus.SYNCED:
+                    summary["synced"] += 1
+                elif res.status == SyncStatus.UP_TO_DATE:
+                    summary["up-to-date"] += 1
+                elif res.status == SyncStatus.FAILED:
+                    summary["failed"] += 1
+                else:
+                    summary["skipped"] += 1
 
     return summary
 
@@ -427,20 +1032,29 @@ class SyncManager:
     def __init__(self, config: Optional[WeChatConfig] = None):
         self.config = config or load_config()
         self.catalog = DatabaseCatalog(self.config.db_dir)
-        self._last_sync_time: float = 0.0
-        self._lock = threading.Lock()
+        self._last_sync_time: Optional[float] = None
+        self._lock = threading.RLock()
 
     def load_keys(self) -> Dict[str, str]:
         """Load database keys mapping rel_path -> enc_key_hex."""
         if not self.config.keys_file.is_file():
             return {}
         try:
-            with open_private_input(self.config.keys_file) as f:
+            with open_private_input(self.config.keys_file, require_owner=True) as f:
                 raw = json.load(f)
-            return {
-                rel: (info["enc_key"] if isinstance(info, dict) else info)
-                for rel, info in raw.items()
-            }
+            if not isinstance(raw, dict):
+                logger.warning("Keys file %s does not contain a JSON object", self.config.keys_file)
+                return {}
+            loaded: Dict[str, str] = {}
+            for rel, info in raw.items():
+                if not isinstance(rel, str) or rel.startswith("_"):
+                    continue
+                key_val = info.get("enc_key") if isinstance(info, dict) else info
+                if isinstance(key_val, str) and _HEX_KEY_RE.fullmatch(key_val):
+                    loaded[rel] = key_val
+                else:
+                    logger.warning("Skipping invalid key entry for %s", rel)
+            return loaded
         except Exception as e:
             logger.warning("Failed to load keys file %s: %s", self.config.keys_file, e)
             return {}
@@ -454,7 +1068,6 @@ class SyncManager:
         with self._lock:
             keys = self.load_keys()
             entries = self.catalog.scan()
-            summary = SyncSummary(total=len(entries))
 
             priority_order = [
                 DatabaseCategory.CORE_SESSION,
@@ -465,27 +1078,44 @@ class SyncManager:
             ]
             sorted_entries = sorted(
                 entries.values(),
-                key=lambda e: priority_order.index(e.category) if e.category in priority_order else 99,
+                key=lambda e: (
+                    priority_order.index(e.category) if e.category in priority_order else 99,
+                    e.rel_path,
+                ),
             )
+            filtered_entries = [
+                e for e in sorted_entries if not categories or e.category in categories
+            ]
 
-            for entry in sorted_entries:
-                if categories and entry.category not in categories:
-                    continue
+            summary = SyncSummary(total=len(filtered_entries))
+            ordered_results: List[Optional[SyncResult]] = [None] * len(filtered_entries)
+            to_sync: List[Tuple[int, DatabaseEntry, Path, str]] = []
 
+            for idx, entry in enumerate(filtered_entries):
                 if entry.rel_path not in keys:
-                    summary.skipped += 1
-                    summary.results.append(SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_KEY))
+                    ordered_results[idx] = SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_KEY)
                     continue
+                to_sync.append((idx, entry, self.config.decrypted_dir / entry.rel_path, keys[entry.rel_path]))
 
-                key = keys[entry.rel_path]
-                dst_path = self.config.decrypted_dir / entry.rel_path
-                res = sync_database_file(
-                    entry,
-                    dst_path,
-                    key,
-                    self.config.sqlcipher_bin,
-                    force=force,
-                )
+            if to_sync:
+                max_workers = min(4, os.cpu_count() or 2)
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    future_map = {
+                        pool.submit(
+                            sync_database_file,
+                            entry,
+                            dst_path,
+                            key,
+                            self.config.sqlcipher_bin,
+                            force=force,
+                        ): idx
+                        for idx, entry, dst_path, key in to_sync
+                    }
+                    for fut, idx in future_map.items():
+                        ordered_results[idx] = fut.result()
+
+            for res in ordered_results:
+                assert res is not None
                 summary.results.append(res)
                 if res.status == SyncStatus.SYNCED:
                     summary.synced += 1
@@ -496,12 +1126,14 @@ class SyncManager:
                 else:
                     summary.skipped += 1
 
-            self._last_sync_time = time.time()
+            self._last_sync_time = time.monotonic()
             return summary
 
     def fresh_sync(self, max_age_seconds: float = 30.0) -> bool:
         """Throttled sync called prior to queries in FastMCP and FastAPI."""
-        if time.time() - self._last_sync_time < max_age_seconds:
-            return False
-        summary = self.sync_all(force=False)
-        return summary.synced > 0
+        with self._lock:
+            now = time.monotonic()
+            if self._last_sync_time is not None and (now - self._last_sync_time) < max_age_seconds:
+                return False
+            summary = self.sync_all(force=False)
+            return summary.synced > 0

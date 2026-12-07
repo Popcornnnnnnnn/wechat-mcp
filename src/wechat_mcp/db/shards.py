@@ -22,14 +22,25 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Dict, List, Optional, Set
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 logger = logging.getLogger("wechat_mcp.db.shards")
+
+_EAGER_VIEW_THRESHOLD = 32
+_SHARD_NUM_RE = re.compile(r"message_([0-9]+)\.db")
 
 
 def md5_table(username: str) -> str:
     """Generate Msg_<hash> table name from talker username."""
     return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
+
+
+def _shard_label(shard_path: Path, fallback_idx: int) -> str:
+    m = _SHARD_NUM_RE.fullmatch(shard_path.name)
+    if m:
+        num = int(m.group(1))
+        return "main" if num == 0 else f"shard_{num}"
+    return f"shard_{fallback_idx}"
 
 
 class ShardManager:
@@ -44,7 +55,14 @@ class ShardManager:
         self._lock = threading.RLock()
         self._connection: Optional[sqlite3.Connection] = None
         self._shards: List[Path] = []
+        self._attached_schemas: List[str] = []
         self._table_shards: Dict[str, List[str]] = {}
+        self._created_views: Set[str] = set()
+        self._overflow_shards: List[Path] = []
+        self._overflow_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
+        self._overflow_tables: Optional[Dict[str, List[Tuple[str, sqlite3.Connection]]]] = None
+        self._shard_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
+        self._query_only_enabled: bool = False
 
     @property
     def lock(self) -> threading.RLock:
@@ -65,6 +83,49 @@ class ShardManager:
         candidates.sort(key=lambda x: x[0])
         return [p for _, p in candidates]
 
+    def _open_ro_shard(self, shard_path: Path) -> Optional[sqlite3.Connection]:
+        """Open a standalone read-only connection to a single shard, skipping corrupted DBs."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(
+                f"file:{shard_path.resolve().as_posix()}?mode=ro",
+                uri=True,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+            return conn
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+            logger.warning("Skipping unreadable shard %s: %s", shard_path, e)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return None
+
+    def _create_table_view(
+        self,
+        conn: sqlite3.Connection,
+        tname: str,
+        owner_schemas: List[str],
+    ) -> None:
+        selects = [
+            f'SELECT *, \'{s}\' AS _shard FROM {s}."{tname}"'
+            for s in owner_schemas
+        ]
+        union_sql = " UNION ALL ".join(selects)
+        if self._query_only_enabled:
+            conn.execute("PRAGMA query_only = OFF;")
+        try:
+            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "v_{tname}" AS {union_sql};')
+            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "{tname}" AS {union_sql};')
+        finally:
+            if self._query_only_enabled:
+                conn.execute("PRAGMA query_only = ON;")
+        self._created_views.add(tname)
+
     def _init_connection(self) -> sqlite3.Connection:
         """Create and configure pooled SQLite connection with attached shards."""
         shards = self.discover_shards()
@@ -72,6 +133,9 @@ class ShardManager:
             raise FileNotFoundError(f"No message shards found in {self.message_dir}")
 
         self._shards = shards
+        self._overflow_shards = []
+        self._created_views = set()
+        self._overflow_tables = None
         main_shard = shards[0]
         # Open in read-only URI mode to prevent journal/wal creation on main shard
         conn = sqlite3.connect(
@@ -93,13 +157,16 @@ class ShardManager:
                 err_msg = str(e).lower()
                 if "too many attached databases" in err_msg:
                     logger.warning("Reached SQLite attached database limit at shard_%d: %s", idx, e)
+                    self._overflow_shards = list(shards[idx:])
                     break
                 if "file is not a database" in err_msg or "malformed" in err_msg or "corrupt" in err_msg:
                     logger.warning("Skipping corrupted non-SQLite shard %s: %s", shard_path, e)
                     continue
                 raise
 
-        # Discover all Msg_% tables across schemas
+        self._attached_schemas = schemas
+
+        # Discover all Msg_% tables across attached schemas
         table_owners: Dict[str, List[str]] = {}
         for schema in schemas:
             try:
@@ -111,25 +178,19 @@ class ShardManager:
                     table_owners.setdefault(tname, []).append(schema)
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
                 logger.warning("Error discovering tables in schema %s: %s", schema, e)
-                pass
 
         self._table_shards = table_owners
 
-        # Build TEMP VIEW for each table with _shard column
-        for tname, owner_schemas in table_owners.items():
-            selects = [
-                f"SELECT *, '{s}' AS _shard FROM {s}.\"{tname}\""
-                for s in owner_schemas
-            ]
-            union_sql = " UNION ALL ".join(selects)
-            # Create both v_{tname} and {tname} view for maximum compatibility
-            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "v_{tname}" AS {union_sql};')
-            conn.execute(f'CREATE TEMP VIEW IF NOT EXISTS "{tname}" AS {union_sql};')
+        # Eagerly create TEMP VIEWs only for small DBs; lazy-create on demand for >32 tables
+        if len(table_owners) <= _EAGER_VIEW_THRESHOLD:
+            for tname, owner_schemas in table_owners.items():
+                self._create_table_view(conn, tname, owner_schemas)
 
         try:
             conn.execute("PRAGMA query_only = ON;")
+            self._query_only_enabled = True
         except Exception:
-            pass
+            self._query_only_enabled = False
 
         return conn
 
@@ -142,34 +203,173 @@ class ShardManager:
                 self._connection = self._init_connection()
             return self._connection
 
+    def attached_schemas(self) -> List[str]:
+        """Return schemas successfully attached to the primary pooled connection."""
+        with self._lock:
+            if not self.discover_shards():
+                return []
+            self.get_connection()
+            return list(self._attached_schemas)
+
+    def ensure_table_view(self, table_name: str) -> bool:
+        """Lazily materialize TEMP VIEWs for a conversation table in attached shards."""
+        with self._lock:
+            if not self.discover_shards():
+                return False
+            conn = self.get_connection()
+            raw_name = table_name[2:] if table_name.startswith("v_") else table_name
+            owner_schemas = self._table_shards.get(raw_name)
+            if not owner_schemas:
+                return False
+            if raw_name not in self._created_views:
+                self._create_table_view(conn, raw_name, owner_schemas)
+            return True
+
     def list_chat_tables(self) -> List[str]:
-        """Return all distinct Msg_<hash> table names across all shards."""
+        """Return distinct Msg_<hash> table names across attached shards."""
         with self._lock:
             if not self.discover_shards():
                 return []
             self.get_connection()
             return sorted(self._table_shards.keys())
 
+    def iter_overflow_connections(self) -> Iterator[Tuple[str, sqlite3.Connection]]:
+        """Yield (shard_label, connection) for each valid shard beyond SQLite ATTACH limit."""
+        with self._lock:
+            if not self.discover_shards():
+                return iter(())
+            self.get_connection()
+            if not self._overflow_shards:
+                return iter(())
+            items: List[Tuple[str, sqlite3.Connection]] = []
+            base_idx = len(self._shards) - len(self._overflow_shards)
+            for offset, shard_path in enumerate(self._overflow_shards):
+                cached = self._overflow_conns.get(shard_path)
+                if cached is None:
+                    oconn = self._open_ro_shard(shard_path)
+                    if oconn is None:
+                        continue
+                    label = _shard_label(shard_path, base_idx + offset)
+                    cached = (label, oconn)
+                    self._overflow_conns[shard_path] = cached
+                items.append(cached)
+            return iter(items)
+
+    def iter_shard_connections(self) -> Iterator[Tuple[str, sqlite3.Connection]]:
+        """Yield (shard_label, connection) across ALL valid shards (attached + overflow)."""
+        with self._lock:
+            shards = self.discover_shards()
+            if not shards:
+                return iter(())
+            main_conn = self.get_connection()
+            items: List[Tuple[str, sqlite3.Connection]] = [(_shard_label(shards[0], 0), main_conn)]
+            overflow_set = set(self._overflow_shards)
+            for idx, shard_path in enumerate(shards[1:], start=1):
+                if shard_path in overflow_set:
+                    cached = self._overflow_conns.get(shard_path)
+                    if cached is None:
+                        sconn = self._open_ro_shard(shard_path)
+                        if sconn is None:
+                            continue
+                        cached = (_shard_label(shard_path, idx), sconn)
+                        self._overflow_conns[shard_path] = cached
+                    items.append(cached)
+                else:
+                    cached = self._shard_conns.get(shard_path)
+                    if cached is None:
+                        sconn = self._open_ro_shard(shard_path)
+                        if sconn is None:
+                            continue
+                        cached = (_shard_label(shard_path, idx), sconn)
+                        self._shard_conns[shard_path] = cached
+                    items.append(cached)
+            return iter(items)
+
+    def get_overflow_tables(self) -> Dict[str, List[Tuple[str, sqlite3.Connection]]]:
+        """Discover Msg_% tables stored in overflow shards beyond SQLite ATTACH limit."""
+        with self._lock:
+            if not self.discover_shards():
+                return {}
+            self.get_connection()
+            if not self._overflow_shards:
+                return {}
+            if self._overflow_tables is not None:
+                return self._overflow_tables
+
+            table_map: Dict[str, List[Tuple[str, sqlite3.Connection]]] = {}
+            for label, oconn in self.iter_overflow_connections():
+                try:
+                    rows = oconn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%';"
+                    ).fetchall()
+                    for row in rows:
+                        table_map.setdefault(row[0], []).append((label, oconn))
+                except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
+                    logger.warning("Error discovering tables in overflow shard %s: %s", label, e)
+            self._overflow_tables = table_map
+            return table_map
+
+    def list_all_chat_tables(self) -> List[str]:
+        """Return all distinct Msg_<hash> table names across attached and overflow shards."""
+        with self._lock:
+            if not self.discover_shards():
+                return []
+            self.get_connection()
+            names = set(self._table_shards.keys())
+            if self._overflow_shards:
+                names.update(self.get_overflow_tables().keys())
+            return sorted(names)
+
     def table_exists(self, table_name: str) -> bool:
-        """Check if conversation table exists in any shard."""
+        """Check if conversation table exists in any attached shard and ensure its view."""
         with self._lock:
             if not self.discover_shards():
                 return False
             self.get_connection()
-            # Clean prefix if v_ was passed
             raw_name = table_name[2:] if table_name.startswith("v_") else table_name
-            return raw_name in self._table_shards
+            if raw_name not in self._table_shards:
+                return False
+            self.ensure_table_view(raw_name)
+            return True
+
+    def table_exists_anywhere(self, table_name: str) -> bool:
+        """Check if conversation table exists in attached or overflow shards."""
+        with self._lock:
+            raw_name = table_name[2:] if table_name.startswith("v_") else table_name
+            if self.table_exists(raw_name):
+                return True
+            return raw_name in self.get_overflow_tables()
 
     def _close_internal(self) -> None:
         """Internal close without acquiring lock (caller must hold lock)."""
+        for _, oconn in self._overflow_conns.values():
+            try:
+                oconn.close()
+            except Exception:
+                pass
+        self._overflow_conns.clear()
+
+        for _, sconn in self._shard_conns.values():
+            try:
+                sconn.close()
+            except Exception:
+                pass
+        self._shard_conns.clear()
+
         if self._connection is not None:
             try:
                 self._connection.close()
             except Exception:
                 pass
             self._connection = None
-            self._shards = []
-            self._table_shards = {}
+
+        self._shards = []
+        self._attached_schemas = []
+        self._table_shards = {}
+        self._created_views = set()
+        self._overflow_shards = []
+        self._overflow_tables = None
+        self._query_only_enabled = False
 
     def close(self) -> None:
         """Close connection and release file descriptors."""
