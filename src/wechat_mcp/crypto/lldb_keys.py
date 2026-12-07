@@ -20,7 +20,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import stat
 import struct
 import subprocess
@@ -540,7 +539,7 @@ def bp_mode_callback(frame, bp_loc, dict_):
             "-p",
             str(target_pid),
             "-o",
-            f"command script import {shlex.quote(str(script_file_path))}",
+            f"command script import {json.dumps(str(script_file_path))}",
             "-o",
             "breakpoint set -n CCCrypt",
             "-o",
