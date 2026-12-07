@@ -753,3 +753,130 @@ def test_csv_newline_sanitization_jsonl_line_separators_and_string_type_resilien
     assert "%2e" not in tr_path.read_text(encoding="utf-8").lower()
 
 
+def test_authoritative_wxid_multi_ts_empty_is_sender_msg_id_zero_and_nel_jsonl(tmp_path: Path):
+    # 1. HistoryReader-style message: is_sender omitted, sender="Me", sender_wxid="wxid_alice"
+    msgs = [
+        {
+            "msg_id": 0,
+            "session": "wxid_alice",
+            "local_id": 1,
+            "server_id": 701,
+            "create_time": 1710000000,
+            "time": "2024-03-09 16:00:00",
+            "sender": "Me",
+            "sender_wxid": "wxid_alice",
+            "content": "Schedule freeze at 5pm.",
+        },
+        {
+            "session": "wxid_alice",
+            "local_id": 2,
+            "server_id": 702,
+            "create_time": 1710000120,
+            "sender": "Me",
+            "sender_wxid": "wxid_self",
+            "is_sender": "",  # empty string treated as absent -> falls back to self_wxid
+            "content": "Confirmed by owner.",
+        },
+    ]
+    validator = EvidenceValidator(msgs, self_wxid="wxid_self")
+
+    # Authoritative sender_wxid != self_wxid rejects speaker="self" even when sender="Me"
+    spoof_res = validator.validate_claims(
+        [
+            {
+                "claim": "Owner froze schedule",
+                "citations": [{"msg_id": "701", "speaker": "self", "quote": "Schedule freeze at 5pm."}],
+            }
+        ]
+    )
+    assert spoof_res["valid"] is False
+    assert spoof_res["rejected_citations"][0]["reason"] == "speaker_mismatch"
+
+    # Empty is_sender="" treated as absent -> sender_wxid == self_wxid grants self aliases
+    ok_empty_flag = validator.validate_claims(
+        [
+            {
+                "claim": "Owner confirmed",
+                "citations": [
+                    {
+                        "msg_id": "702",
+                        "speaker": "self",
+                        "quote": "Confirmed by owner.",
+                        "time": "2024-03-09",  # exact date-only boundary passes
+                    }
+                ],
+            }
+        ]
+    )
+    assert ok_empty_flag["valid"] is True
+
+    # Both matching create_time + forged ts supplied -> rejected
+    mixed_ts = validator.validate_claims(
+        [
+            {
+                "claim": "Mixed ts",
+                "citations": [
+                    {
+                        "msg_id": "701",
+                        "speaker": "Me",
+                        "quote": "Schedule freeze at 5pm.",
+                        "create_time": 1710000000,
+                        "ts": 1710009999,
+                    }
+                ],
+            }
+        ]
+    )
+    assert mixed_ts["valid"] is False
+    assert mixed_ts["rejected_citations"][0]["reason"] == "timestamp_mismatch"
+
+    # Sloppy partial prefix like "2024-03-09 1" is rejected
+    sloppy_prefix = validator.validate_claims(
+        [
+            {
+                "claim": "Sloppy time prefix",
+                "citations": [
+                    {
+                        "msg_id": "701",
+                        "speaker": "Me",
+                        "quote": "Schedule freeze at 5pm.",
+                        "time": "2024-03-09 1",
+                    }
+                ],
+            }
+        ]
+    )
+    assert sloppy_prefix["valid"] is False
+    assert sloppy_prefix["rejected_citations"][0]["reason"] == "timestamp_mismatch"
+
+    # 2. msg_id=0 preserved in HTML badges and string bullets handled safely
+    digest_html = render_daily_digest_html(
+        {
+            "open_loops": [{"speaker": "Alice", "msg_id": 0, "text": "Ready?"}],
+            "sessions": [
+                {
+                    "display_name": "Alice",
+                    "username": "wxid_alice",
+                    "bullets": "Single highlight bullet",
+                    "citations": [{"msg_id": 0, "speaker": "Alice", "quote": "Ready?"}],
+                }
+            ],
+        }
+    )
+    assert "#0" in digest_html
+    assert "<li>Single highlight bullet</li>" in digest_html
+
+    portrait_html = render_portrait_html("Alice", msgs)
+    assert "#0" in portrait_html
+
+    tr_zero = export_offline_html_transcript("Alice", msgs, tmp_path / "zero_id.html")
+    assert "#0" in tr_zero.read_text(encoding="utf-8")
+
+    # 3. \u0085 NEL escaped in JSONL so splitlines() keeps 1 record per line
+    nel_path = export_jsonl([{"content": "A\u0085B\u2028C"}], tmp_path / "nel.jsonl")
+    nel_lines = nel_path.read_text(encoding="utf-8").splitlines()
+    assert len(nel_lines) == 1
+    assert json.loads(nel_lines[0])["content"] == "A\u0085B\u2028C"
+
+
+

@@ -48,7 +48,7 @@ def _parse_optional_bool(value: Any) -> Optional[bool]:
     if isinstance(value, (int, float)):
         return bool(value)
     text = str(value).strip().lower()
-    if text in ("false", "0", "no", "off", ""):
+    if text in ("false", "0", "no", "off"):
         return False
     if text in ("true", "1", "yes", "on"):
         return True
@@ -248,12 +248,10 @@ class EvidenceValidator:
         is_sender_flag = _parse_optional_bool(msg.get("is_sender"))
         if is_sender_flag is not None:
             is_self = is_sender_flag
+        elif self._self_wxid and sender_wxid:
+            is_self = sender_wxid == self._self_wxid
         else:
-            is_self = False
-            if self._self_wxid and sender_wxid == self._self_wxid:
-                is_self = True
-            elif tokens & (_SELF_ALIASES | self._owner_aliases):
-                is_self = True
+            is_self = bool(tokens & (_SELF_ALIASES | self._owner_aliases))
 
         if is_self:
             tokens.update(_SELF_ALIASES)
@@ -263,16 +261,14 @@ class EvidenceValidator:
 
     def _timestamp_matches(self, msg: Dict[str, Any], citation: Dict[str, Any]) -> bool:
         """Verify optional numeric or formatted timestamps on citation against source msg."""
-        raw_num = None
-        has_num = False
-        for key in ("create_time", "ts"):
-            if key in citation and citation[key] is not None and str(citation[key]).strip() != "":
-                raw_num = citation[key]
-                has_num = True
-                break
+        num_values = [
+            citation[key]
+            for key in ("create_time", "ts")
+            if key in citation and citation[key] is not None and str(citation[key]).strip() != ""
+        ]
 
         msg_num = _extract_msg_numeric_ts(msg)
-        if has_num:
+        for raw_num in num_values:
             cit_num = _parse_numeric_ts(raw_num)
             if cit_num is None or msg_num is None or abs(cit_num - msg_num) > 1.0:
                 return False
@@ -289,27 +285,26 @@ class EvidenceValidator:
             if not candidates:
                 return False
 
-            matched = False
-            for cand in candidates:
-                if cit_time == cand:
-                    matched = True
-                    break
-                if len(cit_time) >= 10 and cand.startswith(cit_time):
-                    matched = True
-                    break
+            matched = cit_time in candidates
+            if not matched and len(cit_time) == 10:
+                matched = any(
+                    cand == cit_time
+                    or cand.startswith(cit_time + " ")
+                    or cand.startswith(cit_time + "T")
+                    for cand in candidates
+                )
 
             if not matched and msg_num is not None:
                 parsed_dt = _parse_datetime_string(cit_time)
                 if parsed_dt is not None:
-                    dt, has_sec = parsed_dt
-                    tol = 1.0 if has_sec else 60.0
+                    dt, _has_sec = parsed_dt
                     if dt.tzinfo is not None:
-                        if abs(dt.timestamp() - msg_num) <= tol:
+                        if abs(dt.timestamp() - msg_num) <= 1.0:
                             matched = True
                     else:
                         utc_ts = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
                         local_ts = dt.timestamp()
-                        if abs(utc_ts - msg_num) <= tol or abs(local_ts - msg_num) <= tol:
+                        if abs(utc_ts - msg_num) <= 1.0 or abs(local_ts - msg_num) <= 1.0:
                             matched = True
 
             if not matched:

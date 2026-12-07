@@ -538,6 +538,7 @@ def export_jsonl(messages: Sequence[Dict[str, Any]], output_path: Path | str) ->
             record = dict(msg) if isinstance(msg, dict) else {"value": msg}
             line = (
                 json.dumps(record, ensure_ascii=False, default=str)
+                .replace("\u0085", "\\u0085")
                 .replace("\u2028", "\\u2028")
                 .replace("\u2029", "\\u2029")
             )

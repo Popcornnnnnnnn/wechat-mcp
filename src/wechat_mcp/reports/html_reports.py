@@ -125,6 +125,7 @@ def _safe_json_for_script(data: Any) -> str:
     escaped = (
         raw.replace("</", "<\\/")
         .replace("<!--", "\\u003c!--")
+        .replace("\u0085", "\\u0085")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
@@ -226,8 +227,9 @@ def _extract_msg_text(msg: Dict[str, Any]) -> str:
 
 
 def _msg_id_label(msg: Dict[str, Any], fallback_idx: int) -> str:
-    if msg.get("msg_id"):
-        return str(msg["msg_id"])
+    raw_mid = msg.get("msg_id")
+    if raw_mid is not None and str(raw_mid).strip() != "":
+        return str(raw_mid).strip()
     sess = str(msg.get("session") or msg.get("chat") or msg.get("username") or "").strip()
     lid = msg.get("local_id")
     sid = msg.get("server_id")
@@ -240,18 +242,21 @@ def _msg_id_label(msg: Dict[str, Any], fallback_idx: int) -> str:
     return f"msg-{fallback_idx}"
 
 
-def _is_self_message(msg: Dict[str, Any], self_label: str = "Me") -> bool:
+def _is_self_message(msg: Dict[str, Any], self_label: str = "Me", self_wxid: str = "") -> bool:
     parsed_flag = _parse_optional_bool(msg.get("is_sender"))
     if parsed_flag is not None:
         return parsed_flag
+    wxid = str(msg.get("sender_wxid") or "").strip().casefold()
+    self_wxid_norm = self_wxid.strip().casefold()
+    if wxid and self_wxid_norm:
+        return wxid == self_wxid_norm
+    if wxid and wxid in {"wxid_self", "self"}:
+        return True
     self_tokens = {self_label.strip().casefold(), "me", "self", "我", "owner"}
     for key in ("sender", "sender_name", "author"):
         val = str(msg.get(key) or "").strip().casefold()
         if val:
             return val in self_tokens
-    wxid = str(msg.get("sender_wxid") or "").strip().casefold()
-    if wxid:
-        return wxid in {"wxid_self", "self"}
     return msg.get("status") == 2
 
 
@@ -627,10 +632,15 @@ def _render_citations_details(citations: Sequence[Dict[str, Any]], label: str = 
     blocks: List[str] = []
     for cit in valid_cits:
         speaker = cit.get("speaker") or cit.get("sender") or "Unknown"
-        msg_id = cit.get("msg_id") or cit.get("server_id") or cit.get("local_id") or ""
+        raw_mid = cit.get("msg_id")
+        if raw_mid is None or str(raw_mid).strip() == "":
+            raw_mid = cit.get("server_id")
+        if raw_mid is None or str(raw_mid).strip() == "":
+            raw_mid = cit.get("local_id")
+        msg_id = str(raw_mid).strip() if raw_mid is not None else ""
         quote = cit.get("quote") or cit.get("text") or cit.get("content") or ""
         ts_str = cit.get("time") or ""
-        id_badge = f' <span class="badge">#{_esc(msg_id)}</span>' if msg_id else ""
+        id_badge = f' <span class="badge">#{_esc(msg_id)}</span>' if msg_id != "" else ""
         ts_badge = f' <span class="badge">{_esc(ts_str)}</span>' if ts_str else ""
         blocks.append(
             '<blockquote class="quote">'
@@ -800,7 +810,15 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
 
         cits = lp.get("citations") or []
         if not cits and (lp.get("quote") or text):
-            cits = [{"speaker": speaker, "msg_id": lp.get("msg_id") or "", "quote": lp.get("quote") or text, "time": ts_val}]
+            lp_mid = lp.get("msg_id")
+            cits = [
+                {
+                    "speaker": speaker,
+                    "msg_id": lp_mid if lp_mid is not None else "",
+                    "quote": lp.get("quote") or text,
+                    "time": ts_val,
+                }
+            ]
         search_blob = " ".join([str(speaker), str(chat_name), str(kind), str(text)]).lower()
         loop_cards.append(
             f'<article class="item-card filterable-item" data-chat="{_esc(chat_kind)}" data-search="{_esc(search_blob)}">'
@@ -827,12 +845,18 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
         chat_kind = s["_chat_kind"]
         cnt = _safe_int(s.get("message_count") or s.get("count"), 0)
         summary = s.get("summary") or ""
-        bullets = s.get("highlights") or s.get("bullets") or s.get("key_points") or []
+        raw_bullets = s.get("highlights") or s.get("bullets") or s.get("key_points")
+        if isinstance(raw_bullets, str):
+            bullets = [raw_bullets.strip()] if raw_bullets.strip() else []
+        elif isinstance(raw_bullets, Sequence) and not isinstance(raw_bullets, (bytes, bytearray)):
+            bullets = [str(b) for b in raw_bullets if b is not None and str(b).strip()]
+        else:
+            bullets = []
         cits = s.get("citations") or s.get("quotes") or s.get("evidence") or []
         safe_href = _safe_url(s.get("url"))
 
         bullet_html = ""
-        if isinstance(bullets, Sequence) and not isinstance(bullets, (str, bytes)) and bullets:
+        if bullets:
             lis = "".join(f"<li>{_esc(b)}</li>" for b in bullets)
             bullet_html = f"<ul>{lis}</ul>"
 
@@ -843,7 +867,7 @@ def render_daily_digest_html(digest_data: Dict[str, Any]) -> str:
         )
         search_blob = " ".join(
             [str(name), str(summary)]
-            + [str(b) for b in (bullets if isinstance(bullets, Sequence) else [])]
+            + bullets
             + [str(c.get("quote") or "") for c in cits if isinstance(c, dict)]
         ).lower()
         sess_cards.append(
