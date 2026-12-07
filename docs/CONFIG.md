@@ -29,6 +29,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
   "max_watches": 50,
   "recall_interval_seconds": 3,
   "recall_archive_path": "~/.local/share/wechat-mcp/recall-archive.sqlite",
+  "imported_archive_path": null,
   "summary_base_url": "https://api.openai.com/v1",
   "summary_api_key": null,
   "summary_model": "gpt-4o-mini",
@@ -85,6 +86,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_MAX_WATCHES` | `50` | Maximum file descriptors for kqueue |
 | `WECHAT_RECALL_INTERVAL_SECONDS` | `3` | Anti-recall monitor polling interval |
 | `WECHAT_RECALL_ARCHIVE_PATH` | `~/.local/share/wechat-mcp/recall-archive.sqlite` | SQLite file for preserved recalled messages |
+| `WECHAT_IMPORTED_ARCHIVE_PATH` | `<runtime_dir>/imported/imported.sqlite` | Optional override path to the private SQLite archive for imported forward-ZIP chats |
 | `WECHAT_SUMMARY_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible endpoint |
 | `WECHAT_SUMMARY_API_KEY` | None | API key for summary pipeline |
 | `WECHAT_SUMMARY_MODEL` | `gpt-4o-mini` | LLM model for link summaries |

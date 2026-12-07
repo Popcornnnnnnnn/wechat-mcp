@@ -40,11 +40,12 @@ from wechat_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
     MediaDecodeError,
+    decode_audio_to_wav,
     decode_dat_bytes,
-    decode_silk_to_wav,
     detect_dat_container,
     parse_image_format_and_dimensions,
 )
+from wechat_mcp.db.opus_audio import is_opus_raw_v1
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 from wechat_mcp.private_files import private_output
@@ -602,7 +603,8 @@ class MediaManager:
                         rows = db.execute(
                             """
                             SELECT v.svr_id, v.local_id, v.create_time, v.data_index,
-                                   length(v.voice_data) AS vlen
+                                   length(v.voice_data) AS vlen,
+                                   substr(v.voice_data, 1, 11) AS vhead
                             FROM VoiceInfo v
                             JOIN Name2Id n ON n.rowid = v.chat_name_id
                             WHERE n.user_name = ?
@@ -614,7 +616,8 @@ class MediaManager:
                         rows = db.execute(
                             """
                             SELECT svr_id, local_id, create_time, data_index,
-                                   length(voice_data) AS vlen
+                                   length(voice_data) AS vlen,
+                                   substr(voice_data, 1, 11) AS vhead
                             FROM VoiceInfo
                             WHERE svr_id = ? OR (local_id = ? AND create_time = ?);
                             """,
@@ -622,18 +625,25 @@ class MediaManager:
                         ).fetchall()
                     for r in rows:
                         vlen = _safe_int(r["vlen"], 0)
+                        vhead = r["vhead"]
+                        is_opus = isinstance(vhead, (bytes, bytearray, memoryview)) and is_opus_raw_v1(
+                            bytes(vhead)
+                        )
                         idx = str(r["data_index"] or "0")
                         svr = _safe_int(r["svr_id"], server_id)
+                        variant = "opus" if is_opus else "silk"
+                        ext = "opus" if is_opus else "silk"
+                        container = ("opus_raw_v1" if is_opus else "silk_v3") if vlen > 0 else None
                         resources.append(
                             {
                                 "resource_id": f"voice:{svr}:{idx}",
                                 "kind": "audio",
-                                "variant": "silk",
-                                "file_name": f"voice_{svr}_{idx}.silk",
+                                "variant": variant,
+                                "file_name": f"voice_{svr}_{idx}.{ext}",
                                 "md5": "",
                                 "exists_locally": vlen > 0,
                                 "size": vlen,
-                                "encrypted_container": "silk_v3" if vlen > 0 else None,
+                                "encrypted_container": container,
                                 "_rank": 0,
                                 "_db_path": db_path,
                                 "_svr_id": svr,
@@ -1005,21 +1015,21 @@ class MediaManager:
         source_server_id: str,
         sample_rate: int = 16000,
     ) -> Dict[str, Any]:
-        """Decode a local SILK voice message into a 16 kHz PCM WAV without mutating source DBs."""
+        """Decode a local SILK v3 or OPUS_RAW_V1 voice message into PCM WAV without mutating source DBs."""
         msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
         if msg is None or ref["media_type"] != "audio":
             raise FileNotFoundError(
                 f"Voice message not found for session={session} server_id={source_server_id}"
             )
         chosen = self._pick_resource(resources, resource_id, session, source_server_id)
-        silk_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
+        audio_bytes = self._read_resource_bytes(chosen, max_bytes=MAX_AUDIO_BYTES)
 
         out_name = f"{_safe_token(session, 'chat')}_{_safe_token(source_server_id, '0')}_{_safe_token(chosen.get('_data_index', '0'), '0')}.wav"
         dest = (self.audio_export_dir / out_name).resolve()
         if dest.parent != self.audio_export_dir.resolve():
             raise ValueError("Invalid audio destination path")
 
-        result = decode_silk_to_wav(silk_bytes, dest, sample_rate=sample_rate)
+        result = decode_audio_to_wav(audio_bytes, dest, sample_rate=sample_rate)
         return {
             "schema": "wechat.core.media.audio-derivation.v1",
             **result,

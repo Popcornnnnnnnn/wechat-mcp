@@ -1,8 +1,8 @@
 # FastMCP & REST API Reference
 
-Full catalog of the 41 FastMCP tools, resource push protocol, and HTTP REST endpoints exposed by `wechat-mcp`.
+Full catalog of the 43 FastMCP tools, resource push protocol, and HTTP REST endpoints exposed by `wechat-mcp`.
 
-## Core FastMCP Tools (31 Tools)
+## Core FastMCP Tools (33 Tools)
 
 All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core.error.v1` error envelopes).
 
@@ -20,6 +20,8 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 | `wechat_core_recall_stats` | None | Summarizes recall coverage, indexed messages, tip vs diff counts. | `total`, `indexed_messages`, `tip`, `diff` |
 | `wechat_core_search` | `query: str` (req), `session: str` (req), `since: int = 0` (reserved), `until: int?` (reserved), `limit: int = 20`, `refresh: bool = False`, `cursor: str?` (reserved) | Searches decoded messages within a specific session. | `messages: list[dict]`, `results: list[dict]`, `matches`, `has_more` |
 | `wechat_core_search_all` | `query: str` (req), `since: int = 0` (reserved), `until: int?` (reserved), `limit: int = 20`, `cursor: str?` (reserved), `refresh: bool = False`, `include_index: bool = False` | Searches decoded messages across all authorized chat history, and optionally Favorites + multimodal FTS5 index (`include_index=True`). | `results: list[dict]`, `scanned`, `matches`, optional `index_results`, `index_matches`, `favorite_results`, `favorite_matches` |
+| `wechat_core_import_zip` | `zip_path: str` (req), `session_name: str?` | Imports a WeChat 4.1.13+ merge-forward ZIP archive safely into the configured private SQLite archive (`imported_archive_path` or `<runtime_dir>/imported/imported.sqlite`). | `status`, `archive_db_path`, `media_dir`, `sessions`, `imported`, `deduplicated`, `attachments_extracted` |
+| `wechat_core_imported_search` | `query: str` (req), `session: str?`, `limit: int = 50`, `redact: bool = False` | Searches imported forward-ZIP archives (read-only) with `PrivacyPolicy` filtering and optional PII/secret redaction. | `results: list[dict]`, `count`, `total`, `archive_present`, `redacted` |
 | `wechat_core_moments` | `limit: int = 20`, `offset: int = 0`, `user: str?`, `since: int = 0`, `until: int?`, `refresh: bool = False` | Reads paged Moments posts from decrypted snapshot. | `posts: list[dict]`, `total`, `has_more` |
 | `wechat_core_moments_search` | `query: str` (req), `limit: int = 20`, `offset: int = 0`, `user: str?`, `refresh: bool = False` | Searches Moments posts by text or author. | `posts: list[dict]`, `matches`, `has_more` |
 | `wechat_core_moments_image_export` | `tid: int` (req), `media_id: str?`, `quality: str = "full"`, `refresh: bool = False` | Exports or ISAAC-64 decrypts a Moments photo/video to a private (`0600`) file. | `wechat.core.v1` (`status`, `path`, `format`) |
@@ -32,7 +34,7 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 | `wechat_core_media_operation` | `operation_id: str` (req), `refresh: bool = False` | Not implemented in local-only `wechat-mcp` (returns `NotImplementedError`). | `wechat.core.error.v1` (`NotImplementedError`) |
 | `wechat_core_media_retention` | `session: str = ""`, `since: int = 0`, `until: int?`, `limit: int = 50`, `refresh: bool = False`, `retention_seconds: int = 604800` | Lists missing local originals with arrival age and `expired` / `expiring_soon` / `within_window` hints. | `items: list[dict]`, `total`, `expired` |
 | `wechat_core_media_export` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Copies unchanged local media bytes to private `media_export_dir` (`0600`). | `wechat.core.media.export.v1`, `exported_path`, `sha256`, `size` |
-| `wechat_core_audio_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Decodes local SILK v3 `VoiceInfo` audio to 16 kHz PCM WAV (requires `wechat-mcp[media]`). | `wechat.core.media.audio-derivation.v1`, `wav_path`, `duration_ms` |
+| `wechat_core_audio_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Decodes local SILK v3 (`pilk`) or `OPUS_RAW_V1` (`libopus`) `VoiceInfo` audio to 16 kHz PCM WAV. | `wechat.core.media.audio-derivation.v1`, `wav_path`, `codec`, `duration_ms` |
 | `wechat_core_image_derive` | `resource_id: str` (req), `session: str` (req), `source_server_id: str` (req), `refresh: bool = False` | Decodes plain, legacy XOR, V1, or V2 DAT images without mutating the source file or exposing keys. | `wechat.core.media.image-derivation.v1`, `image_path`, `format`, `width`, `height` |
 | `wechat_core_send_text` | `body: str` (req), `idempotency_key: str` (req), `target: str` (req) | Sends text via the explicitly configured outbound adapter; enforces queue pause, target policy, and SQLite idempotency. | `wechat.core.v1` (`status`, `idempotency_key`, `deduplicated`) |
 | `wechat_core_reply_quote` | `body: str` (req), `idempotency_key: str` (req), `source_server_id: str` (req), `target: str` (req) | Not implemented in `wechat-mcp` (returns `NotImplementedError`). | `wechat.core.error.v1` (`NotImplementedError`) |
@@ -42,7 +44,7 @@ All tool outputs conform to `wechat.core.v1` envelopes (or redacted `wechat.core
 
 > **Reserved Parameters:** Parameters marked `(reserved)` (`until` on `wechat_core_messages`; `since`, `until`, `cursor` on `wechat_core_search` and `wechat_core_search_all`) are accepted for forward schema compatibility and currently ignored. In `wechat_core_messages`, pass either `cursor` (`cursor_<offset>`) or `offset > 0`, not both.
 
-Pass `--core-only` to `wechat-mcp mcp` to advertise only the 31 `wechat_core_*` tools without legacy aliases.
+Pass `--core-only` to `wechat-mcp mcp` to advertise only the 33 `wechat_core_*` tools without legacy aliases.
 
 ## Legacy Alias Tools (10 Tools)
 
@@ -84,7 +86,7 @@ Missing or invalid credentials return HTTP 401.
 
 ## MCP Resources & Prompts (Offline Capabilities)
 
-To preserve a compact **41-tool** schema (or **31** with `--core-only`), offline dossier, Favorites, and multimodal index views are exposed as native MCP Resources and Prompts (plus optional `include_index=True` on `wechat_core_search_all`):
+To preserve a compact **43-tool** schema (or **33** with `--core-only`), offline dossier, Favorites, and multimodal index views are exposed as native MCP Resources and Prompts (plus optional `include_index=True` on `wechat_core_search_all`):
 
 - **Resources / Templates**:
   - `wechat-core://health`
@@ -103,12 +105,15 @@ To preserve a compact **41-tool** schema (or **31** with `--core-only`), offline
   - `wechat-mcp doctor [-c/--config FILE] [--db-dir DIR] [--json] [--strict]` — read-only environment, permission, key, snapshot, decoder, and send-scope diagnostic suite (`--strict` exits `1` only when `overall == "fail"`).
   - `wechat-mcp keys [-m/--method auto|lldb|vm] [-o/--output FILE] [--db-dir DIR] [--pid PID] [--timeout SEC] [--image-keys-only] [--shadow-bootstrap] [--wechat-app APP] [--passphrase-file FILE | --passphrase-hex HEX] [--discover-external] [--import/--import-path FILE] [--import-format auto|wxkey|wechat-cli|wcdb-key-tool|greenbubbles] [--json] [-c/--config FILE]` — extract, derive offline from passphrase (prefer `--passphrase-file` over `--passphrase-hex` to avoid `argv`/history exposure), discover external BYOK sources, or import/verify SQLCipher and V2 `.dat` image keys.
   - `wechat-mcp timeline [--db-dir DIR] [-c/--config FILE] [--session-type/--type all|dm|group] [--since TS] [--until TS] [--query/--search/-q TEXT] [--sender NAME] [--limit 50] [--order desc|asc] [--cursor CUR] [--redact] [--include-hidden] [--json]` — query unified cross-session chronological messages with `PrivacyPolicy` filtering and optional redaction.
+  - `wechat-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c/--config FILE] [--json]` — safely validate and import WeChat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
+  - `wechat-mcp report daily|favorites|portrait|style [--db-dir DIR] [-c/--config FILE] [--session ID] [--days N] [--limit N] [-o/--output FILE] [--redact] [--include-hidden] [--claims-file FILE] [--validate-evidence] [--json]` — generate zero-dependency interactive HTML or JSON reports with `PrivacyPolicy` filtering and optional `EvidenceValidator` checks.
+  - `wechat-mcp export obsidian|html|csv|jsonl [--db-dir DIR] [-c/--config FILE] [--session ID] [--days N] [--since TS] [--until TS] [--limit N] -o/--output PATH [--redact] [--include-hidden] [--json]` — export `PrivacyPolicy`-filtered messages privately (`0600`/`0700`) to Obsidian Markdown, offline chat-bubble HTML, formula-safe CSV, or JSONL.
   - `wechat-mcp dossier <contact> [--days 90] [--max-messages 100] [--db-dir DIR] [--json]`, `wechat-mcp favorites [-q/--query TEXT] [--type TYPE] [--tag TAG] [--limit 20] [--offset 0] [--db-dir DIR] [--json]`, `wechat-mcp index [--favorites/--no-favorites] [--chats/--no-chats] [--images/--no-images] [--voice/--no-voice] [--limit 50] [--session ID] [--ocr auto|vision|tesseract] [--whisper-model FILE] [--transcribe-cmd CMD] [--stats] [--db-dir DIR] [--json]`, `wechat-mcp find <query> [--kind favorite|chat|image_ocr|voice] [--session ID] [--index-only] [--limit 20] [--db-dir DIR] [--json]`.
     (All CLI commands are exposed via both `wechat-mcp` and `popcornnn-wechat-mcp`.)
   - `wechat-mcp info [-c/--config FILE] [--db-dir DIR] [--wxid WXID]` — show resolved config, active account, and discovered storage paths.
   - `wechat-mcp sync [-f/--force] [--refresh] [--db-dir DIR] [-k/--keys FILE] [-o/--output DIR] [-c/--config FILE]` — checkpoint WAL and decrypt database shards (`--refresh` triggers a WeChat Moments timeline fetch).
   - `wechat-mcp decrypt DB_PATH OUTPUT_PATH -k/--key KEY` — decrypt a single SQLCipher 4 database file.
-  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`41` tools, or `31` with `--core-only`).
+  - `wechat-mcp mcp [--transport stdio|sse] [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE] [--core-only] [--demo] [--demo-dir DIR]` — run the FastMCP server (`43` tools, or `33` with `--core-only`).
   - `wechat-mcp api [--host HOST] [--port PORT] [--db-dir DIR] [-c/--config FILE]` — run the loopback FastAPI REST service (default `127.0.0.1:8300`).
   - `wechat-mcp serve [--host HOST] [--port PORT] [--mcp-port PORT] [--mode all|mcp|api] [--db-dir DIR] [-c/--config FILE]` — unified service runner (`--mode all` runs REST on `:8300` and FastMCP SSE on `:8301`).
   - `wechat-mcp recall [-i/--interval 2.0] [-a/--archive-dir DIR] [--db-dir DIR] [-s/--session ID] [--once] [-c/--config FILE]` — run dual-signal anti-recall monitor (CLI `--interval` defaults to `2.0`s).

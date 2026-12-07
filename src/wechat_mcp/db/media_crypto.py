@@ -36,6 +36,12 @@ import wave
 
 from Crypto.Cipher import AES
 
+from wechat_mcp.db.opus_audio import (
+    OpusDecodeError,
+    OpusUnavailableError,
+    decode_opus_raw_to_wav,
+    is_opus_raw_v1,
+)
 from wechat_mcp.private_files import private_output
 
 try:
@@ -425,3 +431,24 @@ def decode_silk_to_wav(
         "size": wav_size,
         "sha256": digest.hexdigest(),
     }
+
+
+def decode_audio_to_wav(
+    audio_bytes: bytes,
+    output_wav: Path,
+    sample_rate: int = 16000,
+) -> Dict[str, Any]:
+    """Decode SILK v3 or OPUS_RAW_V1 audio bytes into a private 16-bit mono PCM WAV file."""
+    if is_opus_raw_v1(audio_bytes):
+        try:
+            result = dict(decode_opus_raw_to_wav(audio_bytes, output_wav, sample_rate=sample_rate))
+        except OpusUnavailableError as exc:
+            raise AudioDecoderUnavailableError(str(exc)) from exc
+        except OpusDecodeError as exc:
+            raise MediaDecodeError(str(exc)) from exc
+        result["codec"] = "opus_raw_v1"
+        return result
+
+    result = dict(decode_silk_to_wav(audio_bytes, output_wav, sample_rate=sample_rate))
+    result["codec"] = "silk_v3"
+    return result

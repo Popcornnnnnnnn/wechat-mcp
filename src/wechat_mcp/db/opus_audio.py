@@ -45,6 +45,10 @@ class OpusDecodeError(ValueError):
     """Raised when an OPUS_RAW_V1 stream is invalid, exceeds caps, or libopus fails."""
 
 
+class OpusUnavailableError(OpusDecodeError):
+    """Raised when the system libopus library is missing or cannot be loaded."""
+
+
 def is_opus_raw_v1(data: bytes) -> bool:
     """Detect WeChat 4.x OPUS_RAW_V1 header / frame stream safely."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
@@ -131,22 +135,22 @@ def _load_libopus(libopus: Any = None) -> Any:
     if libopus is None:
         lib_path = find_libopus()
         if not lib_path:
-            raise OpusDecodeError("libopus library not found")
+            raise OpusUnavailableError("libopus library not found")
         try:
             lib = ctypes.CDLL(lib_path)
         except OSError as exc:
-            raise OpusDecodeError(f"Failed to load libopus ({lib_path}): {exc}") from exc
+            raise OpusUnavailableError(f"Failed to load libopus ({lib_path}): {exc}") from exc
     elif isinstance(libopus, (str, Path)):
         try:
             lib = ctypes.CDLL(str(libopus))
         except OSError as exc:
-            raise OpusDecodeError(f"Failed to load libopus ({libopus}): {exc}") from exc
+            raise OpusUnavailableError(f"Failed to load libopus ({libopus}): {exc}") from exc
     else:
         lib = libopus
 
     for fn_name in ("opus_decoder_create", "opus_decode", "opus_decoder_destroy"):
         if not hasattr(lib, fn_name):
-            raise OpusDecodeError(f"libopus handle missing required symbol: {fn_name}")
+            raise OpusUnavailableError(f"libopus handle missing required symbol: {fn_name}")
 
     if isinstance(lib, ctypes.CDLL):
         lib.opus_decoder_create.argtypes = [

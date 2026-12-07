@@ -32,15 +32,19 @@ from wechat_mcp import __version__
 from wechat_mcp.config import (
     Config,
     WeChatConfigError,
+    _validate_imported_archive_path_str,
     discover_accounts,
     get_user_home,
     load_config,
     load_send_config_fallback,
+    resolve_imported_archive_path,
 )
 from wechat_mcp.crypto.image_keys import derive_v2_image_keys
 from wechat_mcp.crypto.lldb_keys import find_wechat_pid
 from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
+from wechat_mcp.db.opus_audio import find_libopus
+from wechat_mcp.importers.forward_zip import ImportedArchiveReader
 from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.privacy import PrivacyPolicy
 from wechat_mcp.send import SendAdapterConfig, resolve_outbound_ledger_path
@@ -500,6 +504,8 @@ def _check_decrypted_snapshots(dec_dir: Path) -> Dict[str, Any]:
 
 def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
     pilk_avail = importlib.util.find_spec("pilk") is not None
+    libopus_path = find_libopus()
+    libopus_avail = bool(libopus_path)
     ocr = select_ocr_backend()
     stt = select_transcriber(
         model_path=cfg.whisper_model_path if cfg else None,
@@ -507,17 +513,20 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
     )
     details = {
         "pilk_available": pilk_avail,
+        "libopus_available": libopus_avail,
+        "libopus_path": redact_sensitive(libopus_path) if libopus_path else None,
         "ocr_backend": ocr.name,
         "ocr_available": ocr.available(),
         "stt_backend": stt.name,
         "stt_available": stt.available(),
     }
+    opus_label = "ready" if libopus_avail else "missing"
     if not pilk_avail and not ocr.available():
         return _make_check(
             "media_decoders",
             "Media Decoders",
             "warn",
-            "pilk and local OCR unavailable",
+            f"pilk and local OCR unavailable (libopus={opus_label})",
             hint="Install `wechat-mcp[media]` for SILK voice decode; Apple Vision OCR requires macOS /usr/bin/swift.",
             details=details,
         )
@@ -526,7 +535,7 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
             "media_decoders",
             "Media Decoders",
             "warn",
-            f"OCR={ocr.name}, pilk=missing (voice SILK->WAV disabled), STT={stt.name}",
+            f"OCR={ocr.name}, pilk=missing (voice SILK->WAV disabled), libopus={opus_label}, STT={stt.name}",
             hint="Upgrade via Homebrew (v0.2.1+ bundles pilk) or install `wechat-mcp[media]`.",
             details=details,
         )
@@ -534,8 +543,99 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
         "media_decoders",
         "Media Decoders",
         "ok",
-        f"pilk=ready, OCR={ocr.name}, STT={stt.name if stt.available() else 'unconfigured'}",
+        f"pilk=ready, libopus={opus_label}, OCR={ocr.name}, STT={stt.name if stt.available() else 'unconfigured'}",
         hint=None if stt.available() else stt.reason(),
+        details=details,
+    )
+
+
+def _check_imported_archive(
+    cfg: Optional[Config],
+    *,
+    json_cfg: Optional[Dict[str, Any]] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Check imported forward-ZIP SQLite presence and 0600 permissions strictly read-only."""
+    try:
+        if cfg is not None:
+            archive_path = resolve_imported_archive_path(cfg)
+        else:
+            raw_env = os.environ.get("WECHAT_IMPORTED_ARCHIVE_PATH")
+            raw_json = (json_cfg or {}).get("imported_archive_path")
+            if raw_env is not None and raw_env != "":
+                validated = _validate_imported_archive_path_str(
+                    raw_env, source="WECHAT_IMPORTED_ARCHIVE_PATH"
+                )
+                assert validated is not None
+                archive_path = validated
+            elif isinstance(raw_json, str) and raw_json.strip():
+                validated = _validate_imported_archive_path_str(
+                    raw_json, source="imported_archive_path"
+                )
+                assert validated is not None
+                archive_path = validated
+            else:
+                base_home = home or get_user_home()
+                raw_rt = os.environ.get("WECHAT_RUNTIME_DIR") or (
+                    json_cfg.get("runtime_dir") if isinstance((json_cfg or {}).get("runtime_dir"), str) else None
+                )
+                rt_dir = Path(raw_rt).expanduser() if raw_rt else (base_home / ".local/share/wechat-mcp/runtime")
+                archive_path = rt_dir / "imported" / "imported.sqlite"
+    except (WeChatConfigError, OSError, ValueError) as exc:
+        return _make_check(
+            "imported_archive",
+            "Imported ZIP Archive",
+            "warn",
+            redact_sensitive(str(exc)),
+            details={"exists": False, "valid": False},
+        )
+
+    if archive_path.is_symlink():
+        return _make_check(
+            "imported_archive",
+            "Imported ZIP Archive",
+            "warn",
+            "Imported archive path is a symlink (refused for security)",
+            hint="Use a regular owner-only file path for imported_archive_path.",
+            details={"exists": True, "is_symlink": True},
+        )
+
+    if not archive_path.is_file():
+        return _make_check(
+            "imported_archive",
+            "Imported ZIP Archive",
+            "info",
+            "No imported forward-ZIP archive initialized yet",
+            hint="Import exported WeChat ZIP chats with `wechat-mcp import-zip <zip_path>`.",
+            details={"exists": False},
+        )
+
+    try:
+        mode = archive_path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    perms_ok = (mode & 0o077) == 0
+    sessions = ImportedArchiveReader(archive_path).list_sessions()
+    details = {
+        "exists": True,
+        "permissions_ok": perms_ok,
+        "mode": oct(mode),
+        "sessions_count": len(sessions),
+    }
+    if not perms_ok:
+        return _make_check(
+            "imported_archive",
+            "Imported ZIP Archive",
+            "warn",
+            f"Imported archive exists ({len(sessions)} session(s)), but permissions {oct(mode)} are wider than 0600",
+            hint="Restrict permissions to 0600 (`chmod 600`) on your imported archive SQLite file.",
+            details=details,
+        )
+    return _make_check(
+        "imported_archive",
+        "Imported ZIP Archive",
+        "ok",
+        f"Imported archive ready (0600, {len(sessions)} session(s))",
         details=details,
     )
 
@@ -818,6 +918,7 @@ def _is_env_only_config_error(msg: str) -> bool:
             "ONEBOT_",
             "WECHAT_LIVE_SQLCIPHER",
             "WECHAT_EXCLUDED_",
+            "WECHAT_IMPORTED_ARCHIVE_PATH",
         )
     )
 
@@ -864,7 +965,18 @@ def run_doctor(
                     json_cfg = loaded
                     bad_fields = [
                         k
-                        for k in ("db_dir", "keys_file", "decrypted_dir", "decoded_image_dir", "runtime_dir", "wxid")
+                        for k in (
+                            "db_dir",
+                            "keys_file",
+                            "decrypted_dir",
+                            "decoded_image_dir",
+                            "media_export_dir",
+                            "audio_export_dir",
+                            "recall_archive_path",
+                            "imported_archive_path",
+                            "runtime_dir",
+                            "wxid",
+                        )
                         if k in json_cfg and json_cfg[k] is not None and not isinstance(json_cfg[k], str)
                     ]
                     if bad_fields:
@@ -988,6 +1100,7 @@ def run_doctor(
         _check_decrypted_snapshots(dec_dir),
         _check_media_decoders(cfg),
         _check_multimodal_index(dec_dir),
+        _check_imported_archive(cfg, json_cfg=json_cfg, home=home),
         _check_outbound_send(cfg),
         _check_external_key_sources(home),
         _check_privacy_policy(cfg),

@@ -8,7 +8,7 @@ description: Operate macOS WeChat 4.x local history, timelines, pre-meeting doss
 Local-first macOS WeChat (4.0 / 4.1 / 4.2) history intelligence, SQLCipher decryption, and MCP workflow guide.
 Install this skill via `npx skills add Popcornnnnnnnn/wechat-mcp`.
 
-> **Availability:** `doctor`, `demo`, `setup`, `info`, `keys` (including `--image-keys-only`, `--shadow-bootstrap`, `--passphrase-hex`, `--discover-external`, and `--import` / `--import-path`), `sync`, `timeline`, `mcp` (`31` core `wechat_core_*` / `41` total tools including `wechat_core_timeline`), `api`, `serve`, `dossier`, `favorites`, `index`, `find`, `recall`, `excluded_*` / `WECHAT_EXCLUDED_*` privacy hide-lists, and `live_sqlcipher_enabled` (`WECHAT_LIVE_SQLCIPHER`) are **active now**. Upcoming W2 / **v0.4.0** additions (`import-zip`, `report`, `export`, `wechat_core_import_zip`, `wechat_core_imported_search`) remain un-wired until W2 merges.
+> **Availability:** `doctor`, `demo`, `setup`, `info`, `keys` (including `--image-keys-only`, `--shadow-bootstrap`, `--passphrase-file` / `--passphrase-hex`, `--discover-external`, and `--import` / `--import-path`), `sync`, `timeline`, `import-zip`, `report` (`daily`, `favorites`, `portrait`, `style`), `export` (`obsidian`, `html`, `csv`, `jsonl`), `mcp` (`33` core `wechat_core_*` / `43` total tools including `wechat_core_timeline`, `wechat_core_import_zip`, and `wechat_core_imported_search`), `api`, `serve`, `dossier`, `favorites`, `index`, `find`, `recall`, `excluded_*` / `WECHAT_EXCLUDED_*` privacy hide-lists, `imported_archive_path` (`WECHAT_IMPORTED_ARCHIVE_PATH`), `OPUS_RAW_V1` (`libopus`) voice decode, and `live_sqlcipher_enabled` (`WECHAT_LIVE_SQLCIPHER`) are **active now**.
 
 ## 1. Cold-Start Verification (Active CLI)
 
@@ -19,7 +19,7 @@ wechat-mcp doctor --json
 wechat-mcp doctor --strict
 ```
 
-`doctor` checks macOS Full Disk Access, SIP/LLDB readiness, `keys.json` permissions (`0600`), decrypted snapshots, media decoders (`pilk`, Apple Vision OCR, Whisper/STT), outbound send guardrails, external BYOK key source presence, active privacy rule counts, and `SKILL.md` availability.
+`doctor` checks macOS Full Disk Access, SIP/LLDB readiness, `keys.json` permissions (`0600`), decrypted snapshots, media decoders (`pilk`, `libopus`, Apple Vision OCR, Whisper/STT), imported ZIP archive permissions (`0600`), outbound send guardrails, external BYOK key source presence, active privacy rule counts, and `SKILL.md` availability.
 
 For a zero-risk, isolated synthetic workspace (no Full Disk Access, SIP changes, or personal data required):
 
@@ -70,19 +70,15 @@ wechat-mcp sync --refresh   # also triggers Moments refresh when needed
 | **Favorites** | `wechat-mcp favorites -q "roadmap" --tag work` | Query parsed `favorite.db` entries with CDN/auth query tokens stripped |
 | **Unified Find** | `wechat-mcp find "invoice"` | Search across chats, Favorites, Apple Vision OCR (`index --images`), and voice STT (`index --voice`) |
 | **Live SQLCipher** | `wechat_mcp.db.live_sqlcipher.LiveSQLCipherPool` (`live_sqlcipher_enabled`) | Staged read-only snapshot queries over live shards (`SELECT`/`WITH` only) |
-
-### Upcoming (W2 / v0.4.0 — Not Yet Wired)
-
-| Workflow | Upcoming CLI / MCP Entrypoints | Status |
-|---|---|---|
-| **ZIP Import** | `wechat-mcp import-zip ./export.zip`, `wechat_core_import_zip`, `wechat_core_imported_search` | Upcoming in W2 / v0.4.0 |
-| **Report & Export** | `wechat-mcp report --redact`, `wechat-mcp export` | Upcoming in W2 / v0.4.0 |
+| **ZIP Import** | `wechat-mcp import-zip ./export.zip --json` / `wechat_core_import_zip` & `wechat_core_imported_search` | Safe, zero-SIP import and FTS5 search of WeChat 4.1.13+ merge-forward ZIP transcripts & attachments |
+| **Interactive Reports** | `wechat-mcp report daily\|favorites\|portrait\|style --redact -o report.html` | Zero-dependency interactive HTML / JSON reports with `PrivacyPolicy`, `--redact`, and `EvidenceValidator` |
+| **Private Exporters** | `wechat-mcp export obsidian\|html\|csv\|jsonl --redact -o out` | Private (`0600`/`0700`) Obsidian Markdown, offline chat-bubble HTML, formula-safe CSV, and JSONL exports |
 
 See [references/workflows.md](references/workflows.md) for Python library snippets, full flag combinations, cursor pagination, MCP client setup, and troubleshooting.
 
 ## 4. Privacy Hide-List & `--redact`
 
-`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `wechat-mcp dossier`, `doctor`, and MCP tools/resources/prompts (`wechat_core_timeline`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_group_members`, `wechat_core_recalls`, `wechat_core_moments*`, `wechat_core_events`, `wechat_core_media_*`, `wechat-core://dossier/{contact}`, `pre_meeting_brief`, `group_digest`, and count-only `wechat_core_health`):
+`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `wechat-mcp dossier`, `wechat-mcp report`, `wechat-mcp export`, `doctor`, and MCP tools/resources/prompts (`wechat_core_timeline`, `wechat_core_imported_search`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_group_members`, `wechat_core_recalls`, `wechat_core_moments*`, `wechat_core_events`, `wechat_core_media_*`, `wechat-core://dossier/{contact}`, `pre_meeting_brief`, `group_digest`, and count-only `wechat_core_health`):
 
 - **Hide-list inputs** (`config.json` and env vars):
   - Config keys: `excluded_contacts`, `excluded_groups`, `excluded_tags`

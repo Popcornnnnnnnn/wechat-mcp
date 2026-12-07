@@ -20,6 +20,7 @@
   "max_watches": 50,
   "recall_interval_seconds": 3,
   "recall_archive_path": "~/.local/share/wechat-mcp/recall-archive.sqlite",
+  "imported_archive_path": null,
   "summary_base_url": "https://api.openai.com/v1",
   "summary_api_key": null,
   "summary_model": "gpt-4o-mini",

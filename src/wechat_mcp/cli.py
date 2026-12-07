@@ -36,6 +36,7 @@ from wechat_mcp.config import (
     discover_accounts,
     load_config,
     load_send_config_fallback,
+    resolve_imported_archive_path,
 )
 from wechat_mcp.crypto.decrypt import decrypt_database
 from wechat_mcp.crypto.sync import SyncManager
@@ -625,7 +626,7 @@ def decrypt(db_path: str, output_path: str, key: str) -> None:
 @click.option("--port", type=int, default=None, help="Port to bind for SSE transport")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
-@click.option("--core-only", is_flag=True, default=False, help="Expose only the 31 wechat_core_* tools (omit 10 legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Expose only the 33 wechat_core_* tools (omit 10 legacy aliases)")
 @click.option("--demo", is_flag=True, default=False, help="Run against an isolated synthetic demo dataset (no SIP or real WeChat data required)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional directory for the demo sandbox")
 @click.pass_context
@@ -640,7 +641,7 @@ def mcp(
     demo: bool,
     demo_dir: str | None,
 ) -> None:
-    """Run the FastMCP server exposing 41 tools (or 31 with --core-only)."""
+    """Run the FastMCP server exposing 43 tools (or 33 with --core-only)."""
     from wechat_mcp.db.reader import HistoryReader
     from wechat_mcp.mcp import create_mcp_server
 
@@ -1807,7 +1808,7 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 )
 @click.option("--demo", is_flag=True, default=False, help="Configure the isolated synthetic demo server (`--demo`)")
 @click.option("--demo-dir", type=click.Path(), default=None, help="Optional custom demo directory when --demo is set")
-@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (31 core tools without legacy aliases)")
+@click.option("--core-only", is_flag=True, default=False, help="Pass --core-only (33 core tools without legacy aliases)")
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
@@ -1902,6 +1903,1133 @@ def setup_cmd(
     click.echo("  wechat-mcp setup --client claude-desktop --write")
     click.echo("  wechat-mcp setup --client claude-desktop --demo --write")
     click.echo("  wechat-mcp setup --client codex --print")
+
+
+# ---------------------------------------------------------------------------
+# W2: Forward-ZIP importer, interactive reports, and private exporters
+# ---------------------------------------------------------------------------
+
+
+def _build_cli_meta_map(reader: Any, tl: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Collect session metadata keyed by username and Msg_<md5> table."""
+    from wechat_mcp.db.shards import md5_table
+    from wechat_mcp.db.timeline import load_contact_tags
+
+    all_sessions = list(tl._collect_session_metadata())
+    meta_map: dict[str, dict[str, Any]] = {}
+    for sess in all_sessions:
+        uname = str(sess.get("username") or "").strip()
+        if not uname:
+            continue
+        meta_map[uname] = sess
+        if not uname.startswith("Msg_"):
+            meta_map.setdefault(md5_table(uname), sess)
+
+    sender = getattr(reader, "sender", None)
+    contact_cache = dict(getattr(sender, "_contact_cache", {}) or {}) if sender is not None else {}
+    contact_db = getattr(reader, "contact_db", None)
+    tags_by_user = load_contact_tags(contact_db if isinstance(contact_db, Path) else None)
+    for uname, info in contact_cache.items():
+        if not uname or uname in meta_map:
+            continue
+        remark = str(info.get("remark") or "")
+        nick = str(info.get("nick_name") or "")
+        alias = str(info.get("alias") or "")
+        entry = {
+            "username": uname,
+            "display_name": remark or nick or alias or uname,
+            "remark": remark,
+            "nick_name": nick,
+            "alias": alias,
+            "tags": tags_by_user.get(uname, []),
+            "is_group": uname.lower().endswith(("@chatroom", "@im.chatroom")),
+        }
+        meta_map[uname] = entry
+        if not uname.startswith("Msg_"):
+            meta_map.setdefault(md5_table(uname), entry)
+    return all_sessions, meta_map
+
+
+def _resolve_cli_session_target(
+    reader: Any,
+    tl: Any,
+    session_arg: Optional[str],
+    policy: Any,
+    include_hidden: bool,
+) -> tuple[Optional[str], Optional[str], Optional[bool], dict[str, dict[str, Any]]]:
+    """Resolve an optional --session argument and fail closed if excluded by PrivacyPolicy."""
+    all_sessions, meta_map = _build_cli_meta_map(reader, tl)
+    if session_arg is None or not str(session_arg).strip():
+        return None, None, None, meta_map
+
+    target = str(session_arg).strip()
+    target_cf = target.casefold()
+    matched_entries: list[dict[str, Any]] = []
+    if target in meta_map:
+        matched_entries.append(meta_map[target])
+    else:
+        seen: set[str] = set()
+        for entry in list(all_sessions) + list(meta_map.values()):
+            uname = str(entry.get("username") or "").strip()
+            if not uname or uname in seen:
+                continue
+            if any(
+                str(entry.get(k) or "").strip().casefold() == target_cf
+                for k in ("username", "display_name", "remark", "nick_name", "alias")
+            ):
+                seen.add(uname)
+                matched_entries.append(entry)
+
+    if not include_hidden and not policy.is_empty:
+        for entry in matched_entries:
+            if policy.is_excluded(
+                str(entry.get("username") or ""),
+                display_name=str(entry.get("display_name") or ""),
+                remark=str(entry.get("remark") or ""),
+                tags=entry.get("tags"),
+                nick_name=str(entry.get("nick_name") or ""),
+                alias=str(entry.get("alias") or ""),
+                is_group=entry.get("is_group") if isinstance(entry.get("is_group"), bool) else None,
+            ):
+                raise click.ClickException(
+                    "Session is excluded by privacy policy (pass --include-hidden to override)."
+                )
+        if not matched_entries:
+            if policy.is_excluded(target, display_name=target, is_group=False) or policy.is_excluded(
+                target, display_name=target, is_group=True
+            ):
+                raise click.ClickException(
+                    "Session is excluded by privacy policy (pass --include-hidden to override)."
+                )
+
+    if matched_entries:
+        chosen = matched_entries[0]
+        uname = str(chosen.get("username") or target)
+        disp = str(chosen.get("display_name") or uname)
+        is_grp = bool(chosen.get("is_group")) or uname.lower().endswith(("@chatroom", "@im.chatroom"))
+        return uname, disp, is_grp, meta_map
+
+    is_grp = target.lower().endswith(("@chatroom", "@im.chatroom"))
+    return target, target, is_grp, meta_map
+
+
+def _fetch_cli_messages(
+    ctx: click.Context,
+    *,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since_ts: Optional[int],
+    until_ts: Optional[int],
+    limit: int,
+    redact: bool,
+    include_hidden: bool,
+) -> tuple[Optional[Config], Path, list[dict[str, Any]], dict[str, Any], Any, dict[str, dict[str, Any]]]:
+    """Load DB context, enforce PrivacyPolicy, and fetch bounded messages cleanly."""
+    import sqlite3
+    import time
+
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+    if days < 0:
+        raise click.ClickException("Invalid --days: must be >= 0.")
+
+    eff_limit = min(int(limit), 5000)
+    eff_since = since_ts if since_ts is not None else (int(time.time()) - days * 86400 if days > 0 else 0)
+    order = "asc" if (eff_since > 0 or until_ts is not None) else "desc"
+
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    privacy_bypassed = bool(include_hidden and not policy.is_empty)
+
+    try:
+        tl = TimelineReader(reader, privacy_policy=policy)
+        target_uname, target_display, target_is_group, meta_map = _resolve_cli_session_target(
+            reader, tl, session, policy, include_hidden
+        )
+
+        collected: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        excluded_count = 0
+        has_more = False
+        while len(collected) < eff_limit:
+            batch_limit = min(1000, eff_limit - len(collected))
+            res = tl.query_timeline(
+                since=max(0, eff_since),
+                until=until_ts,
+                limit=batch_limit,
+                cursor=cursor,
+                order=order,
+                redact=redact,
+                include_hidden=include_hidden,
+                session=target_uname,
+            )
+            batch = list(res.get("messages") or [])
+            res_meta = res.get("meta") or {}
+            excluded_count = int(res_meta.get("excluded_count") or excluded_count)
+            collected.extend(batch)
+            has_more = bool(res.get("has_more"))
+            cursor = res.get("next_cursor")
+            if not has_more or not cursor or not batch:
+                break
+    except click.ClickException:
+        raise
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if order == "desc":
+        collected.reverse()
+
+    if not include_hidden and not policy.is_empty:
+        collected = policy.filter_messages(collected, session_meta_map=meta_map)
+
+    self_wxid = (cfg.wxid if cfg else "").strip()
+    if self_wxid:
+        for msg in collected:
+            if msg.get("is_sender") is None and msg.get("sender_wxid"):
+                msg["is_sender"] = str(msg["sender_wxid"]).strip() == self_wxid
+
+    meta: dict[str, Any] = {
+        "excluded_count": 0 if include_hidden else excluded_count,
+        "redacted": bool(redact),
+        "since": max(0, eff_since),
+        "until": until_ts,
+        "limit": eff_limit,
+        "truncated": bool(has_more),
+        "session": target_uname,
+        "session_display_name": target_display,
+        "is_group": target_is_group,
+    }
+    if privacy_bypassed:
+        meta["privacy_bypassed"] = True
+    return cfg, data_dir, collected, meta, policy, meta_map
+
+
+def _write_private_text(output_path: Path, text: str) -> Path:
+    """Atomically write a private 0600 text artifact, failing closed on symlink/OS errors."""
+    try:
+        with private_output(output_path, "w", owner=invoking_user_owner()) as fh:
+            fh.write(text)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Failed writing output '{output_path}': {exc}") from exc
+    return output_path
+
+
+def _emit_report_output(
+    *,
+    as_json: bool,
+    output: Optional[str],
+    payload: dict[str, Any],
+    html_or_text: str,
+    meta: dict[str, Any],
+) -> None:
+    """Write report output safely to --output or stdout, honoring --json and privacy warnings."""
+    out_path = Path(output).expanduser() if output else None
+    if out_path is not None:
+        if as_json and out_path.suffix.lower() == ".json":
+            _write_private_text(out_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            _write_private_text(out_path, html_or_text)
+        payload = {**payload, "output_path": str(out_path)}
+
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if meta.get("privacy_bypassed"):
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this report.",
+            fg="yellow",
+            err=True,
+        )
+    if out_path is not None:
+        click.echo(f"Report written -> {out_path}")
+    else:
+        click.echo(html_or_text)
+
+
+def _validate_claims_arg(
+    claims_file: Optional[str],
+    messages: list[dict[str, Any]],
+    *,
+    self_wxid: str,
+    validate_evidence: bool,
+    fallback_citations: list[dict[str, Any]] | None = None,
+) -> Optional[dict[str, Any]]:
+    """Run deterministic EvidenceValidator against visible filtered messages."""
+    from wechat_mcp.reports.evidence import EvidenceValidator
+
+    validator = EvidenceValidator(messages, self_wxid=self_wxid or None)
+    if claims_file:
+        cf_path = Path(claims_file).expanduser()
+        try:
+            with open_private_input(cf_path, mode="r") as fh:
+                raw_obj = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise click.ClickException(f"Failed reading claims file '{cf_path}': {exc}") from exc
+
+        if isinstance(raw_obj, list):
+            raw_claims = raw_obj
+        elif isinstance(raw_obj, dict) and isinstance(raw_obj.get("claims"), list):
+            raw_claims = raw_obj["claims"]
+        else:
+            raise click.ClickException(
+                "Invalid claims file: expected a JSON array of claims or an object with 'claims'."
+            )
+        val_res = validator.validate_claims(raw_claims)
+        if validate_evidence and not val_res["valid"]:
+            bad_cnt = len(val_res["rejected_claims"]) + len(val_res["rejected_citations"])
+            raise click.ClickException(
+                f"Evidence validation failed ({bad_cnt} rejected claim/citation check(s))."
+            )
+        return val_res
+
+    if validate_evidence:
+        synthetic_claims = [
+            {"claim": f"Excerpt {idx + 1}", "citations": [cit]}
+            for idx, cit in enumerate(fallback_citations or [])
+        ]
+        val_res = validator.validate_claims(synthetic_claims)
+        if not val_res["valid"]:
+            raise click.ClickException("Internal report citation evidence validation failed.")
+        return val_res
+
+    return None
+
+
+@main.command("import-zip")
+@click.argument("zip_path", type=click.Path(dir_okay=False))
+@click.option("--archive-db", type=click.Path(dir_okay=False), default=None, help="Target imported SQLite archive path")
+@click.option("--media-dir", type=click.Path(file_okay=False), default=None, help="Private directory for extracted ZIP attachments")
+@click.option("--session-name", default=None, help="Override inferred conversation session title")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def import_zip_cmd(
+    ctx: click.Context,
+    zip_path: str,
+    archive_db: Optional[str],
+    media_dir: Optional[str],
+    session_name: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Import a WeChat 4.1.13+ merge-forward ZIP transcript and attachments safely into SQLite."""
+    from wechat_mcp.importers.forward_zip import ZipImportError, import_forward_zip
+
+    config_file = _resolve_config_path(ctx, config)
+    cfg, _ = _load_cli_config_strict(config_file, allow_snapshot_fallback=True)
+    try:
+        target_db = (
+            Path(archive_db).expanduser()
+            if archive_db
+            else resolve_imported_archive_path(cfg)
+        )
+    except WeChatConfigError as exc:
+        raise click.ClickException(str(exc)) from exc
+    target_media = (
+        Path(media_dir).expanduser()
+        if media_dir
+        else (target_db.parent / "media")
+    )
+
+    try:
+        res = import_forward_zip(
+            Path(zip_path).expanduser(),
+            target_db,
+            media_dir=target_media,
+            session_label=session_name,
+        )
+    except (ZipImportError, OSError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    payload = {"schema": "wechat.core.v1", **res}
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    click.echo(
+        f"Imported {res['imported']} message(s) "
+        f"(deduplicated={res['deduplicated']}, attachments={res['attachments_extracted']}) "
+        f"across {len(res['sessions'])} session(s) -> {res['archive_db_path']}"
+    )
+
+
+@main.group("report")
+def report_group() -> None:
+    """Generate zero-dependency interactive HTML or JSON reports with PrivacyPolicy enforcement."""
+
+
+@report_group.command("daily")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--session", default=None, help="Restrict digest to a single session/contact")
+@click.option("--days", type=int, default=7, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--limit", type=int, default=500, show_default=True, help="Max messages to include (1-5000)")
+@click.option("--output", "-o", type=click.Path(dir_okay=False), default=None, help="Write report atomically (0600)")
+@click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed sessions (CLI-only)")
+@click.option("--claims-file", type=click.Path(dir_okay=False), default=None, help="Optional JSON claims file to verify")
+@click.option("--validate-evidence", is_flag=True, default=False, help="Fail closed if any cited claim fails EvidenceValidator")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def report_daily_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    limit: int,
+    output: Optional[str],
+    redact: bool,
+    include_hidden: bool,
+    claims_file: Optional[str],
+    validate_evidence: bool,
+    as_json: bool,
+) -> None:
+    """Build an offline interactive daily digest HTML or JSON report."""
+    import time
+
+    from wechat_mcp.reports.html_reports import _fmt_ts_utc, _parse_ts, _safe_dt_utc, render_daily_digest_html
+
+    cfg, _, messages, meta, _, _ = _fetch_cli_messages(
+        ctx,
+        db_dir=db_dir,
+        config=config,
+        session=session,
+        days=days,
+        since_ts=None,
+        until_ts=None,
+        limit=limit,
+        redact=redact,
+        include_hidden=include_hidden,
+    )
+
+    hourly_counts = [0] * 24
+    by_sess: dict[str, list[dict[str, Any]]] = {}
+    open_loops: list[dict[str, Any]] = []
+    auto_citations: list[dict[str, Any]] = []
+
+    for msg in messages:
+        ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
+        dt = _safe_dt_utc(ts)
+        if dt is not None:
+            hourly_counts[dt.hour] += 1
+        sess_id = str(msg.get("session") or "unknown")
+        by_sess.setdefault(sess_id, []).append(msg)
+
+    session_cards: list[dict[str, Any]] = []
+    for sess_id, sess_msgs in sorted(
+        by_sess.items(),
+        key=lambda kv: (len(kv[1]), int(kv[1][-1].get("create_time") or 0)),
+        reverse=True,
+    ):
+        disp = str(sess_msgs[-1].get("session_display_name") or sess_id)
+        is_grp = bool(sess_msgs[-1].get("is_group")) or sess_id.lower().endswith(("@chatroom", "@im.chatroom"))
+        text_items = [
+            m for m in sess_msgs
+            if int(m.get("type") or 1) == 1 and str(m.get("content") or "").strip()
+        ]
+        citations: list[dict[str, Any]] = []
+        for m in text_items[-3:]:
+            lid = m.get("local_id")
+            sid = m.get("server_id")
+            mid = f"{sess_id}:{lid}" if lid is not None else str(sid or "")
+            cit = {
+                "msg_id": mid,
+                "session": sess_id,
+                "speaker": str(m.get("sender") or m.get("sender_wxid") or disp),
+                "quote": str(m.get("content") or "").strip()[:280],
+                "create_time": int(m.get("create_time") or 0),
+                "time": str(m.get("time") or _fmt_ts_utc(int(m.get("create_time") or 0))),
+            }
+            if cit["quote"] and cit["msg_id"]:
+                citations.append(cit)
+                auto_citations.append(cit)
+
+        for idx, m in enumerate(text_items):
+            body = str(m.get("content") or "").strip()
+            if ("?" in body or "？" in body) and idx == len(text_items) - 1 and len(open_loops) < 15:
+                lid = m.get("local_id")
+                mid = f"{sess_id}:{lid}" if lid is not None else str(m.get("server_id") or "")
+                open_loops.append(
+                    {
+                        "chat_name": disp,
+                        "session": sess_id,
+                        "is_group": is_grp,
+                        "speaker": str(m.get("sender") or m.get("sender_wxid") or disp),
+                        "kind": "unanswered_question",
+                        "text": body[:240],
+                        "msg_id": mid,
+                        "create_time": int(m.get("create_time") or 0),
+                        "time": str(m.get("time") or ""),
+                    }
+                )
+
+        latest_preview = citations[-1]["quote"][:140] if citations else f"{len(sess_msgs)} message(s)"
+        session_cards.append(
+            {
+                "username": sess_id,
+                "display_name": disp,
+                "is_group": is_grp,
+                "message_count": len(sess_msgs),
+                "summary": latest_preview,
+                "highlights": [c["quote"][:160] for c in citations],
+                "citations": citations,
+            }
+        )
+
+    self_wxid = (cfg.wxid if cfg else "").strip()
+    val_res = _validate_claims_arg(
+        claims_file,
+        messages,
+        self_wxid=self_wxid,
+        validate_evidence=validate_evidence,
+        fallback_citations=auto_citations,
+    )
+    if val_res is not None:
+        meta["evidence_validation"] = {
+            "valid": val_res["valid"],
+            "pass_rate": val_res["pass_rate"],
+            "verified_count": len(val_res["verified_claims"]),
+            "rejected_count": len(val_res["rejected_claims"]),
+        }
+
+    now = int(time.time())
+    digest_data: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        "title": f"WeChat Daily Digest ({meta['session_display_name']})" if meta.get("session") else "WeChat Daily Digest",
+        "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
+        "generated_at": now,
+        "summary": (
+            f"{len(messages)} message(s) across {len(session_cards)} active chat(s)"
+            + (f" over the last {days} day(s)." if days > 0 else ".")
+        ),
+        "hourly_counts": hourly_counts,
+        "open_loops": open_loops,
+        "sessions": session_cards,
+        "claims": val_res["verified_claims"] if (val_res is not None and claims_file) else [],
+        "stats": {
+            "total_messages": len(messages),
+            "active_chats": len(session_cards),
+            "unreplied_count": len(open_loops),
+        },
+        "meta": meta,
+    }
+    if val_res is not None and claims_file:
+        digest_data["evidence_validation"] = val_res
+
+    html_doc = render_daily_digest_html(digest_data)
+    _emit_report_output(
+        as_json=as_json,
+        output=output,
+        payload=digest_data,
+        html_or_text=html_doc,
+        meta=meta,
+    )
+
+
+@report_group.command("favorites")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--session", default=None, help="Filter favorites by chat or sender session")
+@click.option("--days", type=int, default=0, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--query", "-q", default="", help="Optional keyword query over Favorites")
+@click.option("--type", "fav_type", default=None, help="Filter by favorite type (link, file, note, ...)")
+@click.option("--tag", default=None, help="Filter by favorite tag")
+@click.option("--limit", type=int, default=200, show_default=True, help="Max items to include (1-2000)")
+@click.option("--output", "-o", type=click.Path(dir_okay=False), default=None, help="Write report atomically (0600)")
+@click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed contacts/chats (CLI-only)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def report_favorites_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    query: str,
+    fav_type: Optional[str],
+    tag: Optional[str],
+    limit: int,
+    output: Optional[str],
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Build an offline interactive Favorites HTML or JSON report."""
+    import time
+
+    from wechat_mcp.db.favorites import FavoritesReader
+    from wechat_mcp.db.timeline import TimelineReader
+    from wechat_mcp.privacy import PrivacyPolicy, redact_message, redact_text
+    from wechat_mcp.reports.html_reports import render_favorites_html
+
+    if limit < 1:
+        raise click.ClickException("Invalid --limit: must be >= 1.")
+    if days < 0:
+        raise click.ClickException("Invalid --days: must be >= 0.")
+
+    eff_limit = min(int(limit), 2000)
+    cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
+    cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    policy = PrivacyPolicy.from_env_and_config(cfg)
+    privacy_bypassed = bool(include_hidden and not policy.is_empty)
+
+    try:
+        tl = TimelineReader(reader, privacy_policy=policy)
+        target_uname, _, _, meta_map = _resolve_cli_session_target(
+            reader, tl, session, policy, include_hidden
+        )
+        fav_reader = FavoritesReader(data_dir, reader=reader)
+        available = fav_reader.available()
+
+        kept: list[dict[str, Any]] = []
+        if available:
+            scan_offset = 0
+            batch_size = min(500, max(eff_limit * 2, 100))
+            for _ in range(25):
+                if query.strip():
+                    batch_res = fav_reader.search_favorites(
+                        query, limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                    )
+                else:
+                    batch_res = fav_reader.list_favorites(
+                        limit=batch_size, offset=scan_offset, type_filter=fav_type, tag=tag
+                    )
+                rows = list(batch_res.get("favorites") or [])
+                if not rows:
+                    break
+                for fav in rows:
+                    if not include_hidden and not policy.is_empty:
+                        chat_id = str(fav.get("chat") or "")
+                        from_user = str(fav.get("from_user") or "")
+                        chat_meta = meta_map.get(chat_id) or {}
+                        from_meta = meta_map.get(from_user) or {}
+                        if chat_id and policy.is_excluded(
+                            chat_id,
+                            display_name=str(fav.get("chat_name") or chat_meta.get("display_name") or ""),
+                            remark=str(chat_meta.get("remark") or ""),
+                            tags=chat_meta.get("tags"),
+                            nick_name=str(chat_meta.get("nick_name") or ""),
+                            alias=str(chat_meta.get("alias") or ""),
+                            is_group=chat_meta.get("is_group") if isinstance(chat_meta.get("is_group"), bool) else None,
+                        ):
+                            continue
+                        if from_user and policy.is_excluded(
+                            from_user,
+                            display_name=str(fav.get("from_name") or from_meta.get("display_name") or ""),
+                            remark=str(from_meta.get("remark") or ""),
+                            tags=from_meta.get("tags"),
+                            nick_name=str(from_meta.get("nick_name") or ""),
+                            alias=str(from_meta.get("alias") or ""),
+                            is_group=False,
+                        ):
+                            continue
+                        if not from_user and fav.get("from_name"):
+                            if policy.is_excluded(
+                                "", display_name=str(fav.get("from_name") or ""), is_group=False
+                            ):
+                                continue
+                    if target_uname and target_uname not in (
+                        str(fav.get("chat") or ""),
+                        str(fav.get("from_user") or ""),
+                    ):
+                        continue
+                    item_ts = int(fav.get("update_time") or fav.get("create_time") or 0)
+                    if cutoff_ts > 0 and item_ts > 0 and item_ts < cutoff_ts:
+                        continue
+                    clean_fav = dict(fav)
+                    if redact:
+                        clean_fav, _ = redact_message(clean_fav)
+                        for fld in ("from_name", "chat_name", "source"):
+                            if isinstance(clean_fav.get(fld), str) and clean_fav[fld]:
+                                clean_fav[fld] = redact_text(clean_fav[fld])[0]
+                    kept.append(clean_fav)
+                    if len(kept) >= eff_limit:
+                        break
+                if len(kept) >= eff_limit or len(rows) < batch_size:
+                    break
+                scan_offset += len(rows)
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    meta: dict[str, Any] = {
+        "available": available,
+        "redacted": bool(redact),
+        "days": days,
+        "limit": eff_limit,
+        "session": target_uname,
+    }
+    if privacy_bypassed:
+        meta["privacy_bypassed"] = True
+
+    payload = {
+        "schema": "wechat.core.v1",
+        "available": available,
+        "favorites": kept,
+        "total": len(kept),
+        "meta": meta,
+    }
+    html_doc = render_favorites_html(kept, title="WeChat Favorites")
+    _emit_report_output(
+        as_json=as_json,
+        output=output,
+        payload=payload,
+        html_or_text=html_doc,
+        meta=meta,
+    )
+
+
+@report_group.command("portrait")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--session", required=True, help="Target contact username or display name")
+@click.option("--days", type=int, default=90, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--limit", type=int, default=1000, show_default=True, help="Max messages to analyze (1-5000)")
+@click.option("--output", "-o", type=click.Path(dir_okay=False), default=None, help="Write report atomically (0600)")
+@click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed contact (CLI-only)")
+@click.option("--claims-file", type=click.Path(dir_okay=False), default=None, help="Optional JSON claims file to verify")
+@click.option("--validate-evidence", is_flag=True, default=False, help="Fail closed if any cited claim/excerpt fails EvidenceValidator")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def report_portrait_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: str,
+    days: int,
+    limit: int,
+    output: Optional[str],
+    redact: bool,
+    include_hidden: bool,
+    claims_file: Optional[str],
+    validate_evidence: bool,
+    as_json: bool,
+) -> None:
+    """Build an offline 1:1 behavioral portrait HTML or JSON report for a contact."""
+    from wechat_mcp.reports.html_reports import compute_portrait_metrics, render_portrait_html
+
+    cfg, _, messages, meta, _, _ = _fetch_cli_messages(
+        ctx,
+        db_dir=db_dir,
+        config=config,
+        session=session,
+        days=days,
+        since_ts=None,
+        until_ts=None,
+        limit=limit,
+        redact=redact,
+        include_hidden=include_hidden,
+    )
+    contact_label = str(meta.get("session_display_name") or meta.get("session") or session)
+    metrics = compute_portrait_metrics(contact_label, messages, self_label="Me")
+
+    self_wxid = (cfg.wxid if cfg else "").strip()
+    val_res = _validate_claims_arg(
+        claims_file,
+        messages,
+        self_wxid=self_wxid,
+        validate_evidence=validate_evidence,
+        fallback_citations=metrics.get("excerpts") or [],
+    )
+    if val_res is not None:
+        meta["evidence_validation"] = {
+            "valid": val_res["valid"],
+            "pass_rate": val_res["pass_rate"],
+            "verified_count": len(val_res["verified_claims"]),
+            "rejected_count": len(val_res["rejected_claims"]),
+        }
+
+    payload: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        **metrics,
+        "meta": meta,
+    }
+    if val_res is not None and claims_file:
+        payload["evidence_validation"] = val_res
+
+    html_doc = render_portrait_html(contact_label, messages, self_label="Me")
+    _emit_report_output(
+        as_json=as_json,
+        output=output,
+        payload=payload,
+        html_or_text=html_doc,
+        meta=meta,
+    )
+
+
+@report_group.command("style")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--session", default=None, help="Restrict style distillation to a single session")
+@click.option("--days", type=int, default=90, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--limit", type=int, default=1000, show_default=True, help="Max messages to analyze (1-5000)")
+@click.option("--owner", "owner_aliases", multiple=True, help="Explicit owner speaker alias/wxid (repeatable)")
+@click.option("--max-exemplars", type=int, default=8, show_default=True, help="Max few-shot style exemplars (1-20)")
+@click.option("--output", "-o", type=click.Path(dir_okay=False), default=None, help="Write style profile atomically (0600)")
+@click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed sessions (CLI-only)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def report_style_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    limit: int,
+    owner_aliases: tuple[str, ...],
+    max_exemplars: int,
+    output: Optional[str],
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Distill deterministic messaging cadence, length stats, and few-shot style exemplars."""
+    from wechat_mcp.reports.html_reports import extract_style_profile
+
+    cfg, _, messages, meta, _, _ = _fetch_cli_messages(
+        ctx,
+        db_dir=db_dir,
+        config=config,
+        session=session,
+        days=days,
+        since_ts=None,
+        until_ts=None,
+        limit=limit,
+        redact=redact,
+        include_hidden=include_hidden,
+    )
+    aliases = list(owner_aliases)
+    if (
+        not aliases
+        and cfg
+        and cfg.wxid
+        and any(str(m.get("sender_wxid") or "").strip() == cfg.wxid for m in messages)
+    ):
+        aliases.append(cfg.wxid)
+
+    profile = extract_style_profile(
+        messages,
+        owner_aliases=aliases or None,
+        max_exemplars=max_exemplars,
+        redact_pii=True,
+    )
+    payload: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        **profile,
+        "meta": meta,
+    }
+    text_summary = json.dumps(payload, ensure_ascii=False, indent=2)
+    if not as_json:
+        sp = profile["style_prompt"]
+        lines = [
+            f"Style Profile ({profile['message_count']} message(s))",
+            f"Summary: {sp['summary']}",
+            f"Traits: {', '.join(sp['tone_traits']) or 'none'}",
+        ]
+        for guide in sp.get("guidelines") or []:
+            lines.append(f"- {guide}")
+        if sp.get("exemplars"):
+            lines.append("Exemplars:")
+            for ex in sp["exemplars"]:
+                lines.append(f"  > {ex}")
+        text_summary = "\n".join(lines) + "\n"
+        if output and Path(output).suffix.lower() == ".json":
+            text_summary = json.dumps(payload, ensure_ascii=False, indent=2)
+
+    _emit_report_output(
+        as_json=as_json,
+        output=output,
+        payload=payload,
+        html_or_text=text_summary,
+        meta=meta,
+    )
+
+
+@main.group("export")
+def export_group() -> None:
+    """Export PrivacyPolicy-filtered chats privately (0600/0700) to Obsidian, HTML, CSV, or JSONL."""
+
+
+@export_group.command("obsidian")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--session", default=None, help="Export a single session (default: all visible sessions)")
+@click.option("--days", type=int, default=0, show_default=True, help="Lookback window in days (0 = all)")
+@click.option("--since", default=None, help="Start timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--until", default=None, help="End timestamp (Unix epoch seconds or ISO-8601)")
+@click.option("--limit", type=int, default=1000, show_default=True, help="Max messages to export (1-5000)")
+@click.option("--output", "-o", type=click.Path(file_okay=False), required=True, help="Target Obsidian vault folder (0700)")
+@click.option("--tags", "tags_opt", multiple=True, help="Frontmatter tags (repeatable)")
+@click.option("--copy-media", is_flag=True, default=False, help="Copy local media attachments into attachments/")
+@click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets")
+@click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed sessions (CLI-only)")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def export_obsidian_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    tags_opt: tuple[str, ...],
+    copy_media: bool,
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Export conversations to private Obsidian Markdown notes with wikilinks and quote callouts."""
+    from wechat_mcp.reports.exporters import export_obsidian_markdown
+
+    since_val = _parse_timestamp_arg(since, name="since")
+    until_val = _parse_timestamp_arg(until, name="until")
+    _, _, messages, meta, _, _ = _fetch_cli_messages(
+        ctx,
+        db_dir=db_dir,
+        config=config,
+        session=session,
+        days=days,
+        since_ts=since_val,
+        until_ts=until_val,
+        limit=limit,
+        redact=redact,
+        include_hidden=include_hidden,
+    )
+
+    out_dir = Path(output).expanduser()
+    tags_list = list(tags_opt) if tags_opt else None
+    exported_files: list[dict[str, Any]] = []
+    try:
+        if meta.get("session"):
+            sess_name = str(meta.get("session_display_name") or meta["session"])
+            res = export_obsidian_markdown(
+                sess_name,
+                messages,
+                out_dir,
+                tags=tags_list,
+                copy_media=copy_media,
+                session_id=str(meta["session"]),
+            )
+            exported_files.append(res)
+        else:
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for m in messages:
+                grouped.setdefault(str(m.get("session") or "wechat-export"), []).append(m)
+            if not grouped:
+                res = export_obsidian_markdown("wechat-export", [], out_dir, tags=tags_list, copy_media=copy_media)
+                exported_files.append(res)
+            else:
+                for sid, sess_msgs in grouped.items():
+                    sname = str(sess_msgs[0].get("session_display_name") or sid)
+                    res = export_obsidian_markdown(
+                        sname,
+                        sess_msgs,
+                        out_dir,
+                        tags=tags_list,
+                        copy_media=copy_media,
+                        session_id=sid,
+                    )
+                    exported_files.append(res)
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Obsidian export failed: {exc}") from exc
+
+    payload: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        "format": "obsidian",
+        "output_dir": str(out_dir),
+        "path": exported_files[0]["path"] if len(exported_files) == 1 else str(out_dir),
+        "files": exported_files,
+        "message_count": len(messages),
+        "meta": meta,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if meta.get("privacy_bypassed"):
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this export.",
+            fg="yellow",
+            err=True,
+        )
+    click.echo(f"Exported {len(messages)} message(s) across {len(exported_files)} note(s) -> {out_dir}")
+
+
+def _run_file_export_cmd(
+    ctx: click.Context,
+    *,
+    fmt: str,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Shared implementation for file-based private exporters (html, csv, jsonl)."""
+    from wechat_mcp.reports.exporters import (
+        export_jsonl,
+        export_offline_html_transcript,
+        export_safe_csv,
+    )
+
+    since_val = _parse_timestamp_arg(since, name="since")
+    until_val = _parse_timestamp_arg(until, name="until")
+    _, _, messages, meta, _, _ = _fetch_cli_messages(
+        ctx,
+        db_dir=db_dir,
+        config=config,
+        session=session,
+        days=days,
+        since_ts=since_val,
+        until_ts=until_val,
+        limit=limit,
+        redact=redact,
+        include_hidden=include_hidden,
+    )
+
+    out_path = Path(output).expanduser()
+    try:
+        if fmt == "html":
+            sess_title = str(meta.get("session_display_name") or meta.get("session") or "WeChat Transcript")
+            export_offline_html_transcript(sess_title, messages, out_path, self_label="Me")
+        elif fmt == "csv":
+            export_safe_csv(messages, out_path)
+        elif fmt == "jsonl":
+            export_jsonl(messages, out_path)
+        else:
+            raise ValueError(f"Unsupported export format: {fmt}")
+    except (OSError, ValueError) as exc:
+        raise click.ClickException(f"Export failed for '{out_path}': {exc}") from exc
+
+    payload: dict[str, Any] = {
+        "schema": "wechat.core.v1",
+        "format": fmt,
+        "output_path": str(out_path),
+        "message_count": len(messages),
+        "meta": meta,
+    }
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if meta.get("privacy_bypassed"):
+        click.secho(
+            "Warning: --include-hidden bypassed active privacy hide-list rules for this export.",
+            fg="yellow",
+            err=True,
+        )
+    click.echo(f"Exported {len(messages)} message(s) ({fmt}) -> {out_path}")
+
+
+def _common_file_export_options(fn):
+    for opt in reversed([
+        click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory"),
+        click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file"),
+        click.option("--session", default=None, help="Filter export to a single session/contact"),
+        click.option("--days", type=int, default=0, show_default=True, help="Lookback window in days (0 = all)"),
+        click.option("--since", default=None, help="Start timestamp (Unix epoch seconds or ISO-8601)"),
+        click.option("--until", default=None, help="End timestamp (Unix epoch seconds or ISO-8601)"),
+        click.option("--limit", type=int, default=1000, show_default=True, help="Max messages to export (1-5000)"),
+        click.option("--output", "-o", type=click.Path(dir_okay=False), required=True, help="Target output file path (0600)"),
+        click.option("--redact", is_flag=True, default=False, help="Redact phones, emails, IDs, cards, and secrets"),
+        click.option("--include-hidden", is_flag=True, default=False, help="Include hide-listed sessions (CLI-only)"),
+        click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON"),
+        click.pass_context,
+    ]):
+        fn = opt(fn)
+    return fn
+
+
+@export_group.command("html")
+@_common_file_export_options
+def export_html_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Export an offline chat-bubble HTML transcript with search and theme toggle."""
+    _run_file_export_cmd(
+        ctx, fmt="html", db_dir=db_dir, config=config, session=session,
+        days=days, since=since, until=until, limit=limit, output=output,
+        redact=redact, include_hidden=include_hidden, as_json=as_json,
+    )
+
+
+@export_group.command("csv")
+@_common_file_export_options
+def export_csv_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Export messages as formula-safe UTF-8 CSV (0600)."""
+    _run_file_export_cmd(
+        ctx, fmt="csv", db_dir=db_dir, config=config, session=session,
+        days=days, since=since, until=until, limit=limit, output=output,
+        redact=redact, include_hidden=include_hidden, as_json=as_json,
+    )
+
+
+@export_group.command("jsonl")
+@_common_file_export_options
+def export_jsonl_cmd(
+    ctx: click.Context,
+    db_dir: Optional[str],
+    config: Optional[str],
+    session: Optional[str],
+    days: int,
+    since: Optional[str],
+    until: Optional[str],
+    limit: int,
+    output: str,
+    redact: bool,
+    include_hidden: bool,
+    as_json: bool,
+) -> None:
+    """Export messages as private UTF-8 JSON Lines (0600)."""
+    _run_file_export_cmd(
+        ctx, fmt="jsonl", db_dir=db_dir, config=config, session=session,
+        days=days, since=since, until=until, limit=limit, output=output,
+        redact=redact, include_hidden=include_hidden, as_json=as_json,
+    )
 
 
 if __name__ == "__main__":

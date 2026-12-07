@@ -69,7 +69,7 @@ _CARD_OR_ACCOUNT_RE = re.compile(
 _COMPACT_DT14_RE = re.compile(
     r"^(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d$"
 )
-_MESSAGE_TEXT_FIELDS = ("content", "text", "summary", "title", "description", "snippet")
+_MESSAGE_TEXT_FIELDS = ("content", "body", "text", "summary", "title", "description", "snippet")
 
 
 def _normalize_text(value: Any) -> str:
