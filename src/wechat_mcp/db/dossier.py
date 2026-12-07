@@ -52,13 +52,33 @@ _MEDIA_LABEL_BY_TYPE = {
 }
 
 
-def _extract_media_title(content: str, msg_type: int) -> str:
-    raw = (content or "").strip()
+def _coerce_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="replace")
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_media_title(content: Any, msg_type: int) -> str:
+    raw = _coerce_text(content).strip()
     if not raw:
         return _MEDIA_LABEL_BY_TYPE.get(msg_type, f"type_{msg_type}")
-    if raw.startswith("<"):
+    idx = raw.find("<")
+    if idx >= 0:
         try:
-            root = ET.fromstring(raw)
+            root = ET.fromstring(raw[idx:])
             title = (
                 root.findtext(".//appmsg/title")
                 or root.findtext(".//title")
@@ -67,7 +87,7 @@ def _extract_media_title(content: str, msg_type: int) -> str:
             ).strip()
             if title:
                 return title[:160]
-        except (ET.ParseError, ValueError):
+        except (ET.ParseError, ValueError, RecursionError):
             pass
     return _MEDIA_LABEL_BY_TYPE.get(msg_type, raw[:120])
 
@@ -94,7 +114,9 @@ def _extract_open_loops(
     """Extract deterministic unanswered questions and commitment cues from 1:1 messages."""
     text_msgs = [
         m for m in chronological_messages
-        if int(m.get("type") or 0) == 1 and str(m.get("content") or "").strip()
+        if isinstance(m, dict)
+        and _safe_int(m.get("type"), 0) == 1
+        and _coerce_text(m.get("content")).strip()
     ]
 
     unanswered: List[Dict[str, Any]] = []
@@ -102,8 +124,8 @@ def _extract_open_loops(
     seen_commitments: set[Tuple[int, str]] = set()
 
     for idx, msg in enumerate(text_msgs):
-        text = str(msg.get("content") or "").strip()
-        ts = int(msg.get("create_time") or msg.get("ts") or 0)
+        text = _coerce_text(msg.get("content")).strip()
+        ts = _safe_int(msg.get("create_time") if msg.get("create_time") is not None else msg.get("ts"), 0)
         from_contact = _is_from_contact(msg, contact_username, self_wxid=self_wxid)
 
         is_question = bool(_QUESTION_RE.search(text))
@@ -168,7 +190,8 @@ class DossierBuilder:
 
     def resolve_contact(self, query: str, limit: int = 10) -> Dict[str, Any]:
         """Resolve a contact query (username, remark, nick_name, or alias) into ranked candidates."""
-        needle = (query or "").strip()
+        limit = max(1, min(_safe_int(limit, 10), 200))
+        needle = _coerce_text(query).strip()
         if not needle:
             return {"query": query, "found": False, "primary": None, "candidates": []}
 
@@ -198,22 +221,24 @@ class DossierBuilder:
         if callable(list_contacts):
             try:
                 for row in list_contacts(query=needle, limit=50):
-                    uname = str(row.get("username") or "").strip()
+                    if not isinstance(row, dict):
+                        continue
+                    uname = _coerce_text(row.get("username")).strip()
                     if not uname:
                         continue
                     disp = (
-                        row.get("display_name")
-                        or row.get("remark")
-                        or row.get("nick_name")
-                        or row.get("alias")
+                        _coerce_text(row.get("display_name"))
+                        or _coerce_text(row.get("remark"))
+                        or _coerce_text(row.get("nick_name"))
+                        or _coerce_text(row.get("alias"))
                         or uname
                     )
                     candidates_by_user[uname] = {
                         "username": uname,
                         "display_name": disp,
-                        "remark": row.get("remark") or "",
-                        "nick_name": row.get("nick_name") or "",
-                        "alias": row.get("alias") or "",
+                        "remark": _coerce_text(row.get("remark")),
+                        "nick_name": _coerce_text(row.get("nick_name")),
+                        "alias": _coerce_text(row.get("alias")),
                     }
             except Exception as exc:
                 logger.debug("list_contacts error during dossier resolve: %s", exc)
@@ -222,8 +247,10 @@ class DossierBuilder:
         if callable(list_chats):
             try:
                 for chat in list_chats(limit=500):
-                    uname = str(chat.get("username") or "").strip()
-                    disp = str(chat.get("display_name") or uname).strip()
+                    if not isinstance(chat, dict):
+                        continue
+                    uname = _coerce_text(chat.get("username")).strip()
+                    disp = (_coerce_text(chat.get("display_name")) or uname).strip()
                     if not uname:
                         continue
                     if needle_low in uname.lower() or needle_low in disp.lower():
@@ -256,7 +283,13 @@ class DossierBuilder:
         since_ts: Optional[int],
     ) -> List[Dict[str, Any]]:
         contact_db = getattr(self.reader, "contact_db", None)
-        if contact_db is None or not isinstance(contact_db, Path) or not contact_db.is_file():
+        if (
+            contact_db is None
+            or not isinstance(contact_db, Path)
+            or contact_db.is_symlink()
+            or contact_db.parent.is_symlink()
+            or not contact_db.is_file()
+        ):
             return []
 
         chat_meta: Dict[str, Dict[str, Any]] = {}
@@ -264,7 +297,9 @@ class DossierBuilder:
         if callable(list_chats):
             try:
                 for chat in list_chats(limit=500):
-                    uname = str(chat.get("username") or "")
+                    if not isinstance(chat, dict):
+                        continue
+                    uname = _coerce_text(chat.get("username"))
                     if uname.endswith("@chatroom"):
                         chat_meta[uname] = chat
             except Exception:
@@ -274,7 +309,7 @@ class DossierBuilder:
         try:
             with contextlib.closing(
                 sqlite3.connect(
-                    f"file:{contact_db.resolve().as_posix()}?mode=ro",
+                    f"{contact_db.resolve().as_uri()}?mode=ro",
                     uri=True,
                 )
             ) as db:
@@ -290,21 +325,25 @@ class DossierBuilder:
 
                 member_ids: List[int] = []
                 if "contact" in tables:
-                    member_ids.extend(
-                        int(r[0])
-                        for r in db.execute(
-                            "SELECT id FROM contact WHERE username = ?;",
-                            (contact_username,),
-                        ).fetchall()
-                    )
+                    for r in db.execute(
+                        "SELECT id FROM contact WHERE username = ?;",
+                        (contact_username,),
+                    ).fetchall():
+                        if r[0] is not None and not isinstance(r[0], bool):
+                            try:
+                                member_ids.append(int(r[0]))
+                            except (TypeError, ValueError):
+                                continue
                 if "name2id" in tables:
-                    member_ids.extend(
-                        int(r[0])
-                        for r in db.execute(
-                            "SELECT rowid FROM name2id WHERE username = ?;",
-                            (contact_username,),
-                        ).fetchall()
-                    )
+                    for r in db.execute(
+                        "SELECT rowid FROM name2id WHERE username = ?;",
+                        (contact_username,),
+                    ).fetchall():
+                        if r[0] is not None and not isinstance(r[0], bool):
+                            try:
+                                member_ids.append(int(r[0]))
+                            except (TypeError, ValueError):
+                                continue
                 unique_ids = sorted(set(member_ids))
                 if not unique_ids:
                     return []
@@ -337,16 +376,16 @@ class DossierBuilder:
                     ).fetchall()
 
                 for r in rows:
-                    room_uname = str(r["room_username"] or "")
+                    room_uname = _coerce_text(r["room_username"])
                     if not room_uname:
                         continue
                     meta = chat_meta.get(room_uname, {})
                     groups.append(
                         {
                             "username": room_uname,
-                            "display_name": str(meta.get("display_name") or r["room_name"] or room_uname),
-                            "member_count": int(r["member_count"] or 0),
-                            "last_timestamp": int(meta.get("last_timestamp") or 0),
+                            "display_name": _coerce_text(meta.get("display_name")) or _coerce_text(r["room_name"]) or room_uname,
+                            "member_count": _safe_int(r["member_count"], 0),
+                            "last_timestamp": _safe_int(meta.get("last_timestamp"), 0),
                             "recent_contact_messages": 0,
                         }
                     )
@@ -390,12 +429,13 @@ class DossierBuilder:
         if not callable(get_messages):
             return []
         probe = get_messages(username, limit=1, offset=0, since_time=since_ts)
-        total = int(probe.get("total") or 0)
+        total = _safe_int(probe.get("total") if isinstance(probe, dict) else 0, 0)
         if total <= 0:
             return []
         offset = max(0, total - max_messages)
         page = get_messages(username, limit=max_messages, offset=offset, since_time=since_ts)
-        return list(page.get("messages") or [])
+        raw_msgs = page.get("messages") if isinstance(page, dict) else []
+        return [m for m in (raw_msgs or []) if isinstance(m, dict)]
 
     def build(
         self,
@@ -405,8 +445,8 @@ class DossierBuilder:
         max_messages: int = 100,
     ) -> Dict[str, Any]:
         """Build a bounded offline person dossier across local decrypted WeChat sources."""
-        days = max(0, int(days))
-        max_messages = max(1, min(int(max_messages), 500))
+        days = max(0, min(_safe_int(days, 90), 36500))
+        max_messages = max(1, min(_safe_int(max_messages, 100), 500))
         since_ts = int(time.time()) - days * 86400 if days > 0 else None
 
         resolution = self.resolve_contact(contact_query)
@@ -437,24 +477,25 @@ class DossierBuilder:
         probe_all = getattr(self.reader, "get_messages", lambda *a, **k: {"total": 0})(
             username, limit=1, offset=0, since_time=since_ts
         )
-        dm_total_in_window = int(probe_all.get("total") or 0)
+        dm_total_in_window = _safe_int(probe_all.get("total") if isinstance(probe_all, dict) else 0, 0)
         chrono_msgs = self._fetch_recent_messages(
             username, max_messages=max_messages, since_ts=since_ts
         )
-        first_seen = int(chrono_msgs[0].get("create_time") or 0) if chrono_msgs else None
-        last_seen = int(chrono_msgs[-1].get("create_time") or 0) if chrono_msgs else None
+        first_seen = _safe_int(chrono_msgs[0].get("create_time"), 0) if chrono_msgs else None
+        last_seen = _safe_int(chrono_msgs[-1].get("create_time"), 0) if chrono_msgs else None
 
         dm_preview = [
             {
-                "create_time": int(m.get("create_time") or 0),
-                "time": m.get("time") or "",
+                "create_time": _safe_int(m.get("create_time"), 0),
+                "time": _coerce_text(m.get("time")),
                 "sender": "contact" if _is_from_contact(m, username, self.self_wxid) else "self",
-                "sender_name": m.get("sender") or display_name,
-                "type": int(m.get("type") or 0),
-                "type_name": m.get("type_name") or "",
-                "content": str(m.get("content") or "")[:300],
+                "sender_name": _coerce_text(m.get("sender")) or display_name,
+                "type": _safe_int(m.get("type"), 0),
+                "type_name": _coerce_text(m.get("type_name")),
+                "content": _coerce_text(m.get("content"))[:300],
             }
             for m in reversed(chrono_msgs[-30:])
+            if isinstance(m, dict)
         ]
 
         # 2. Deterministic open loops
@@ -472,29 +513,33 @@ class DossierBuilder:
             try:
                 raw_media = iter_media(session=username, since=since_ts or 0, limit=25)
                 for m in raw_media[:25]:
-                    m_type = int(m.get("type") or 0)
+                    if not isinstance(m, dict):
+                        continue
+                    m_type = _safe_int(m.get("type"), 0)
                     shared_media.append(
                         {
                             "server_id": m.get("server_id"),
-                            "create_time": int(m.get("create_time") or 0),
+                            "create_time": _safe_int(m.get("create_time"), 0),
                             "type": m_type,
                             "media_kind": _MEDIA_LABEL_BY_TYPE.get(m_type, f"type_{m_type}"),
-                            "title": _extract_media_title(str(m.get("content") or ""), m_type),
+                            "title": _extract_media_title(m.get("content"), m_type),
                         }
                     )
             except Exception as exc:
                 logger.debug("Shared media query error: %s", exc)
         if not shared_media and chrono_msgs:
             for m in reversed(chrono_msgs):
-                m_type = int(m.get("type") or 0)
+                if not isinstance(m, dict):
+                    continue
+                m_type = _safe_int(m.get("type"), 0)
                 if m_type in _MEDIA_LABEL_BY_TYPE:
                     shared_media.append(
                         {
                             "server_id": m.get("server_id"),
-                            "create_time": int(m.get("create_time") or 0),
+                            "create_time": _safe_int(m.get("create_time"), 0),
                             "type": m_type,
                             "media_kind": _MEDIA_LABEL_BY_TYPE[m_type],
-                            "title": _extract_media_title(str(m.get("content") or ""), m_type),
+                            "title": _extract_media_title(m.get("content"), m_type),
                         }
                     )
                     if len(shared_media) >= 25:
@@ -507,7 +552,9 @@ class DossierBuilder:
                 res = self.moments_reader.posts(
                     limit=10, user=username, since=since_ts or 0
                 )
-                for raw_post in res.get("posts") or []:
+                for raw_post in (res.get("posts") if isinstance(res, dict) else []) or []:
+                    if not isinstance(raw_post, dict):
+                        continue
                     post = dict(raw_post)
                     raw_media = post.get("media")
                     if isinstance(raw_media, list):
@@ -547,19 +594,19 @@ class DossierBuilder:
         favorites_list: List[Dict[str, Any]] = []
         if self.favorites_reader is not None and self.favorites_reader.available():
             try:
-                all_favs = self.favorites_reader.list_favorites(limit=200, since=since_ts).get(
-                    "favorites", []
-                )
+                fav_resp = self.favorites_reader.list_favorites(limit=200, since=since_ts)
+                all_favs = fav_resp.get("favorites", []) if isinstance(fav_resp, dict) else []
                 favorites_list = [
                     {
-                        "local_id": f["local_id"],
-                        "type_name": f["type_name"],
-                        "title": f["title"],
-                        "url": f["url"],
-                        "update_time": f["update_time"],
+                        "local_id": f.get("local_id"),
+                        "type_name": f.get("type_name", ""),
+                        "title": f.get("title", ""),
+                        "url": f.get("url", ""),
+                        "update_time": f.get("update_time", 0),
                     }
                     for f in all_favs
-                    if f.get("from_user") == username or f.get("chat") == username
+                    if isinstance(f, dict)
+                    and (f.get("from_user") == username or f.get("chat") == username)
                 ][:15]
             except Exception as exc:
                 logger.debug("Favorites query error in dossier: %s", exc)

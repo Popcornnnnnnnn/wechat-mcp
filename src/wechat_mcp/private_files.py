@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import pwd
@@ -26,25 +27,173 @@ import tempfile
 
 def invoking_user_owner() -> tuple[int, int] | None:
     """Keep freshly extracted keys usable by the user who invoked sudo."""
-    sudo_uid = os.environ.get("SUDO_UID")
-    if os.geteuid() != 0 or not sudo_uid:
+    if os.geteuid() != 0:
         return None
-    user = pwd.getpwuid(int(sudo_uid))
-    return user.pw_uid, user.pw_gid
+    sudo_uid = os.environ.get("SUDO_UID")
+    if not sudo_uid:
+        return None
+    try:
+        uid = int(sudo_uid.strip())
+    except ValueError:
+        return None
+    if uid < 0:
+        return None
+
+    sudo_gid = os.environ.get("SUDO_GID")
+    gid: int | None = None
+    if sudo_gid is not None and sudo_gid != "":
+        try:
+            gid = int(sudo_gid.strip())
+        except ValueError:
+            return None
+        if gid < 0:
+            return None
+
+    try:
+        user = pwd.getpwuid(uid)
+    except (KeyError, ValueError, OverflowError):
+        return None
+    return user.pw_uid, (gid if gid is not None else user.pw_gid)
+
+
+def _is_system_root_symlink(seg: Path, st: os.stat_result) -> bool:
+    return (
+        len(seg.parts) == 2
+        and seg in (Path("/tmp"), Path("/var"), Path("/etc"))
+        and st.st_uid == 0
+    )
+
+
+def _shared_system_dirs() -> set[Path]:
+    dirs = {
+        Path("/"),
+        Path("/tmp"),
+        Path("/private"),
+        Path("/private/tmp"),
+        Path("/var"),
+        Path("/private/var"),
+        Path("/var/tmp"),
+        Path("/private/var/tmp"),
+        Path("/Users"),
+        Path("/home"),
+    }
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        dirs.add(tmp_root)
+        dirs.add(tmp_root.resolve())
+    except OSError:
+        pass
+    try:
+        home = Path.home()
+        dirs.update({
+            home,
+            home.resolve(),
+            home / ".local",
+            home / ".local" / "share",
+            home / ".config",
+            home / "Library",
+            home / "Documents",
+        })
+    except (OSError, RuntimeError):
+        pass
+    return dirs
+
+
+def _reject_path_symlinks(path: Path, *, check_leaf: bool = True) -> Path:
+    """Reject symlinks along path segments without following them; return normalized abs path."""
+    raw = path if path.is_absolute() else (Path.cwd() / path)
+    parts = raw.parts
+    curr = Path(parts[0])
+    for idx, part in enumerate(parts[1:], start=1):
+        is_last = idx == len(parts) - 1
+        if part in ("", "."):
+            continue
+        if part == "..":
+            curr = curr.parent
+            continue
+        curr = curr / part
+        if is_last and not check_leaf:
+            continue
+        try:
+            st = os.lstat(curr)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode) and not _is_system_root_symlink(curr, st):
+            raise OSError(errno.ELOOP, "Symlink not permitted in private path")
+    return curr
 
 
 def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
-    if path.is_dir():
-        return
-    _make_private_directory(path.parent, owner)
+    abs_dir = _reject_path_symlinks(path, check_leaf=True)
+    parts = abs_dir.parts
+    curr = Path(parts[0])
+    euid = os.geteuid()
+
+    for part in parts[1:]:
+        if part in ("", "."):
+            continue
+        curr = curr / part
+        try:
+            st = os.lstat(curr)
+        except FileNotFoundError:
+            try:
+                os.mkdir(curr, 0o700)
+            except FileExistsError:
+                st = os.lstat(curr)
+                if stat.S_ISLNK(st.st_mode) and not _is_system_root_symlink(curr, st):
+                    raise OSError(errno.ELOOP, "Symlink not permitted in private path")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(errno.ENOTDIR, "Expected a directory in private path")
+            else:
+                if owner is not None and euid == 0:
+                    fd = os.open(curr, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fchown(fd, *owner)
+                        os.fchmod(fd, 0o700)
+                    finally:
+                        os.close(fd)
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                if not (_is_system_root_symlink(curr, st) and curr.is_dir()):
+                    raise OSError(errno.ELOOP, "Symlink not permitted in private path")
+            elif not stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.ENOTDIR, "Expected a directory in private path")
+
+    shared = _shared_system_dirs()
     try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        if not path.is_dir():
-            raise
-    else:
-        if owner is not None:
-            os.chown(path, *owner)
+        resolved_leaf = abs_dir.resolve()
+    except OSError:
+        resolved_leaf = abs_dir
+    if abs_dir in shared or resolved_leaf in shared:
+        return
+
+    fd = os.open(abs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, "Expected a private directory")
+        if info.st_uid == euid or euid == 0:
+            if owner is not None and euid == 0:
+                os.fchown(fd, *owner)
+            mode = stat.S_IMODE(info.st_mode)
+            target_mode = mode & 0o700
+            if mode != target_mode:
+                os.fchmod(fd, target_mode)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir_best_effort(directory: Path) -> None:
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
 
 
 @contextmanager
@@ -53,8 +202,11 @@ def private_output(
     replace: bool = True,
 ):
     """Write privately, then publish the completed file atomically."""
+    if mode not in ("w", "wb", "wt"):
+        raise ValueError(f"Unsupported private output mode: {mode!r}")
+    _reject_path_symlinks(path, check_leaf=True)
     _make_private_directory(path.parent, owner)
-    options = {"encoding": "utf-8"} if mode == "w" else {}
+    options = {"encoding": "utf-8"} if "b" not in mode else {}
     with tempfile.NamedTemporaryFile(mode, dir=path.parent, delete=False, **options) as output:
         temp_path = Path(output.name)
         try:
@@ -69,6 +221,7 @@ def private_output(
                 os.replace(temp_path, path)
             else:
                 os.link(temp_path, path)
+            _fsync_dir_best_effort(path.parent)
         finally:
             temp_path.unlink(missing_ok=True)
 
@@ -76,17 +229,24 @@ def private_output(
 @contextmanager
 def open_private_input(path: Path, *, require_owner: bool = False):
     """Open a regular file and tighten existing owner-managed permissions."""
+    _reject_path_symlinks(path, check_leaf=True)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "r", encoding="utf-8") as file:
+    try:
+        file_obj = os.fdopen(fd, "r", encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+    with file_obj as file:
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
-            raise OSError(f"Expected a regular file: {path}")
+            raise OSError("Expected a regular file for private input")
         if info.st_uid == os.geteuid():
             mode = stat.S_IMODE(info.st_mode)
-            if mode & 0o077:
-                os.fchmod(file.fileno(), mode & ~0o077)
+            target_mode = mode & 0o600
+            if mode != target_mode:
+                os.fchmod(file.fileno(), target_mode)
         elif require_owner:
-            raise PermissionError(f"File must be owned by the current user: {path}")
+            raise PermissionError("Private file must be owned by the current user")
         yield file
 
 
@@ -104,11 +264,11 @@ def prepare_private_database(path: Path) -> None:
 
 def restrict_existing_database(path: Path) -> None:
     """Tighten a known database and existing SQLite sidecars."""
-    with open_private_input(path):
+    with open_private_input(path, require_owner=True):
         pass
     for suffix in ("-wal", "-shm", "-journal"):
         try:
-            with open_private_input(path.with_name(path.name + suffix)):
+            with open_private_input(path.with_name(path.name + suffix), require_owner=True):
                 pass
         except FileNotFoundError:
             pass

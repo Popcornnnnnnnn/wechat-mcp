@@ -16,6 +16,7 @@
 """Durable SQLite event store for WeChat message events."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from pathlib import Path
@@ -49,43 +50,47 @@ class EventJournal:
         max_retries: int = 5,
     ):
         self.db_path = Path(db_path).resolve()
-        self.busy_timeout_ms = int(busy_timeout_ms)
-        self.max_retries = int(max_retries)
+        self.busy_timeout_ms = max(1, int(busy_timeout_ms))
+        self.max_retries = max(1, min(int(max_retries), 100))
         self._init_db()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """Create a fresh SQLite connection with WAL mode and busy timeout configured."""
+        """Create a fresh SQLite connection with busy timeout configured."""
+        if self.db_path.is_symlink():
+            raise sqlite3.OperationalError("Symlinked journal database is not permitted")
         conn = sqlite3.connect(self.db_path, timeout=self.busy_timeout_ms / 1000.0)
-        conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
         conn.execute("PRAGMA synchronous = NORMAL;")
         return conn
 
     def _init_db(self) -> None:
-        """Initialize database directory, tables, and indices."""
+        """Initialize database directory, WAL mode, tables, and indices."""
+        if self.db_path.is_symlink():
+            raise sqlite3.OperationalError("Symlinked journal database is not permitted")
         prepare_private_database(self.db_path)
-        with self._get_connection() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS event_journal (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp REAL NOT NULL,
-                    event_type TEXT NOT NULL,
-                    chatroom_id TEXT NOT NULL,
-                    sender_id TEXT,
-                    msg_id INTEGER,
-                    payload TEXT NOT NULL,
-                    metadata TEXT
-                );
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_journal_chatroom ON event_journal(chatroom_id, seq);"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_journal_seq ON event_journal(seq);"
-            )
-            conn.commit()
+        with contextlib.closing(self._get_connection()) as conn:
+            with conn:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS event_journal (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp REAL NOT NULL,
+                        event_type TEXT NOT NULL,
+                        chatroom_id TEXT NOT NULL,
+                        sender_id TEXT,
+                        msg_id INTEGER,
+                        payload TEXT NOT NULL,
+                        metadata TEXT
+                    );
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_journal_chatroom ON event_journal(chatroom_id, seq);"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_journal_seq ON event_journal(seq);"
+                )
 
     def append(
         self,
@@ -103,57 +108,61 @@ class EventJournal:
 
         for attempt in range(self.max_retries):
             try:
-                with self._get_connection() as conn:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO event_journal (timestamp, event_type, chatroom_id, sender_id, msg_id, payload, metadata)
-                        VALUES (?, ?, ?, ?, ?, ?, ?);
-                        """,
-                        (now, event_type, chatroom_id, sender_id, msg_id, payload_str, meta_str),
-                    )
-                    conn.commit()
-                    return cur.lastrowid
-            except sqlite3.OperationalError as e:
-                if "locked" in str(e).lower() and attempt < self.max_retries - 1:
-                    time.sleep(0.01 * (2 ** attempt))
-                    continue
-                raise
-
-    def append_batch(self, events: List[Dict[str, Any]]) -> List[int]:
-        """Atomically append a batch of events within a single transaction."""
-        now = time.time()
-        for attempt in range(self.max_retries):
-            try:
-                seqs: List[int] = []
-                with self._get_connection() as conn:
-                    for ev in events:
-                        p_val = ev.get("payload", "")
-                        payload_str = json.dumps(p_val, ensure_ascii=False) if isinstance(p_val, (dict, list)) else str(p_val)
-                        m_val = ev.get("metadata")
-                        meta_str = json.dumps(m_val, ensure_ascii=False) if m_val else None
+                with contextlib.closing(self._get_connection()) as conn:
+                    with conn:
                         cur = conn.execute(
                             """
                             INSERT INTO event_journal (timestamp, event_type, chatroom_id, sender_id, msg_id, payload, metadata)
                             VALUES (?, ?, ?, ?, ?, ?, ?);
                             """,
-                            (
-                                now,
-                                ev["event_type"],
-                                ev["chatroom_id"],
-                                ev.get("sender_id"),
-                                ev.get("msg_id"),
-                                payload_str,
-                                meta_str,
-                            ),
+                            (now, event_type, chatroom_id, sender_id, msg_id, payload_str, meta_str),
                         )
-                        seqs.append(cur.lastrowid)
-                    conn.commit()
+                        return cur.lastrowid or 0
+            except sqlite3.OperationalError as e:
+                if "locked" in str(e).lower() and attempt < self.max_retries - 1:
+                    time.sleep(0.01 * (2 ** attempt))
+                    continue
+                raise
+        raise sqlite3.OperationalError("Failed to append event after retries")
+
+    def append_batch(self, events: List[Dict[str, Any]]) -> List[int]:
+        """Atomically append a batch of events within a single transaction."""
+        if not events:
+            return []
+        now = time.time()
+        for attempt in range(self.max_retries):
+            try:
+                seqs: List[int] = []
+                with contextlib.closing(self._get_connection()) as conn:
+                    with conn:
+                        for ev in events:
+                            p_val = ev.get("payload", "")
+                            payload_str = json.dumps(p_val, ensure_ascii=False) if isinstance(p_val, (dict, list)) else str(p_val)
+                            m_val = ev.get("metadata")
+                            meta_str = json.dumps(m_val, ensure_ascii=False) if m_val else None
+                            cur = conn.execute(
+                                """
+                                INSERT INTO event_journal (timestamp, event_type, chatroom_id, sender_id, msg_id, payload, metadata)
+                                VALUES (?, ?, ?, ?, ?, ?, ?);
+                                """,
+                                (
+                                    now,
+                                    ev["event_type"],
+                                    ev["chatroom_id"],
+                                    ev.get("sender_id"),
+                                    ev.get("msg_id"),
+                                    payload_str,
+                                    meta_str,
+                                ),
+                            )
+                            seqs.append(cur.lastrowid or 0)
                 return seqs
             except sqlite3.OperationalError as e:
                 if "locked" in str(e).lower() and attempt < self.max_retries - 1:
                     time.sleep(0.01 * (2 ** attempt))
                     continue
                 raise
+        raise sqlite3.OperationalError("Failed to append event batch after retries")
 
     def drain(
         self,
@@ -173,6 +182,11 @@ class EventJournal:
             effective_since = 0
         effective_since = max(0, effective_since)
 
+        try:
+            eff_limit = max(1, min(int(limit), 1000))
+        except (ValueError, TypeError):
+            eff_limit = 100
+
         query = (
             "SELECT seq, timestamp, event_type, chatroom_id, sender_id, msg_id, payload, metadata "
             "FROM event_journal WHERE seq > ?"
@@ -182,9 +196,9 @@ class EventJournal:
             query += " AND chatroom_id = ?"
             params.append(chatroom_id)
         query += " ORDER BY seq ASC LIMIT ?"
-        params.append(max(1, int(limit)))
+        params.append(eff_limit)
 
-        with self._get_connection() as conn:
+        with contextlib.closing(self._get_connection()) as conn:
             cur = conn.execute(query, params)
             rows = cur.fetchall()
             results = []
@@ -220,7 +234,7 @@ class EventJournal:
             query += " WHERE chatroom_id = ?"
             params.append(chatroom_id)
 
-        with self._get_connection() as conn:
+        with contextlib.closing(self._get_connection()) as conn:
             cur = conn.execute(query, params)
             row = cur.fetchone()
             max_seq = row[0] if (row and row[0] is not None) else 0
@@ -233,24 +247,24 @@ class EventJournal:
     @property
     def groups(self) -> List[str]:
         """Return list of distinct chatroom IDs with recorded events."""
-        with self._get_connection() as conn:
+        with contextlib.closing(self._get_connection()) as conn:
             cur = conn.execute("SELECT DISTINCT chatroom_id FROM event_journal WHERE chatroom_id IS NOT NULL AND chatroom_id != '';")
             return [r[0] for r in cur.fetchall()]
 
     def migrate_schema(self) -> None:
         """Safely ensure all expected columns and indices exist on older databases."""
-        with self._get_connection() as conn:
-            cur = conn.execute("PRAGMA table_info(event_journal);")
-            cols = {row[1] for row in cur.fetchall()}
-            if "metadata" not in cols:
-                conn.execute("ALTER TABLE event_journal ADD COLUMN metadata TEXT;")
-            if "sender_id" not in cols:
-                conn.execute("ALTER TABLE event_journal ADD COLUMN sender_id TEXT;")
-            if "msg_id" not in cols:
-                conn.execute("ALTER TABLE event_journal ADD COLUMN msg_id INTEGER;")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_chatroom ON event_journal(chatroom_id, seq);")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_seq ON event_journal(seq);")
-            conn.commit()
+        with contextlib.closing(self._get_connection()) as conn:
+            with conn:
+                cur = conn.execute("PRAGMA table_info(event_journal);")
+                cols = {row[1] for row in cur.fetchall()}
+                if "metadata" not in cols:
+                    conn.execute("ALTER TABLE event_journal ADD COLUMN metadata TEXT;")
+                if "sender_id" not in cols:
+                    conn.execute("ALTER TABLE event_journal ADD COLUMN sender_id TEXT;")
+                if "msg_id" not in cols:
+                    conn.execute("ALTER TABLE event_journal ADD COLUMN msg_id INTEGER;")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_chatroom ON event_journal(chatroom_id, seq);")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_journal_seq ON event_journal(seq);")
 
 
 ReferenceEventJournal = EventJournal

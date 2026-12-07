@@ -108,16 +108,26 @@ def _strip_sensitive_url(url: str, *, strip_all_query: bool = False) -> str:
         return raw.split("?", 1)[0].split("#", 1)[0]
 
 
-def _safe_int(val: Any) -> Optional[int]:
-    if val is None or val == "":
-        return None
+def _coerce_text(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    if isinstance(val, bytes):
+        val = val.decode("utf-8", errors="replace")
     try:
         return int(str(val).strip())
     except (TypeError, ValueError):
-        return None
+        return default
 
 
-def _parse_fav_xml(content: str) -> Dict[str, Any]:
+def _parse_fav_xml(content: Any) -> Dict[str, Any]:
     """Parse WeChat <favitem> XML defensively without exposing CDN/encryption keys."""
     result: Dict[str, Any] = {
         "title": "",
@@ -136,17 +146,25 @@ def _parse_fav_xml(content: str) -> Dict[str, Any]:
         "items": [],
         "parse_error": False,
     }
-    raw = (content or "").strip()
+    raw = _coerce_text(content).strip()
     if not raw:
         return result
 
-    if not raw.startswith("<"):
+    xml_body = ""
+    if raw.startswith("<"):
+        xml_body = raw
+    else:
+        idx = raw.find("<")
+        if idx > 0 and raw[:idx].rstrip().endswith(":"):
+            xml_body = raw[idx:]
+
+    if not xml_body:
         result["description"] = raw
         return result
 
     try:
-        root = ET.fromstring(raw)
-    except (ET.ParseError, ValueError):
+        root = ET.fromstring(xml_body)
+    except (ET.ParseError, ValueError, RecursionError):
         result["parse_error"] = True
         return result
 
@@ -270,23 +288,29 @@ class FavoritesReader:
 
     def available(self) -> bool:
         """Return True when decrypted favorite.db exists on disk."""
-        return self.db_path.is_file()
+        return (
+            not self.db_path.is_symlink()
+            and not self.db_path.parent.is_symlink()
+            and self.db_path.is_file()
+        )
 
     def _connect(self) -> sqlite3.Connection:
+        if self.db_path.is_symlink() or self.db_path.parent.is_symlink():
+            raise sqlite3.OperationalError("Symlinked favorite.db is not permitted")
         conn = sqlite3.connect(
-            f"file:{self.db_path.resolve().as_posix()}?mode=ro",
+            f"{self.db_path.resolve().as_uri()}?mode=ro",
             uri=True,
         )
         conn.row_factory = sqlite3.Row
         return conn
 
     def _resolve_type_filter(self, type_filter: Optional[Union[int, str]]) -> Optional[int]:
-        if type_filter is None or type_filter == "":
+        if type_filter is None or isinstance(type_filter, bool) or type_filter == "":
             return None
         if isinstance(type_filter, int):
             return type_filter
-        raw = str(type_filter).strip().lower()
-        if raw.isdigit():
+        raw = _coerce_text(type_filter).strip().lower()
+        if raw.isascii() and raw.isdigit():
             return int(raw)
         return _FAV_NAME_TO_TYPE.get(raw)
 
@@ -316,8 +340,10 @@ class FavoritesReader:
                 """
             ).fetchall()
             for r in rows:
-                lid = int(r[0])
-                name = str(r[1]).strip()
+                lid = _safe_int(r[0])
+                if lid is None:
+                    continue
+                name = _coerce_text(r[1]).strip()
                 if name:
                     bucket = tag_map.setdefault(lid, [])
                     if name not in bucket:
@@ -328,24 +354,18 @@ class FavoritesReader:
 
     def _row_to_item(self, row: sqlite3.Row, tag_map: Dict[int, List[str]]) -> Dict[str, Any]:
         cols = set(row.keys())
-        local_id = int(row["local_id"]) if "local_id" in cols and row["local_id"] is not None else 0
-        server_id = int(row["server_id"]) if "server_id" in cols and row["server_id"] is not None else 0
-        fav_type = int(row["type"]) if "type" in cols and row["type"] is not None else 0
+        local_id = (_safe_int(row["local_id"], 0) or 0) if "local_id" in cols else 0
+        server_id = (_safe_int(row["server_id"], 0) or 0) if "server_id" in cols else 0
+        fav_type = (_safe_int(row["type"], 0) or 0) if "type" in cols else 0
         type_name = FAV_TYPE_NAMES.get(fav_type, f"type_{fav_type}")
-        update_time = int(row["update_time"]) if "update_time" in cols and row["update_time"] is not None else 0
+        update_time = (_safe_int(row["update_time"], 0) or 0) if "update_time" in cols else 0
         content = row["content"] if "content" in cols else ""
 
-        parsed = _parse_fav_xml(content or "")
-        from_user = (
-            (row["fromusr"] if "fromusr" in cols else None)
-            or parsed["from_user"]
-            or ""
-        )
-        chat = (
-            (row["realchatname"] if "realchatname" in cols else None)
-            or parsed["chat"]
-            or ""
-        )
+        parsed = _parse_fav_xml(content)
+        raw_from = _coerce_text(row["fromusr"] if "fromusr" in cols else None).strip()
+        from_user = raw_from or parsed["from_user"] or ""
+        raw_chat = _coerce_text(row["realchatname"] if "realchatname" in cols else None).strip()
+        chat = raw_chat or parsed["chat"] or ""
 
         tags = list(tag_map.get(local_id, []))
         for t in parsed["inline_tags"]:
@@ -355,7 +375,8 @@ class FavoritesReader:
         title = parsed["title"]
         description = parsed["description"]
         url = parsed["url"]
-        source_val = parsed["source_name"] or (str(row["source_id"] or "") if "source_id" in cols else "")
+        source_col = _coerce_text(row["source_id"] if "source_id" in cols else None)
+        source_val = parsed["source_name"] or source_col
         loc = parsed["location"]
 
         url_for_index = _strip_sensitive_url(url, strip_all_query=True) if url else ""
@@ -434,12 +455,14 @@ class FavoritesReader:
                 if resolved_type is not None and "type" in existing_cols:
                     where.append("type = ?")
                     params.append(resolved_type)
-                if since is not None and "update_time" in existing_cols:
+                since_int = _safe_int(since)
+                until_int = _safe_int(until)
+                if since_int is not None and "update_time" in existing_cols:
                     where.append("update_time >= ?")
-                    params.append(int(since))
-                if until is not None and "update_time" in existing_cols:
+                    params.append(since_int)
+                if until_int is not None and "update_time" in existing_cols:
                     where.append("update_time <= ?")
-                    params.append(int(until))
+                    params.append(until_int)
 
                 where_sql = (" WHERE " + " AND ".join(where)) if where else ""
                 order_col = "update_time DESC, local_id DESC" if "update_time" in existing_cols else "local_id DESC"
@@ -473,8 +496,8 @@ class FavoritesReader:
         until: Optional[int] = None,
     ) -> Dict[str, Any]:
         """List saved favorites with optional type, tag, and time filtering."""
-        limit = max(1, min(int(limit), 500))
-        offset = max(0, int(offset))
+        limit = max(1, min(_safe_int(limit, 20) or 20, 500))
+        offset = max(0, _safe_int(offset, 0) or 0)
         available, items = self._load_filtered_items(
             type_filter=type_filter, tag=tag, since=since, until=until
         )
@@ -500,8 +523,8 @@ class FavoritesReader:
         tag: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Search parsed text, titles, descriptions, tags, URLs, and senders in favorites."""
-        limit = max(1, min(int(limit), 500))
-        offset = max(0, int(offset))
+        limit = max(1, min(_safe_int(limit, 20) or 20, 500))
+        offset = max(0, _safe_int(offset, 0) or 0)
         needle = (query or "").strip().lower()
         if not needle:
             return self.list_favorites(limit=limit, offset=offset, type_filter=type_filter, tag=tag)

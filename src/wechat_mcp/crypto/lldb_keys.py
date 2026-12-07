@@ -19,16 +19,68 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shlex
+import stat
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from wechat_mcp.crypto.decrypt import PAGE_SZ, verify_page1_hmac
-from wechat_mcp.private_files import invoking_user_owner, private_output
+from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
 
 logger = logging.getLogger("wechat_mcp.crypto.lldb_keys")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _read_page1_safe(db_path: Path) -> Optional[bytes]:
+    if db_path.is_symlink():
+        return None
+    try:
+        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size < PAGE_SZ:
+                return None
+            page1 = fh.read(PAGE_SZ)
+            return page1 if len(page1) == PAGE_SZ else None
+    except OSError:
+        return None
+
+
+def _resolve_contained_db(db_dir: Path, rel_path: str) -> Optional[Path]:
+    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path:
+        return None
+    rel_p = Path(rel_path)
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        return None
+    try:
+        db_root = db_dir.resolve()
+    except OSError:
+        return None
+    curr = db_dir
+    for part in rel_p.parts:
+        if part in ("", "."):
+            continue
+        curr = curr / part
+        if curr.is_symlink():
+            return None
+    try:
+        resolved = curr.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(db_root):
+        return None
+    return curr
 
 
 def get_key_registers(frame: Any) -> Tuple[Optional[int], Optional[int]]:
@@ -51,21 +103,27 @@ def get_key_registers(frame: Any) -> Tuple[Optional[int], Optional[int]]:
 def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
     """Pre-scan db_storage and return dict of rel_path -> 4096-byte page 1."""
     targets: Dict[str, bytes] = {}
-    if not db_dir.is_dir():
+    if db_dir.is_symlink() or not db_dir.is_dir():
         return targets
 
-    for root, _, files in os.walk(db_dir):
-        for f in files:
+    db_root = db_dir.resolve()
+    for root, dirs, files in os.walk(db_dir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not (Path(root) / d).is_symlink())
+        for f in sorted(files):
             if not f.endswith(".db"):
                 continue
             if f.endswith(("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")):
                 continue
             abs_p = Path(root) / f
+            if abs_p.is_symlink():
+                continue
             try:
+                if not abs_p.resolve().is_relative_to(db_root):
+                    continue
                 rel_p = abs_p.relative_to(db_dir).as_posix()
-                if abs_p.stat().st_size >= PAGE_SZ:
-                    with open(abs_p, "rb") as fp:
-                        targets[rel_p] = fp.read(PAGE_SZ)
+                page1 = _read_page1_safe(abs_p)
+                if page1 is not None:
+                    targets[rel_p] = page1
             except OSError:
                 continue
     return targets
@@ -79,14 +137,14 @@ def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
             return False
 
         process = frame.GetThread().GetProcess()
-        error = getattr(frame, "error", None)
         try:
             # lldb SBProcess.ReadMemory(addr, size, error)
             import lldb  # type: ignore
             err = lldb.SBError()
-            key_bytes = process.ReadMemory(key_ptr, 32, err)
-            if not err.Success() or len(key_bytes) != 32:
+            raw_key = process.ReadMemory(key_ptr, 32, err)
+            if not err.Success() or not raw_key or not isinstance(raw_key, (bytes, bytearray)) or len(raw_key) != 32:
                 return False
+            key_bytes = bytes(raw_key)
         except Exception:
             return False
 
@@ -120,49 +178,85 @@ def grab_key_from_frame(frame: Any, state: Dict[str, Any]) -> bool:
 def verify_keys_file(keys_file: Path, db_dir: Path) -> Dict[str, bool]:
     """Verify keys in JSON file against actual Page 1 headers in db_dir."""
     results: Dict[str, bool] = {}
-    if not keys_file.is_file() or not db_dir.is_dir():
+    if keys_file.is_symlink() or not keys_file.is_file() or db_dir.is_symlink() or not db_dir.is_dir():
         return results
 
     try:
-        with open(keys_file, "r", encoding="utf-8") as f:
+        with open_private_input(keys_file, require_owner=True) as f:
             data = json.load(f)
     except Exception as e:
-        logger.error("Failed to parse keys file: %s", e)
+        logger.error("Failed to parse keys file: %s", type(e).__name__)
+        return results
+
+    if not isinstance(data, dict):
         return results
 
     for rel_path, key_info in data.items():
-        db_path = db_dir / rel_path
-        if not db_path.is_file() or db_path.stat().st_size < PAGE_SZ:
+        if not isinstance(rel_path, str) or rel_path.startswith("_"):
+            continue
+        db_path = _resolve_contained_db(db_dir, rel_path)
+        if db_path is None:
             results[rel_path] = False
             continue
 
-        raw_key = key_info["enc_key"] if isinstance(key_info, dict) else key_info
+        raw_key = key_info.get("enc_key") if isinstance(key_info, dict) else key_info
+        if not isinstance(raw_key, str):
+            results[rel_path] = False
+            continue
         try:
-            key_bytes = bytes.fromhex(raw_key)
+            key_bytes = bytes.fromhex(raw_key.strip())
         except ValueError:
             results[rel_path] = False
             continue
-
-        try:
-            with open(db_path, "rb") as f:
-                page1 = f.read(PAGE_SZ)
-            results[rel_path] = verify_page1_hmac(page1, key_bytes)
-        except OSError:
+        if len(key_bytes) != 32:
             results[rel_path] = False
+            continue
+
+        page1 = _read_page1_safe(db_path)
+        if page1 is None:
+            results[rel_path] = False
+            continue
+        results[rel_path] = verify_page1_hmac(page1, key_bytes)
 
     return results
 
 
 def find_wechat_pid() -> Optional[int]:
     """Find running WeChat PID via pgrep."""
+    owner = invoking_user_owner()
+    uid = owner[0] if owner is not None else os.geteuid()
     try:
-        res = subprocess.run(["pgrep", "-x", "WeChat"], capture_output=True, text=True)
+        res = subprocess.run(
+            ["pgrep", "-u", str(uid), "-x", "WeChat"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
         if res.returncode == 0 and res.stdout.strip():
             pids = res.stdout.strip().split()
             return int(pids[0])
     except Exception:
         pass
     return None
+
+
+def _validate_extracted_entries(raw: Any) -> Dict[str, Dict[str, str]]:
+    if not isinstance(raw, dict):
+        return {}
+    validated: Dict[str, Dict[str, str]] = {}
+    for rel, info in raw.items():
+        if not isinstance(rel, str) or not rel or rel.startswith("_") or "\\" in rel:
+            continue
+        rel_p = Path(rel)
+        if rel_p.is_absolute() or ".." in rel_p.parts:
+            continue
+        if not isinstance(info, dict):
+            continue
+        enc_key = info.get("enc_key")
+        if not isinstance(enc_key, str) or not _HEX64_RE.fullmatch(enc_key.strip()):
+            continue
+        validated[rel] = {"enc_key": enc_key.strip().lower()}
+    return validated
 
 
 def run_lldb_extraction(
@@ -172,29 +266,49 @@ def run_lldb_extraction(
     timeout_seconds: int = 180,
 ) -> Dict[str, str]:
     """Launch LLDB process attached to WeChat, extract keys via breakpoints, and save JSON."""
-    target_pid = pid or find_wechat_pid()
-    if not target_pid:
+    target_pid = pid if pid is not None else find_wechat_pid()
+    if target_pid is None or isinstance(target_pid, bool) or target_pid <= 0:
         raise RuntimeError("WeChat process is not running. Please start WeChat first.")
 
     target_dbs = collect_target_databases(db_dir)
     if not target_dbs:
-        logger.warning("No .db files found in %s", db_dir)
+        logger.warning("No .db files found in target database directory")
         return {}
 
     with tempfile.TemporaryDirectory(prefix="wechat-keys-") as work_dir:
-        staged_keys = Path(work_dir) / "keys.json"
+        work_path = Path(work_dir)
+        os.chmod(work_path, 0o700)
+        staged_keys = work_path / "keys.json"
         _capture_lldb_keys(target_pid, db_dir, target_dbs, staged_keys, timeout_seconds)
+        if staged_keys.is_symlink():
+            return {}
         try:
             with staged_keys.open(encoding="utf-8") as source:
                 raw = json.load(source)
         except (OSError, ValueError):
             return {}
 
-        if not raw:
+        validated_new = _validate_extracted_entries(raw)
+        if not validated_new:
             return {}
+
+        merged: Dict[str, Any] = {}
+        if output_keys_file.exists() or output_keys_file.is_symlink():
+            try:
+                with open_private_input(output_keys_file, require_owner=True) as existing_fh:
+                    existing_data = json.load(existing_fh)
+            except FileNotFoundError:
+                existing_data = {}
+            except (OSError, ValueError) as exc:
+                raise ValueError("Refusing to overwrite unreadable or invalid keys file") from exc
+            if not isinstance(existing_data, dict):
+                raise ValueError("Refusing to overwrite non-object JSON keys file")
+            merged.update(existing_data)
+
+        merged.update(validated_new)
         with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
-            json.dump(raw, output, indent=2)
-        return {rel: info["enc_key"] for rel, info in raw.items()}
+            json.dump(merged, output, indent=2)
+        return {rel: info["enc_key"] for rel, info in validated_new.items()}
 
 
 def _capture_lldb_keys(
@@ -204,11 +318,19 @@ def _capture_lldb_keys(
     staged_keys: Path,
     timeout_seconds: int,
 ) -> None:
-    # Create temporary python script for LLDB to execute
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as script_file:
+    # Create temporary python script inside private 0o700 work_dir for LLDB to execute
+    with tempfile.NamedTemporaryFile(
+        "w",
+        suffix=".py",
+        dir=staged_keys.parent,
+        delete=False,
+        encoding="utf-8",
+    ) as script_file:
+        os.fchmod(script_file.fileno(), 0o600)
         script_code = f"""
 import lldb
 import json
+import os
 import struct
 import hashlib
 import hmac as hmac_mod
@@ -241,9 +363,11 @@ db_pages = {{}}
 db_dir = Path({json.dumps(str(db_dir))})
 for rel in {json.dumps(list(target_dbs.keys()))}:
     p = db_dir / rel
-    if p.is_file() and p.stat().st_size >= PAGE_SZ:
+    if not p.is_symlink() and p.is_file() and p.stat().st_size >= PAGE_SZ:
         with open(p, "rb") as f:
-            db_pages[rel] = f.read(PAGE_SZ)
+            page1 = f.read(PAGE_SZ)
+        if len(page1) == PAGE_SZ:
+            db_pages[rel] = page1
 
 discovered = {{}}
 seen_keys = set()
@@ -264,9 +388,10 @@ def bp_callback(frame, bp_loc, dict_):
 
     process = frame.GetThread().GetProcess()
     err = lldb.SBError()
-    key_bytes = process.ReadMemory(key_ptr, 32, err)
-    if not err.Success() or len(key_bytes) != 32:
+    raw_key = process.ReadMemory(key_ptr, 32, err)
+    if not err.Success() or not raw_key or len(raw_key) != 32:
         return False
+    key_bytes = bytes(raw_key)
     if key_bytes in seen_keys:
         return False
     seen_keys.add(key_bytes)
@@ -276,10 +401,25 @@ def bp_callback(frame, bp_loc, dict_):
             continue
         if verify_page1(p1, key_bytes):
             discovered[rel] = {{"enc_key": key_bytes.hex()}}
-            with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False) as out_f:
-                json.dump(discovered, out_f, indent=2)
-            Path(out_f.name).replace(output_path)
+            tmp_name = None
+            try:
+                with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
+                    tmp_name = out_f.name
+                    os.fchmod(out_f.fileno(), 0o600)
+                    json.dump(discovered, out_f, indent=2)
+                    out_f.flush()
+                Path(tmp_name).replace(output_path)
+                tmp_name = None
+            finally:
+                if tmp_name is not None:
+                    Path(tmp_name).unlink(missing_ok=True)
 
+    if db_pages and len(discovered) >= len(db_pages):
+        try:
+            process.Detach()
+        except Exception:
+            pass
+        return True
     return False
 """
         script_file.write(script_code)
@@ -291,7 +431,7 @@ def bp_callback(frame, bp_loc, dict_):
             "-p",
             str(target_pid),
             "-o",
-            f"command script import {script_file_path}",
+            f"command script import {shlex.quote(str(script_file_path))}",
             "-o",
             "breakpoint set -n CCCrypt -F bp_callback",
             "-o",
@@ -299,11 +439,13 @@ def bp_callback(frame, bp_loc, dict_):
             "-o",
             "continue",
             "-o",
+            "process detach",
+            "-o",
             "quit",
         ]
         subprocess.run(lldb_cmd, timeout=timeout_seconds, capture_output=True)
     except Exception as e:
-        logger.error("LLDB execution error: %s", e)
+        logger.error("LLDB execution error: %s", type(e).__name__)
     finally:
         try:
             os.unlink(script_file_path)

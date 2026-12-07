@@ -16,15 +16,19 @@
 """Parameterized 4-stage editorial summary pipeline (Understand, Check, Write, Visual)."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 from wechat_mcp import __version__
+from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.summary.schema import (
     CheckStageSchema,
     Citation,
@@ -40,6 +44,9 @@ logger = logging.getLogger("wechat_mcp.summary.pipeline")
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
 MAX_INPUT_CHARS = 50_000
+MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB response cap
+_STDLIB_URLOPEN = urllib.request.urlopen
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Generic, sanitized editorial prompts with zero proprietary identifiers
 UNDERSTAND_SYSTEM_PROMPT = (
@@ -57,6 +64,94 @@ WRITE_SYSTEM_PROMPT = (
     "Respond strictly in valid JSON matching schema: "
     '{"headline": str, "editorial_summary": str, "target_tone": str, "reading_time_minutes": int, "key_takeaways": list[str]}.'
 )
+
+
+def _check_global_ip(addr_str: str) -> None:
+    ip = ipaddress.ip_address(addr_str)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if (
+        (not ip.is_global)
+        or ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        raise ValueError("Blocked non-global target IP address")
+
+
+def _validate_base_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"Unsupported summary base URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL userinfo is not permitted in summary base URL")
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("Missing hostname in summary base URL")
+    _ = parsed.port
+
+    if scheme == "http":
+        if host not in _LOOPBACK_HOSTS:
+            raise ValueError("Plain HTTP summary base URL is only permitted for loopback hosts")
+    else:
+        if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+            raise ValueError("Blocked local hostname for HTTPS summary base URL")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            _check_global_ip(host)
+
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _validate_redirect_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"Blocked non-HTTP redirect scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL userinfo is not permitted in HTTP redirect")
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("Missing hostname in HTTP redirect")
+    port = parsed.port
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost"):
+        raise ValueError("Blocked local redirect hostname")
+    try:
+        _check_global_ip(host)
+    except ValueError as exc:
+        if "Blocked non-global" in str(exc):
+            raise
+        try:
+            infos = socket.getaddrinfo(
+                host,
+                port or (443 if scheme == "https" else 80),
+                type=socket.SOCK_STREAM,
+            )
+        except socket.gaierror:
+            infos = []
+        for _fam, _stype, _proto, _canon, sockaddr in infos:
+            _check_global_ip(str(sockaddr[0]).split("%", 1)[0])
+    return urllib.parse.urlunsplit((scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        joined = urllib.parse.urljoin(req.full_url, newurl)
+        validated = _validate_redirect_url(joined)
+        new_req = super().redirect_request(req, fp, code, msg, headers, validated)
+        if new_req is not None:
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for hkey in list(hdr_dict.keys()):
+                    if hkey.lower() in ("authorization", "cookie", "proxy-authorization"):
+                        hdr_dict.pop(hkey, None)
+        return new_req
 
 
 def clean_json_response(raw: str) -> Dict[str, Any]:
@@ -91,24 +186,30 @@ class SummaryPipeline:
         self.api_key = (
             api_key if api_key is not None else os.environ.get("WECHAT_SUMMARY_API_KEY", "")
         )
-        self.base_url = (
-            base_url if base_url is not None else os.environ.get("WECHAT_SUMMARY_BASE_URL", DEFAULT_BASE_URL)
-        )
-        self.model = (
-            model if model is not None else os.environ.get("WECHAT_SUMMARY_MODEL", DEFAULT_MODEL)
-        )
+        raw_base = base_url if base_url is not None else os.environ.get("WECHAT_SUMMARY_BASE_URL")
+        self.base_url = _validate_base_url((raw_base or "").strip() or DEFAULT_BASE_URL)
+        raw_model = model if model is not None else os.environ.get("WECHAT_SUMMARY_MODEL")
+        self.model = (raw_model or "").strip() or DEFAULT_MODEL
         self.default_tone = default_tone
         self.default_template = default_template
         self.timeout = timeout
         # Determine whether to run in offline mock mode
         self.is_mock = mock or not bool(self.api_key.strip())
 
+    def _redact_error(self, err: Exception) -> str:
+        msg = redact_sensitive(str(err))
+        key = self.api_key.strip()
+        if key and key in msg:
+            msg = msg.replace(key, "[REDACTED]")
+        return msg
+
     def _call_llm(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
         """Calls external OpenAI-compatible LLM endpoint using standard urllib."""
         if self.is_mock:
             raise RuntimeError("Cannot execute network call in mock mode")
 
-        endpoint = self.base_url.rstrip("/") + "/chat/completions"
+        safe_base = _validate_base_url(self.base_url)
+        endpoint = safe_base.rstrip("/") + "/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -130,10 +231,19 @@ class SummaryPipeline:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"]["content"]
-            return clean_json_response(content)
+        if urllib.request.urlopen is not _STDLIB_URLOPEN:
+            ctx_mgr = urllib.request.urlopen(req, timeout=self.timeout)
+        else:
+            opener = urllib.request.build_opener(_SafeRedirectHandler())
+            ctx_mgr = opener.open(req, timeout=self.timeout)
+
+        with ctx_mgr as resp:
+            raw = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_LLM_RESPONSE_BYTES:
+            raise ValueError("LLM response exceeds maximum allowed size")
+        data = json.loads(raw.decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        return clean_json_response(content)
 
     def run_stage_understand(
         self,
@@ -154,7 +264,7 @@ class SummaryPipeline:
                 data = self._call_llm(UNDERSTAND_SYSTEM_PROMPT, user_msg)
                 return UnderstandStageSchema.model_validate(data)
             except Exception as e:
-                logger.warning("LLM understand stage call failed: %s; using deterministic fallback", e)
+                logger.warning("LLM understand stage call failed: %s; using deterministic fallback", self._redact_error(e))
 
         # Deterministic offline mock mode
         title = (metadata or {}).get("title") or "Understanding Multi-Shard Architectures"
@@ -199,21 +309,28 @@ class SummaryPipeline:
         valid_cits: List[Citation] = []
         rejected: List[str] = []
 
+        if not isinstance(raw_cits, list):
+            raw_cits = list(raw_cits) if raw_cits else []
+
         for c in raw_cits:
-            claim_text = c.get("claim", "")
-            raw_url = c.get("url", "")
-            source_opened = c.get("source_opened", True)
+            if not isinstance(c, dict):
+                rejected.append("Rejected malformed citation entry")
+                continue
+            claim_text = str(c.get("claim") or "")
+            raw_url = c.get("url")
+            url_str = str(raw_url).strip() if isinstance(raw_url, str) else ""
+            source_opened = bool(c.get("source_opened", True))
 
             # Verification gate: require http/https scheme and opened source
-            if not (raw_url.startswith("http://") or raw_url.startswith("https://")) or not source_opened:
-                rejected.append(f"Rejected unverified citation: '{claim_text}' via {raw_url}")
+            if not (url_str.startswith("http://") or url_str.startswith("https://")) or not source_opened:
+                rejected.append(f"Rejected unverified citation: '{claim_text}' via {url_str}")
                 continue
 
             try:
-                cit_obj = Citation(claim=claim_text, url=raw_url, source_opened=source_opened)
+                cit_obj = Citation(claim=claim_text, url=url_str, source_opened=source_opened)
                 valid_cits.append(cit_obj)
             except Exception as e:
-                rejected.append(f"{claim_text}: {e}")
+                rejected.append(f"{claim_text}: {redact_sensitive(str(e))}")
 
         verified = len(valid_cits) > 0 and len(rejected) == 0
         score = 1.0 if verified else (0.5 if valid_cits else 0.0)
@@ -249,7 +366,7 @@ class SummaryPipeline:
                 data["target_tone"] = target_tone
                 return WriteStageSchema.model_validate(data)
             except Exception as e:
-                logger.warning("LLM write stage call failed: %s; using deterministic fallback", e)
+                logger.warning("LLM write stage call failed: %s; using deterministic fallback", self._redact_error(e))
 
         editorial = f"[{target_tone.upper()}] In this guide, we analyze rolling database shards..."
         return WriteStageSchema(

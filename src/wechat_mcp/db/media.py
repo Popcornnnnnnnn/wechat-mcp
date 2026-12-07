@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
@@ -51,6 +52,89 @@ from wechat_mcp.private_files import private_output
 logger = logging.getLogger("wechat_mcp.db.media")
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
+    """Resolve relative segments strictly within *allowed_root* without following symlinks."""
+    if allowed_root.is_symlink() or not allowed_root.is_dir():
+        return None
+    try:
+        root_resolved = allowed_root.resolve()
+    except OSError:
+        return None
+
+    curr = allowed_root
+    for part in parts:
+        if not isinstance(part, str) or not part:
+            return None
+        if part.startswith(("/", "\\")) or "\\" in part or Path(part).is_absolute():
+            return None
+        rel = Path(part)
+        if ".." in rel.parts:
+            return None
+        for seg in rel.parts:
+            if seg in ("", "."):
+                continue
+            curr = curr / seg
+            if curr.is_symlink():
+                return None
+
+    try:
+        resolved = curr.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    if curr.is_symlink() or not curr.is_file():
+        return None
+    return curr
+
+
+def _read_file_safe(path: Path, max_bytes: int) -> bytes:
+    if path.is_symlink():
+        raise MediaDecodeError("Symlinked media file is not permitted")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise MediaDecodeError("Media path is not a regular file")
+        if info.st_size > max_bytes:
+            raise MediaDecodeError("Media file exceeds maximum allowed size")
+        data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise MediaDecodeError("Media file exceeds maximum allowed size")
+        return data
+
+
+def _peek_dat_header(path: Path) -> Tuple[int, str]:
+    if path.is_symlink():
+        raise OSError("Symlink not permitted")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("Not a regular file")
+        head = fh.read(16)
+        return info.st_size, detect_dat_container(head)
 
 
 def _safe_token(value: str, fallback: str = "item") -> str:
@@ -136,12 +220,13 @@ class MediaManager:
         return self._derived_image_keys
 
     def _read_keys_json(self) -> Dict[str, Any]:
-        if self.keys_file and self.keys_file.is_file():
+        if self.keys_file and not self.keys_file.is_symlink() and self.keys_file.is_file():
             try:
-                data = json.loads(self.keys_file.read_text(encoding="utf-8"))
+                raw = _read_file_safe(self.keys_file, 1024 * 1024).decode("utf-8")
+                data = json.loads(raw)
                 if isinstance(data, dict):
                     return data
-            except (OSError, ValueError):
+            except (OSError, ValueError, UnicodeDecodeError, MediaDecodeError):
                 pass
         return {}
 
@@ -154,7 +239,7 @@ class MediaManager:
         if self._db_dir is None:
             return []
         msg_dir = self._db_dir / "message"
-        if not msg_dir.is_dir():
+        if msg_dir.is_symlink() or not msg_dir.is_dir():
             return []
         return sorted(p for p in msg_dir.glob("media_*.db") if p.is_file() and not p.is_symlink())
 
@@ -205,14 +290,18 @@ class MediaManager:
     @staticmethod
     def parse_media_reference(msg: Dict[str, Any]) -> Dict[str, Any]:
         """Extract media kind, MD5 candidates, and expected byte size from a message row."""
-        base_type = int(msg.get("type") or 0)
-        content = str(msg.get("content") or "")
+        base_type = _safe_int(msg.get("type"), 0)
+        raw_content = msg.get("content")
+        if isinstance(raw_content, bytes):
+            content = raw_content.decode("utf-8", errors="replace")
+        else:
+            content = str(raw_content or "")
         idx = content.find("<")
         root: Optional[ET.Element] = None
         if idx >= 0:
             try:
                 root = ET.fromstring(content[idx:])
-            except ET.ParseError:
+            except (ET.ParseError, RecursionError, ValueError):
                 root = None
 
         if base_type == 3:
@@ -307,10 +396,16 @@ class MediaManager:
         resources: List[Dict[str, Any]] = []
         seen_paths: set[str] = set()
 
-        if hl_path is not None and hl_path.is_file() and md5_list:
+        if (
+            hl_path is not None
+            and not hl_path.is_symlink()
+            and not hl_path.parent.is_symlink()
+            and hl_path.is_file()
+            and md5_list
+        ):
             try:
                 with contextlib.closing(
-                    sqlite3.connect(f"file:{hl_path.resolve().as_posix()}?mode=ro", uri=True)
+                    sqlite3.connect(f"{hl_path.resolve().as_uri()}?mode=ro", uri=True)
                 ) as db:
                     db.row_factory = sqlite3.Row
                     tables = {
@@ -321,10 +416,12 @@ class MediaManager:
                     }
                     dir2id: Dict[int, str] = {}
                     if "dir2id" in tables:
-                        dir2id = {
-                            int(r[0]): str(r[1])
-                            for r in db.execute("SELECT rowid, username FROM dir2id;").fetchall()
-                        }
+                        for r in db.execute("SELECT rowid, username FROM dir2id;").fetchall():
+                            if r[0] is not None and r[1] is not None:
+                                try:
+                                    dir2id[int(r[0])] = str(r[1])
+                                except (TypeError, ValueError):
+                                    continue
                     if hl_table in tables:
                         placeholders = ",".join("?" for _ in md5_list)
                         rows = db.execute(
@@ -332,31 +429,40 @@ class MediaManager:
                             f"FROM {hl_table} WHERE md5 IN ({placeholders});",
                             md5_list,
                         ).fetchall()
+                        base_ok = (
+                            self.wechat_base_dir is not None
+                            and not self.wechat_base_dir.is_symlink()
+                            and not (self.wechat_base_dir / "msg").is_symlink()
+                        )
                         for r in rows:
                             fname = r["file_name"] or ""
+                            if isinstance(fname, bytes):
+                                fname = fname.decode("utf-8", errors="replace")
                             if not fname:
                                 continue
                             d1 = dir2id.get(r["dir1"], "")
                             d2 = dir2id.get(r["dir2"], "")
                             disk_path: Optional[Path] = None
-                            if self.wechat_base_dir is not None:
-                                cands: List[Path] = []
-                                if media_type == "image":
-                                    if d1 and d2:
-                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "Img" / fname)
-                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / fname)
+                            if base_ok and self.wechat_base_dir is not None:
+                                msg_root = self.wechat_base_dir / "msg"
+                                cand_specs: List[Tuple[Path, Tuple[str, ...]]] = []
+                                if media_type == "image" and d1 and d2:
+                                    attach_root = msg_root / "attach"
+                                    cand_specs.append((attach_root, (d1, d2, "Img", fname)))
+                                    cand_specs.append((attach_root, (d1, d2, fname)))
                                 elif media_type == "video":
                                     if d1:
-                                        cands.append(self.wechat_base_dir / "msg" / "video" / d1 / fname)
+                                        cand_specs.append((msg_root / "video", (d1, fname)))
                                     if d1 and d2:
-                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "Video" / fname)
+                                        cand_specs.append((msg_root / "attach", (d1, d2, "Video", fname)))
                                 elif media_type == "file":
                                     if d1:
-                                        cands.append(self.wechat_base_dir / "msg" / "file" / d1 / fname)
+                                        cand_specs.append((msg_root / "file", (d1, fname)))
                                     if d1 and d2:
-                                        cands.append(self.wechat_base_dir / "msg" / "attach" / d1 / d2 / "File" / fname)
-                                for cand in cands:
-                                    if cand.is_file():
+                                        cand_specs.append((msg_root / "attach", (d1, d2, "File", fname)))
+                                for allowed_root, segs in cand_specs:
+                                    cand = _safe_subpath(allowed_root, *segs)
+                                    if cand is not None:
                                         disk_path = cand
                                         break
                             rank, variant = (
@@ -365,13 +471,17 @@ class MediaManager:
                                 else (1, media_type)
                             )
                             container: Optional[str] = None
-                            actual_size = int(r["file_size"] or 0)
+                            actual_size = _safe_int(r["file_size"], 0)
                             if disk_path is not None:
-                                actual_size = disk_path.stat().st_size
-                                if media_type == "image":
-                                    with disk_path.open("rb") as fh:
-                                        container = detect_dat_container(fh.read(16))
-                                seen_paths.add(str(disk_path))
+                                try:
+                                    if media_type == "image":
+                                        actual_size, container = _peek_dat_header(disk_path)
+                                    else:
+                                        actual_size, _ = _peek_dat_header(disk_path)
+                                    seen_paths.add(str(disk_path))
+                                except OSError:
+                                    disk_path = None
+                                    container = None
                             res_id = f"{media_type}:{r['md5']}:{fname}"
                             resources.append(
                                 {
@@ -391,27 +501,55 @@ class MediaManager:
                 logger.debug("Error querying hardlink.db: %s", exc)
 
         # Fallback: direct disk probe under msg/attach/<chat_md5>/<YYYY-MM>/Img/
-        if media_type == "image" and self.wechat_base_dir is not None and md5_list and session:
+        if (
+            media_type == "image"
+            and self.wechat_base_dir is not None
+            and not self.wechat_base_dir.is_symlink()
+            and not (self.wechat_base_dir / "msg").is_symlink()
+            and md5_list
+            and session
+        ):
             chat_md5 = hashlib.md5(session.encode("utf-8")).hexdigest()
             ym_candidates = []
             if create_time > 0:
-                ym_candidates.append(datetime.datetime.fromtimestamp(create_time).strftime("%Y-%m"))
-            attach_chat_dir = self.wechat_base_dir / "msg" / "attach" / chat_md5
-            if attach_chat_dir.is_dir():
+                try:
+                    ym_candidates.append(datetime.datetime.fromtimestamp(create_time).strftime("%Y-%m"))
+                except (OverflowError, OSError, ValueError):
+                    pass
+            attach_root = self.wechat_base_dir / "msg" / "attach"
+            attach_chat_dir = attach_root / chat_md5
+            if (
+                not attach_root.is_symlink()
+                and not attach_chat_dir.is_symlink()
+                and attach_chat_dir.is_dir()
+            ):
+                attach_resolved = attach_root.resolve()
                 for ym in ym_candidates:
                     img_dir = attach_chat_dir / ym / attach_sub
-                    if not img_dir.is_dir():
+                    if (
+                        (attach_chat_dir / ym).is_symlink()
+                        or img_dir.is_symlink()
+                        or not img_dir.is_dir()
+                    ):
                         continue
                     for md5 in md5_list:
                         if not re.fullmatch(r"[0-9a-fA-F]{16,64}", md5):
                             continue
                         for cand in sorted(img_dir.glob(f"{md5}*")):
-                            if not cand.is_file() or str(cand) in seen_paths:
+                            if (
+                                cand.is_symlink()
+                                or not cand.is_file()
+                                or str(cand) in seen_paths
+                            ):
+                                continue
+                            try:
+                                if not cand.resolve().is_relative_to(attach_resolved):
+                                    continue
+                                cand_size, container = _peek_dat_header(cand)
+                            except OSError:
                                 continue
                             seen_paths.add(str(cand))
                             rank, variant = _image_variant(cand.name)
-                            with cand.open("rb") as fh:
-                                container = detect_dat_container(fh.read(16))
                             resources.append(
                                 {
                                     "resource_id": f"image:{md5}:{cand.name}",
@@ -420,7 +558,7 @@ class MediaManager:
                                     "file_name": cand.name,
                                     "md5": md5,
                                     "exists_locally": True,
-                                    "size": cand.stat().st_size,
+                                    "size": cand_size,
                                     "encrypted_container": container,
                                     "_rank": rank,
                                     "_path": cand,
@@ -439,9 +577,11 @@ class MediaManager:
     ) -> List[Dict[str, Any]]:
         resources: List[Dict[str, Any]] = []
         for db_path in self._media_db_paths():
+            if db_path.is_symlink() or db_path.parent.is_symlink():
+                continue
             try:
                 with contextlib.closing(
-                    sqlite3.connect(f"file:{db_path.resolve().as_posix()}?mode=ro", uri=True)
+                    sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
                 ) as db:
                     db.row_factory = sqlite3.Row
                     tables = {
@@ -475,9 +615,9 @@ class MediaManager:
                             (server_id, local_id, create_time),
                         ).fetchall()
                     for r in rows:
-                        vlen = int(r["vlen"] or 0)
+                        vlen = _safe_int(r["vlen"], 0)
                         idx = str(r["data_index"] or "0")
-                        svr = int(r["svr_id"] or server_id)
+                        svr = _safe_int(r["svr_id"], server_id)
                         resources.append(
                             {
                                 "resource_id": f"voice:{svr}:{idx}",
@@ -491,8 +631,8 @@ class MediaManager:
                                 "_rank": 0,
                                 "_db_path": db_path,
                                 "_svr_id": svr,
-                                "_local_id": int(r["local_id"] or local_id),
-                                "_create_time": int(r["create_time"] or create_time),
+                                "_local_id": _safe_int(r["local_id"], local_id),
+                                "_create_time": _safe_int(r["create_time"], create_time),
                                 "_data_index": idx,
                             }
                         )
@@ -514,16 +654,16 @@ class MediaManager:
         if ref["media_type"] == "audio":
             resources = self._query_voice_candidates(
                 session=session,
-                server_id=int(msg["server_id"] or 0),
-                local_id=int(msg["local_id"] or 0),
-                create_time=int(msg["create_time"] or 0),
+                server_id=_safe_int(msg.get("server_id"), 0),
+                local_id=_safe_int(msg.get("local_id"), 0),
+                create_time=_safe_int(msg.get("create_time"), 0),
             )
         else:
             resources = self._query_hardlink_candidates(
                 media_type=ref["media_type"],
                 md5_list=ref["md5_candidates"],
                 session=session,
-                create_time=int(msg["create_time"] or 0),
+                create_time=_safe_int(msg.get("create_time"), 0),
             )
         return msg, ref, resources
 
@@ -568,13 +708,18 @@ class MediaManager:
         disk_path = res.get("_path")
         if disk_path is not None:
             path = Path(disk_path)
-            if path.stat().st_size > max_bytes:
-                raise MediaDecodeError("Media file exceeds maximum allowed size")
-            return path.read_bytes()
+            if self.wechat_base_dir is not None:
+                base_resolved = self.wechat_base_dir.resolve()
+                if not path.resolve().is_relative_to(base_resolved):
+                    raise MediaDecodeError("Media file path escapes WeChat base directory")
+            return _read_file_safe(path, max_bytes)
         db_path = res.get("_db_path")
         if db_path is not None:
+            db_p = Path(db_path)
+            if db_p.is_symlink() or db_p.parent.is_symlink():
+                raise MediaDecodeError("Symlinked media database is not permitted")
             with contextlib.closing(
-                sqlite3.connect(f"file:{Path(db_path).resolve().as_posix()}?mode=ro", uri=True)
+                sqlite3.connect(f"{db_p.resolve().as_uri()}?mode=ro", uri=True)
             ) as db:
                 size_row = db.execute(
                     """
@@ -586,7 +731,7 @@ class MediaManager:
                 ).fetchone()
                 if not size_row or not size_row[0]:
                     raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
-                if int(size_row[0]) > max_bytes:
+                if _safe_int(size_row[0], 0) > max_bytes:
                     raise MediaDecodeError("Audio payload exceeds maximum allowed size")
                 row = db.execute(
                     """
@@ -597,7 +742,10 @@ class MediaManager:
                     (res["_svr_id"], res["_local_id"], res["_create_time"], res["_data_index"]),
                 ).fetchone()
                 if row and row[0]:
-                    return bytes(row[0])
+                    data = bytes(row[0])
+                    if len(data) > max_bytes:
+                        raise MediaDecodeError("Audio payload exceeds maximum allowed size")
+                    return data
         raise FileNotFoundError(f"Local media bytes disappeared for {res['resource_id']}")
 
     def media_status(
@@ -652,7 +800,7 @@ class MediaManager:
         until: Optional[int] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        limit = max(1, min(int(limit), 200))
+        limit = max(1, min(_safe_int(limit, 50), 200))
         candidates = self.reader.iter_media_messages(
             session=session, since=since, until=until, limit=limit
         )
@@ -665,16 +813,16 @@ class MediaManager:
             if ref["media_type"] == "audio":
                 resources = self._query_voice_candidates(
                     session=msg["session"],
-                    server_id=int(msg["server_id"] or 0),
-                    local_id=int(msg["local_id"] or 0),
-                    create_time=int(msg["create_time"] or 0),
+                    server_id=_safe_int(msg.get("server_id"), 0),
+                    local_id=_safe_int(msg.get("local_id"), 0),
+                    create_time=_safe_int(msg.get("create_time"), 0),
                 )
             else:
                 resources = self._query_hardlink_candidates(
                     media_type=ref["media_type"],
                     md5_list=ref["md5_candidates"],
                     session=msg["session"],
-                    create_time=int(msg["create_time"] or 0),
+                    create_time=_safe_int(msg.get("create_time"), 0),
                 )
             if any(r["exists_locally"] for r in resources):
                 continue
@@ -722,13 +870,13 @@ class MediaManager:
     ) -> Dict[str, Any]:
         """Annotate missing local media originals with age and server-retention risk hints."""
         now = int(time.time())
-        window = max(1, int(retention_seconds))
+        window = max(1, _safe_int(retention_seconds, 604800))
         items = self._collect_missing_originals(
             session=session, since=since, until=until, limit=limit
         )
         expired_count = 0
         for item in items:
-            ctime = int(item.get("create_time") or 0)
+            ctime = _safe_int(item.get("create_time"), 0)
             age = max(0, now - ctime) if ctime > 0 else 0
             if ctime > 0 and age >= window:
                 hint = "expired"

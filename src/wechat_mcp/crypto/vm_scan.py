@@ -21,6 +21,7 @@ import ctypes.util
 import logging
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -34,6 +35,8 @@ VM_PROT_READ = 0x01
 VM_PROT_WRITE = 0x02
 VM_REGION_BASIC_INFO_64 = 9
 CHUNK_SIZE = 2 * 1024 * 1024  # 2MB chunks
+_OVERLAP_BYTES = 99
+_UINT64_MAX = (1 << 64) - 1
 HEX_PATTERN = re.compile(rb"x'([0-9a-fA-F]{64})([0-9a-fA-F]{32})'")
 
 
@@ -41,7 +44,12 @@ class MachVMScanner:
     """Memory scanner using macOS Mach VM kernel APIs via ctypes."""
 
     def __init__(self, pid: int):
+        if sys.platform != "darwin":
+            raise OSError("MachVMScanner is only supported on macOS (darwin)")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            raise ValueError("Invalid target PID for MachVMScanner")
         self.pid = pid
+        self.task = 0
         self._libc = ctypes.CDLL(ctypes.util.find_library("c"))
         self._setup_bindings()
         self.task = self._get_task()
@@ -55,6 +63,12 @@ class MachVMScanner:
             ctypes.POINTER(ctypes.c_uint32),
         ]
         self._libc.task_for_pid.restype = ctypes.c_int
+
+        self._libc.mach_port_deallocate.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        self._libc.mach_port_deallocate.restype = ctypes.c_int
 
         self._libc.mach_vm_region.argtypes = [
             ctypes.c_uint32,
@@ -94,8 +108,30 @@ class MachVMScanner:
             )
         return task.value
 
+    def close(self) -> None:
+        """Deallocate the target Mach task port if held."""
+        task = getattr(self, "task", 0)
+        if task:
+            self.task = 0
+            try:
+                self._libc.mach_port_deallocate(self._libc.mach_task_self(), task)
+            except Exception:
+                pass
+
+    def __enter__(self) -> "MachVMScanner":
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
     def scan_for_raw_keys(self) -> List[Tuple[str, str]]:
         """Scan process writable memory regions for x'<64 hex key><32 hex salt>' patterns."""
+        if not self.task:
+            raise RuntimeError("MachVMScanner is closed")
+
         results: List[Tuple[str, str]] = []
         seen = set()
 
@@ -108,9 +144,9 @@ class MachVMScanner:
         data_ptr = ctypes.c_size_t(0)
         data_cnt = ctypes.c_uint32(0)
 
-        overlap = 99
-
         while True:
+            info_cnt.value = 9
+            object_name.value = 0
             kr = self._libc.mach_vm_region(
                 self.task,
                 ctypes.byref(address),
@@ -120,20 +156,28 @@ class MachVMScanner:
                 ctypes.byref(info_cnt),
                 ctypes.byref(object_name),
             )
+            if object_name.value:
+                self._libc.mach_port_deallocate(self._libc.mach_task_self(), object_name.value)
+                object_name.value = 0
             if kr != 0:
                 break
 
             prot = info[0]
             region_addr = address.value
             region_size = size.value
+            if region_size == 0 or region_addr > _UINT64_MAX - region_size:
+                break
 
             # Filter for readable + writable memory regions
             if (prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE):
                 curr = region_addr
                 end = region_addr + region_size
+                tail = b""
 
                 while curr < end:
                     chunk_sz = min(CHUNK_SIZE, end - curr)
+                    data_ptr.value = 0
+                    data_cnt.value = 0
                     read_kr = self._libc.mach_vm_read(
                         self.task,
                         curr,
@@ -141,25 +185,65 @@ class MachVMScanner:
                         ctypes.byref(data_ptr),
                         ctypes.byref(data_cnt),
                     )
-                    if read_kr == 0 and data_cnt.value > 0:
-                        raw_buf = ctypes.string_at(data_ptr.value, data_cnt.value)
-                        for match in HEX_PATTERN.finditer(raw_buf):
-                            key_hex = match.group(1).decode("ascii").lower()
-                            salt_hex = match.group(2).decode("ascii").lower()
-                            pair = (key_hex, salt_hex)
-                            if pair not in seen:
-                                seen.add(pair)
-                                results.append(pair)
+                    if read_kr == 0 and data_ptr.value:
+                        try:
+                            raw_buf = (
+                                ctypes.string_at(data_ptr.value, data_cnt.value)
+                                if data_cnt.value > 0
+                                else b""
+                            )
+                        finally:
+                            self._libc.mach_vm_deallocate(
+                                self._libc.mach_task_self(),
+                                data_ptr.value,
+                                data_cnt.value,
+                            )
+                        if raw_buf:
+                            search_buf = tail + raw_buf
+                            for match in HEX_PATTERN.finditer(search_buf):
+                                key_hex = match.group(1).decode("ascii").lower()
+                                salt_hex = match.group(2).decode("ascii").lower()
+                                pair = (key_hex, salt_hex)
+                                if pair not in seen:
+                                    seen.add(pair)
+                                    results.append(pair)
+                            tail = search_buf[-_OVERLAP_BYTES:]
+                        else:
+                            tail = b""
+                    else:
+                        tail = b""
 
-                        self._libc.mach_vm_deallocate(self._libc.mach_task_self(), data_ptr.value, data_cnt.value)
+                    curr += chunk_sz
 
-                    if chunk_sz <= overlap:
-                        break
-                    curr += (chunk_sz - overlap)
-
-            address.value = region_addr + region_size
+            next_addr = region_addr + region_size
+            if next_addr <= region_addr:
+                break
+            address.value = next_addr
 
         return results
+
+
+def _read_page1_no_follow(abs_p: Path) -> Optional[bytes]:
+    if abs_p.is_symlink():
+        return None
+    try:
+        fd = os.open(abs_p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size < PAGE_SZ:
+                return None
+            page1 = fh.read(PAGE_SZ)
+            return page1 if len(page1) == PAGE_SZ else None
+    except OSError:
+        return None
 
 
 def scan_process_keys(
@@ -167,35 +251,49 @@ def scan_process_keys(
     db_dir: Optional[Path] = None,
 ) -> Dict[str, str]:
     """Scan WeChat process memory for SQLCipher keys and match against databases in db_dir."""
-    target_pid = pid or find_wechat_pid()
-    if not target_pid:
+    if db_dir is None:
+        raise ValueError("db_dir is required to verify extracted process keys")
+    db_path = Path(db_dir)
+    if db_path.is_symlink() or not db_path.is_dir():
+        raise ValueError("db_dir must be an existing non-symlink directory")
+
+    target_pid = pid if pid is not None else find_wechat_pid()
+    if target_pid is None or isinstance(target_pid, bool) or target_pid <= 0:
         raise RuntimeError("WeChat process is not running.")
 
     scanner = MachVMScanner(target_pid)
-    raw_keys = scanner.scan_for_raw_keys()
+    try:
+        raw_keys = scanner.scan_for_raw_keys()
+    finally:
+        close_fn = getattr(scanner, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     if not raw_keys:
         return {}
 
-    # Match against databases
     matched_keys: Dict[str, str] = {}
-    if not db_dir or not db_dir.is_dir():
-        return {f"key_{i}": k[0] for i, k in enumerate(raw_keys)}
+    db_root = db_path.resolve()
 
     # Read salt from page 1 of each DB
     db_salts: Dict[str, Tuple[bytes, bytes]] = {}  # rel_path -> (salt_bytes, page1)
-    for root, _, files in os.walk(db_dir):
-        for f in files:
+    for root, dirs, files in os.walk(db_path, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not (Path(root) / d).is_symlink())
+        for f in sorted(files):
             if not f.endswith(".db"):
                 continue
             if f.endswith(("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")):
                 continue
             abs_p = Path(root) / f
+            if abs_p.is_symlink():
+                continue
             try:
-                rel_p = abs_p.relative_to(db_dir).as_posix()
-                if abs_p.stat().st_size >= PAGE_SZ:
-                    with open(abs_p, "rb") as fp:
-                        page1 = fp.read(PAGE_SZ)
-                        db_salts[rel_p] = (page1[:SALT_SZ], page1)
+                if not abs_p.resolve().is_relative_to(db_root):
+                    continue
+                rel_p = abs_p.relative_to(db_path).as_posix()
+                page1 = _read_page1_no_follow(abs_p)
+                if page1 is not None:
+                    db_salts[rel_p] = (page1[:SALT_SZ], page1)
             except OSError:
                 continue
 
