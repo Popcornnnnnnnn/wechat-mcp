@@ -36,11 +36,17 @@ flowchart LR
 - **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `search_multimodal_recall`, and `group_digest` prompts alongside `include_index` on `wechat_core_search_all`.
 - **Anti-recall & link summaries:** Dual-signal (`sysmsg` + vanished-body diff) recall archive plus a 4-stage group-link editorial pipeline.
 
-| WeChat Version | Key Extraction | Module | Requirements |
-|---|---|---|---|
-| **WeChat 4.0** | Mach VM memory scan | `wechat_mcp.crypto.vm_scan` | `task_for_pid` (`sudo` or entitlements) |
-| **WeChat 4.1 / 4.2** | LLDB CommonCrypto breakpoint | `wechat_mcp.crypto.lldb_keys` | `DevToolsSecurity -enable` (no SIP disable) |
-| **All 4.x** | SQLCipher 4 decrypt & query | `wechat_mcp.crypto.decrypt` | Full Disk Access for host terminal/IDE |
+### Feature Compatibility & Caveats (macOS WeChat 4.0 / 4.1 / 4.2)
+
+| Feature | 4.0 | 4.1 | 4.2 | Requirements & Caveats |
+| --- | --- | --- | --- | --- |
+| **Chats, Contacts, Groups, Favorites, Dossier, Anti-recall** | Supported | Supported | Supported | Needs **Full Disk Access** and extracted SQLCipher 4 keys in `keys.json` (`wechat_mcp.crypto.decrypt`). |
+| **Database key extraction (`keys`)** | Mach VM / LLDB | LLDB | LLDB | Stock signed WeChat uses **Hardened Runtime** (no `get-task-allow`), so macOS SIP blocks attaching LLDB/`task_for_pid` unless SIP debugging restrictions are relaxed or you attach to a debug-signed copy (`DevToolsSecurity -enable` alone is not enough on stock SIP). |
+| **Moments (`sns.db` + ISAAC-64 decrypt)** | If `sns.db` present | Verified (4.1.12) | Schema compatible | `sync --refresh` triggers **`Cmd+4`** via macOS Accessibility; `moments_cache_export` cache paths (`business/sns/bkg`, `cache/.../Sns/Video`) were verified on 4.1.12 and may differ on newer 4.2.x builds. |
+| **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Needs `WECHAT_IMAGE_AES_KEY` (`V2`) | Needs `WECHAT_IMAGE_AES_KEY` (`V2`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images require configuring `WECHAT_IMAGE_AES_KEY` (`keys` does not auto-extract it yet). |
+| **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK→WAV requires optional `wechat-mcp[media]` (`pilk`, **not bundled in the Homebrew bottle**). Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
+| **Chat videos (`media_export`)** | Supported | Supported | Supported | Exports playable local `.mp4` files from `msg/video/` unchanged (`0600`). Videos must already be downloaded/opened in WeChat; `wechat-mcp index` does not auto-index video frames/audio yet. |
+| **Outbound send & auto-reply (`send` / `reply`)** | External adapter | External adapter | External adapter | **Read-only by default.** Sending delegates to an explicitly configured external HTTP/command adapter, so version compatibility depends on your chosen send backend. |
 
 <details>
 <summary><strong>Manual setup, CLI commands &amp; MCP client config (for agents or manual install)</strong></summary>
@@ -48,7 +54,7 @@ flowchart LR
 ## Prerequisites & Install
 
 1. Grant **Full Disk Access** to your terminal/IDE under **System Settings → Privacy & Security** so it can read `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/`.
-2. Enable LLDB attachment once (for WeChat 4.1/4.2):
+2. Enable LLDB developer attachment (for `wechat-mcp keys`; note that stock Hardened Runtime WeChat binaries also require relaxed SIP debugging or a debug-signed binary copy to attach):
    ```bash
    sudo DevToolsSecurity -enable
    sudo dscl . append /Groups/_developer GroupMembership "$(whoami)"
