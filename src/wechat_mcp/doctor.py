@@ -808,6 +808,20 @@ def _check_agent_skill(home: Path) -> Dict[str, Any]:
     )
 
 
+def _is_env_only_config_error(msg: str) -> bool:
+    """Return True when a config validation error comes from env vars rather than config.json."""
+    return any(
+        token in msg
+        for token in (
+            "WECHAT_SEND_",
+            "WECHAT_REPLY_",
+            "ONEBOT_",
+            "WECHAT_LIVE_SQLCIPHER",
+            "WECHAT_EXCLUDED_",
+        )
+    )
+
+
 def run_doctor(
     config_file: Optional[str] = None,
     db_dir: Optional[str] = None,
@@ -905,9 +919,7 @@ def run_doctor(
                     fb_msg = str(fb_exc)
                     if (
                         (target_cfg_path is not None or explicit_cfg)
-                        and "WECHAT_SEND_" not in fb_msg
-                        and "WECHAT_REPLY_" not in fb_msg
-                        and "ONEBOT_" not in fb_msg
+                        and not _is_env_only_config_error(fb_msg)
                     ):
                         pre_checks.append(
                             _make_check(
@@ -921,9 +933,7 @@ def run_doctor(
                         )
             elif (
                 (explicit_cfg or (target_cfg_path is not None and target_cfg_path.is_file()))
-                and "WECHAT_SEND_" not in err_msg
-                and "WECHAT_REPLY_" not in err_msg
-                and "ONEBOT_" not in err_msg
+                and not _is_env_only_config_error(err_msg)
             ):
                 pre_checks.append(
                     _make_check(

@@ -875,3 +875,580 @@ def test_doctor_w1_diagnostics_keep_overall_ready_and_redact_secrets(
     # Never leak raw keys, passphrases, or excluded names/values
     for secret in (secret_pp, secret_db_key, secret_img_key, excluded_secret_name, "HiddenGroupABC", "confidential_tag"):
         assert secret not in serialized
+
+
+def test_p1_config_strict_privacy_validation_and_p2_doctor_env_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir = tmp_path / "db_storage"
+    (db_dir / "message").mkdir(parents=True)
+    cfg_path = tmp_path / "config.json"
+
+    for bad_payload in (
+        {"db_dir": str(db_dir), "privacy": ["not_a_dict"]},
+        {"db_dir": str(db_dir), "excluded_contacts": [None]},
+        {"db_dir": str(db_dir), "excluded_contacts": [123]},
+        {"db_dir": str(db_dir), "excluded_groups": [True]},
+        {"db_dir": str(db_dir), "privacy": {"excluded_tags": [{"name": "vip"}]}},
+    ):
+        cfg_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        with pytest.raises(WeChatConfigError):
+            load_config(config_file=str(cfg_path))
+
+    # P2 #7: valid config.json + invalid WECHAT_LIVE_SQLCIPHER env must NOT blame config_file
+    cfg_path.write_text(json.dumps({"db_dir": str(db_dir)}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("WECHAT_LIVE_SQLCIPHER", "invalid_bool_val")
+    doc = run_doctor(config_file=str(cfg_path))
+    cfg_checks = [c for c in doc["checks"] if c["id"] == "config_file"]
+    assert cfg_checks == []
+
+
+def test_p1_group_members_and_meta_map_msg_md5_and_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
+    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+        # Make team_work@chatroom have mixed visible + excluded + unresolved members and excluded owner
+        db.execute("INSERT INTO chat_room VALUES(11, 'team_work@chatroom', 'wxid_bob');")
+        db.execute("INSERT INTO name2id(rowid, username) VALUES(4, 'wxid_test_hidden');")
+        db.execute("INSERT INTO chatroom_member VALUES(11, 1), (11, 2), (11, 4), (11, 999);")
+        db.execute(
+            "INSERT INTO contact VALUES(7, 'wxid_rich', 'rich_alias', 'RichSecret', 'RichNick', 'vip');"
+        )
+        db.commit()
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_bob", "RichSecret"],
+        excluded_groups=["Confidential Ops"],
+        excluded_tags=["medical"],
+    )
+
+    real_reader = HistoryReader(dec_dir)
+    rich_tbl = md5_table("wxid_rich")
+    extra_chats = [{"username": f"wxid_pad_{i}", "display_name": f"Pad {i}"} for i in range(1040)]
+    extra_chats.append({"username": "wxid_late_hide", "display_name": "RichSecret"})
+    extra_chats.append({"username": rich_tbl, "display_name": "", "remark": "", "nick_name": ""})
+
+    class _PagedChatProxy:
+        def __init__(self, inner: HistoryReader) -> None:
+            self._inner = inner
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def list_chats(self, limit: int = 100, offset: int = 0):
+            base = self._inner.list_chats(limit=1000, offset=0)
+            combined = base + extra_chats
+            return combined[offset : offset + limit]
+
+    server = create_mcp_server(config=cfg, reader=_PagedChatProxy(real_reader))
+
+    # P1 #1: group members filters excluded members & excluded owner, and recomputes counts/pagination
+    page0 = server.call_tool_sync(
+        "wechat_core_group_members", {"group": "team_work@chatroom", "limit": 1, "offset": 0}
+    )
+    assert page0["owner"] == ""
+    assert page0["count"] == 1
+    assert page0["total"] == 2
+    assert page0["unresolved_count"] == 1
+    assert page0["has_more"] is True
+    assert [m["username"] for m in page0["members"]] == ["wxid_alice"]
+
+    page1 = server.call_tool_sync(
+        "wechat_core_group_members", {"group": "team_work@chatroom", "limit": 5, "offset": 1}
+    )
+    assert page1["count"] == 1
+    assert page1["total"] == 2
+    assert page1["has_more"] is False
+    assert [m["member_id"] for m in page1["members"]] == [999]
+
+    # P1 #2: chat >1000 excluded AND blank Msg_<md5> did not clobber wxid_rich metadata
+    late_blocked = server.call_tool_sync("wechat_core_messages", {"session": "wxid_late_hide"})
+    assert late_blocked["excluded"] is True
+    rich_tbl_blocked = server.call_tool_sync("wechat_core_messages", {"session": rich_tbl})
+    assert rich_tbl_blocked["excluded"] is True
+
+    real_reader.shards.close()
+
+
+def test_p1_dossier_and_prompts_privacy_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.db.favorites import FavoritesReader as _FavReader
+
+    dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
+    with sqlite3.connect(dec_dir / "contact" / "contact.db") as db:
+        db.execute("INSERT INTO chat_room VALUES(11, 'team_work@chatroom', 'wxid_alice');")
+        db.execute("INSERT INTO chat_room VALUES(12, 'secret_ops@chatroom', 'wxid_alice');")
+        db.execute("INSERT INTO chatroom_member VALUES(11, 1), (12, 1);")
+        db.execute(
+            "INSERT INTO contact VALUES(8, 'wxid_alice_hide', 'ahide', 'Alice Hidden', 'Alice2', '');"
+        )
+        db.commit()
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_bob", "Alice Hidden"],
+        excluded_groups=["secret_ops@chatroom"],
+        excluded_tags=["medical"],
+    )
+    reader = HistoryReader(dec_dir)
+
+    orig_list_fav = _FavReader.list_favorites
+
+    def _patched_favs(self, limit=50, offset=0, fav_type=None, tag=None, since=None, until=None):
+        res = orig_list_fav(self, limit=limit, offset=offset, fav_type=fav_type, tag=tag, since=since, until=until)
+        res["favorites"].append(
+            {
+                "local_id": 999,
+                "type_name": "link",
+                "title": "Hidden room favorite leak",
+                "url": "https://secret.example",
+                "update_time": 1780000490,
+                "from_user": "wxid_alice",
+                "from_name": "Alice",
+                "chat": "secret_ops@chatroom",
+                "chat_name": "Confidential Ops",
+            }
+        )
+        return res
+
+    monkeypatch.setattr(_FavReader, "list_favorites", _patched_favs)
+    server = create_mcp_server(config=cfg, reader=reader)
+
+    # P1 #3: resource_dossier & pre_meeting_brief strip hidden candidates, shared_groups & hidden favorites
+    async def _read_dossier() -> dict:
+        items = await server.read_resource("wechat-core://dossier/Alice")
+        return json.loads(items[0].content)
+
+    dossier_res = asyncio.run(_read_dossier())
+    assert dossier_res["found"] is True
+    assert dossier_res["contact"]["username"] == "wxid_alice"
+    assert all(c["username"] != "wxid_alice_hide" for c in dossier_res["candidates"])
+    assert [g["username"] for g in dossier_res["shared_groups"]] == ["team_work@chatroom"]
+    assert dossier_res["relationship"]["shared_group_count"] == 1
+    assert all("Hidden room favorite leak" not in f["title"] for f in dossier_res["favorites"])
+
+    async def _get_prompt(name: str, args: dict) -> str:
+        res = await server.get_prompt(name, args)
+        return res.messages[0].content.text
+
+    brief = asyncio.run(_get_prompt("pre_meeting_brief", {"contact": "Alice"}))
+    assert "secret_ops@chatroom" not in brief
+    assert "Hidden room favorite leak" not in brief
+    assert "team_work@chatroom" in brief
+
+    # CLI dossier also honors PrivacyPolicy
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "db_dir": str(dec_dir),
+                "decrypted_dir": str(dec_dir),
+                "excluded_contacts": ["wxid_bob", "Alice Hidden"],
+                "excluded_groups": ["secret_ops@chatroom"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    r_dos = runner.invoke(main, ["--config", str(cfg_file), "dossier", "Alice", "--db-dir", str(dec_dir), "--json"])
+    assert r_dos.exit_code == 0, r_dos.output
+    dos_cli = json.loads(r_dos.output)
+    assert [g["username"] for g in dos_cli["shared_groups"]] == ["team_work@chatroom"]
+    assert all(c["username"] != "wxid_alice_hide" for c in dos_cli["candidates"])
+
+    # P1 #4: prompt_group_digest resolves DMs as non-groups so excluded_contacts blocks DMs too
+    dm_digest = asyncio.run(_get_prompt("group_digest", {"group": "wxid_bob"}))
+    assert "excluded by privacy policy" in dm_digest
+    dm_by_name = asyncio.run(_get_prompt("group_digest", {"group": "Bob"}))
+    assert "excluded by privacy policy" in dm_by_name
+    room_blocked = asyncio.run(_get_prompt("group_digest", {"group": "Confidential Ops"}))
+    assert "excluded by privacy policy" in room_blocked
+    room_ok = asyncio.run(_get_prompt("group_digest", {"group": "Engineering Team"}))
+    assert "Team deploy checklist ready" in room_ok
+
+    reader.shards.close()
+
+
+def test_p1_moments_media_events_and_p2_search_all_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+    cfg = Config(
+        db_dir=dec_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=dec_dir,
+        decoded_image_dir=tmp_path / "decoded_images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_self",
+        excluded_contacts=["wxid_bob", "Secret Remark"],
+        excluded_groups=["Confidential Ops"],
+        excluded_tags=["medical"],
+    )
+    reader = HistoryReader(dec_dir)
+
+    class _FakeJournal:
+        def drain(self, cursor=None, limit=100, chatroom_id=None):
+            return [{"seq": 1, "chatroom_id": chatroom_id, "text": "secret event"}]
+
+        def head(self, chatroom_id=None):
+            return {"head_cursor": "1"}
+
+    class _FakeMedia:
+        def media_status(self, group, source_server_id, verify_after_open=False):
+            raise AssertionError("media_status must not run for excluded session")
+
+        def media_inbox(self, session="", since=0, until=None, limit=50):
+            return {
+                "schema": "wechat.core.v1",
+                "media_schema": "wechat.media.v1",
+                "items": [
+                    {"session": "wxid_bob", "server_id": "1"},
+                    {"session": "secret_ops@chatroom", "server_id": "2"},
+                    {"session": "wxid_alice", "server_id": "3"},
+                ],
+                "total": 3,
+                "freshness": 1,
+            }
+
+        def media_retention(self, session="", since=0, until=None, limit=50, retention_seconds=604800):
+            return {
+                "schema": "wechat.core.v1",
+                "media_schema": "wechat.media.v1",
+                "items": [
+                    {"session": "wxid_bob", "server_id": "1", "expired": True, "age_seconds": 999999},
+                    {"session": "wxid_alice", "server_id": "3", "expired": False, "age_seconds": 10},
+                ],
+                "total": 2,
+                "expired": 1,
+                "retention_seconds": retention_seconds,
+                "freshness": 1,
+            }
+
+        def export_media(self, resource_id, session, source_server_id):
+            raise AssertionError("export_media must not run for excluded session")
+
+        def derive_audio(self, resource_id, session, source_server_id):
+            raise AssertionError("derive_audio must not run for excluded session")
+
+        def derive_image(self, resource_id, session, source_server_id):
+            raise AssertionError("derive_image must not run for excluded session")
+
+    server = create_mcp_server(
+        config=cfg,
+        reader=reader,
+        journal=_FakeJournal(),
+        media_manager=_FakeMedia(),
+    )
+
+    # Mock Moments data inside the server closure by patching MomentsReader methods before create_mcp_server
+    from wechat_mcp.db.moments import MomentsReader as _MomentsReader
+
+    fake_posts = [
+        {"tid": 1, "user_name": "wxid_bob", "nickname": "Bob", "text": "Bob secret moment", "create_time": 100},
+        {"tid": 2, "user_name": "wxid_test_hidden", "nickname": "Hidden Tag", "text": "Tag secret moment", "create_time": 99},
+        {"tid": 3, "user_name": "wxid_alice", "nickname": "Alice", "text": "Alice public moment", "create_time": 98},
+    ]
+    monkeypatch.setattr(_MomentsReader, "_all", lambda self: fake_posts)
+    monkeypatch.setattr(
+        _MomentsReader,
+        "posts",
+        lambda self, limit=20, offset=0, user=None, since=0, until=None: {
+            "schema": "wechat.core.v1",
+            "posts": fake_posts[offset : offset + limit],
+            "total": len(fake_posts),
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + limit < len(fake_posts),
+            "freshness": 1,
+        },
+    )
+    monkeypatch.setattr(
+        _MomentsReader,
+        "search",
+        lambda self, query, limit=20, offset=0, user=None: {
+            "schema": "wechat.core.v1",
+            "query": query,
+            "posts": fake_posts[offset : offset + limit],
+            "matches": len(fake_posts),
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + limit < len(fake_posts),
+        },
+    )
+    monkeypatch.setattr(
+        _MomentsReader,
+        "export_image",
+        lambda self, tid, media_id=None, output_dir=None, prefer_thumb=False: (_ for _ in ()).throw(
+            AssertionError("export_image must not run for excluded author")
+        )
+        if tid in (1, 2)
+        else {"schema": "wechat.core.v1", "status": "ok", "tid": tid},
+    )
+
+    # P1 #5: Moments
+    mom = server.call_tool_sync("wechat_core_moments", {"limit": 1, "offset": 0})
+    assert [p["tid"] for p in mom["posts"]] == [3]
+    assert mom["has_more"] is False
+    mom_user = server.call_tool_sync("wechat_core_moments", {"user": "wxid_bob"})
+    assert mom_user["excluded"] is True and mom_user["posts"] == []
+    mom_srch = server.call_tool_sync("wechat_core_moments_search", {"query": "moment", "limit": 5})
+    assert [p["tid"] for p in mom_srch["posts"]] == [3]
+    assert server.call_tool_sync("wechat_core_moments_image_export", {"tid": 1})["excluded"] is True
+    assert server.call_tool_sync("wechat_core_moments_image_export", {"tid": 3})["status"] == "ok"
+
+    # P1 #5: Events & Media
+    ev = server.call_tool_sync("wechat_core_events", {"group": "secret_ops@chatroom"})
+    assert ev["excluded"] is True and ev["events"] == []
+    ev_dm = server.call_tool_sync("wechat_core_events", {"group": "wxid_bob"})
+    assert ev_dm["excluded"] is True and ev_dm["events"] == []
+
+    ms = server.call_tool_sync("wechat_core_media_status", {"group": "wxid_bob", "source_server_id": "1"})
+    assert ms["excluded"] is True and ms["found_message"] is False
+
+    inbox_explicit = server.call_tool_sync("wechat_core_media_inbox", {"session": "wxid_bob"})
+    assert inbox_explicit["excluded"] is True and inbox_explicit["items"] == []
+    inbox_all = server.call_tool_sync("wechat_core_media_inbox", {"session": ""})
+    assert [i["session"] for i in inbox_all["items"]] == ["wxid_alice"]
+    assert inbox_all["total"] == 1
+
+    ret_all = server.call_tool_sync("wechat_core_media_retention", {"session": ""})
+    assert [i["session"] for i in ret_all["items"]] == ["wxid_alice"]
+    assert ret_all["expired"] == 0 and ret_all["total"] == 1
+
+    for tool_name in ("wechat_core_media_export", "wechat_core_audio_derive", "wechat_core_image_derive"):
+        err_res = server.call_tool_sync(
+            tool_name, {"resource_id": "r1", "session": "wxid_bob", "source_server_id": "1"}
+        )
+        assert err_res["schema"] == "wechat.core.error.v1"
+        assert err_res["error_type"] == "PrivacyPolicyExcluded"
+
+    # P2 #1: search_all does not leak hidden scanned count and clamps limit=0
+    hidden_only = server.call_tool_sync("wechat_core_search_all", {"query": "Remark-excluded", "limit": 10})
+    assert hidden_only["matches"] == 0
+    assert hidden_only["scanned"] == 0
+    zero_lim = server.call_tool_sync("wechat_core_search_all", {"query": "budget", "limit": 0})
+    assert zero_lim["matches"] >= 1
+
+    # P2 #1: pagination rescues visible index/favorite hits buried past excluded hits
+    class _StarvedIdx:
+        def search(self, query, limit=20, offset=0):
+            items = [{"session": "wxid_bob", "metadata": {"table": md5_table("wxid_bob")}}] * 4 + [
+                {"session": "wxid_alice", "metadata": {"table": md5_table("wxid_alice")}}
+            ]
+            return {"results": items[offset : offset + limit]}
+
+        def stats(self):
+            return {"exists": False}
+
+    class _StarvedFavs:
+        def available(self):
+            return True
+
+        def search_favorites(self, query, limit=20, offset=0):
+            items = [{"from_user": "wxid_bob", "chat": "wxid_bob", "title": f"hid{i}"} for i in range(4)] + [
+                {"from_user": "wxid_alice", "chat": "wxid_alice", "title": "vis"}
+            ]
+            return {"favorites": items[offset : offset + limit]}
+
+    class _MockStarvedReader:
+        def __init__(self, inner: HistoryReader) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+        def search_messages(self, query: str, limit: int = 20, session: str = ""):
+            if limit >= 250:
+                hits = [
+                    {"table": md5_table("wxid_bob"), "content": f"hidden {i}"}
+                    for i in range(limit - 1)
+                ]
+                hits.append({"table": md5_table("wxid_alice"), "content": "visible deep hit"})
+                return hits
+            return [
+                {"table": md5_table("wxid_bob"), "content": f"hidden {i}"}
+                for i in range(limit)
+            ]
+
+    # Verify index & favorite starvation directly on MultimodalIndex / FavoritesReader mocks
+    with patch("wechat_mcp.mcp.server.MultimodalIndex", return_value=_StarvedIdx()), patch(
+        "wechat_mcp.mcp.server.FavoritesReader", return_value=_StarvedFavs()
+    ):
+        s2 = create_mcp_server(config=cfg, reader=_MockStarvedReader(reader))
+        s2_res = s2.call_tool_sync("wechat_core_search_all", {"query": "hit", "limit": 2, "include_index": True})
+        assert len(s2_res["results"]) == 1
+        assert s2_res["results"][0]["content"] == "visible deep hit"
+        assert len(s2_res["index_results"]) == 1
+        assert s2_res["index_results"][0]["session"] == "wxid_alice"
+        assert [f["title"] for f in s2_res["favorite_results"]] == ["vis"]
+
+    reader.shards.close()
+
+
+def test_p1_p2_cli_keys_timeline_redaction_and_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.cli import _redact_key_cli_error
+
+    # P2 #2: hex redaction across underscore boundaries
+    raw_hex = "ab" * 32
+    redacted = _redact_key_cli_error(ValueError(f"bad key_{raw_hex}_tail"))
+    assert raw_hex not in redacted
+    assert "key_[REDACTED_HEX]_tail" in redacted
+
+    # P1 #7 & P2 #5: timeline nonexistent db_dir, invalid limit, --include-hidden metadata
+    runner = CliRunner()
+    r_missing = runner.invoke(main, ["timeline", "--db-dir", str(tmp_path / "no_such_dir")])
+    assert r_missing.exit_code != 0
+
+    dec_dir = _build_rich_decrypted_db(tmp_path / "decrypted")
+    r_bad_lim = runner.invoke(main, ["timeline", "--db-dir", str(dec_dir), "--limit", "0"])
+    assert r_bad_lim.exit_code != 0
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_bob")
+    r_inc_json = runner.invoke(
+        main, ["timeline", "--db-dir", str(dec_dir), "--include-hidden", "--json"]
+    )
+    assert r_inc_json.exit_code == 0, r_inc_json.output
+    inc_payload = json.loads(r_inc_json.output)
+    assert inc_payload["meta"]["privacy_bypassed"] is True
+
+    r_inc_txt = runner.invoke(main, ["timeline", "--db-dir", str(dec_dir), "--include-hidden"])
+    assert r_inc_txt.exit_code == 0
+    assert "privacy hide-list" in r_inc_txt.output
+
+    # P2 #3 & P2 #4: --passphrase-file (hex + raw 32 bytes), account_root normalization, --json on vm & image-keys-only
+    passphrase = bytes(range(1, 33))
+    salt_msg = os.urandom(16)
+    acct_root = tmp_path / "wxid_acct"
+    db_dir = acct_root / "db_storage"
+    (db_dir / "message").mkdir(parents=True)
+    k_msg = _write_passphrase_shard(
+        db_dir / "message" / "message_0.db",
+        passphrase,
+        salt_msg,
+        "CREATE TABLE MSG(id INT);",
+    )
+
+    pp_hex_file = tmp_path / "pp_hex.key"
+    pp_hex_file.write_text(f"0x{passphrase.hex()}\n", encoding="utf-8")
+    pp_hex_file.chmod(0o644)
+    keys_pp_out = tmp_path / "keys_pp.json"
+    r_ppf = runner.invoke(
+        main,
+        [
+            "keys",
+            "--passphrase-file",
+            str(pp_hex_file),
+            "--db-dir",
+            str(acct_root),  # account root normalized to db_storage/
+            "--output",
+            str(keys_pp_out),
+            "--json",
+        ],
+    )
+    assert r_ppf.exit_code == 0, r_ppf.output
+    assert (pp_hex_file.stat().st_mode & 0o777) == 0o600
+    assert json.loads(r_ppf.output)["verified_dbs"] == ["message/message_0.db"]
+    assert passphrase.hex() not in r_ppf.output and k_msg.hex() not in r_ppf.output
+
+    pp_raw_file = tmp_path / "pp_raw.key"
+    pp_raw_file.write_bytes(passphrase)
+    pp_raw_file.chmod(0o600)
+    keys_raw_out = tmp_path / "keys_raw.json"
+    r_raw = runner.invoke(
+        main,
+        ["keys", "--passphrase-file", str(pp_raw_file), "--db-dir", str(db_dir), "--output", str(keys_raw_out), "--json"],
+    )
+    assert r_raw.exit_code == 0, r_raw.output
+    assert json.loads(r_raw.output)["verified_dbs"] == ["message/message_0.db"]
+
+    # Reject symlinked passphrase file
+    pp_link = tmp_path / "pp_link.key"
+    pp_link.symlink_to(pp_hex_file)
+    r_link = runner.invoke(
+        main,
+        ["keys", "--passphrase-file", str(pp_link), "--db-dir", str(db_dir), "--json"],
+    )
+    assert r_link.exit_code == 1
+
+    # --passphrase-hex warns in stderr/text and sets warning in JSON
+    r_hex_txt = runner.invoke(
+        main,
+        ["keys", "--passphrase-hex", passphrase.hex(), "--db-dir", str(db_dir), "--output", str(keys_raw_out)],
+    )
+    assert r_hex_txt.exit_code == 0
+    assert "shell history" in r_hex_txt.output
+    r_hex_json = runner.invoke(
+        main,
+        ["keys", "--passphrase-hex", passphrase.hex(), "--db-dir", str(db_dir), "--output", str(keys_raw_out), "--json"],
+    )
+    assert "warning" in json.loads(r_hex_json.output)
+
+    # P2 #4: --image-keys-only --json & --method vm --json merge without echoing secrets
+    fake_img_key = "11" * 8
+    fake_xor_key = 0x5A
+    keys_vm_out = tmp_path / "keys_vm.json"
+    keys_vm_out.write_text(json.dumps({"_existing": "keep_me"}), encoding="utf-8")
+    with patch(
+        "wechat_mcp.crypto.image_keys.derive_v2_image_keys",
+        return_value={"image_aes_key": fake_img_key, "image_xor_key": fake_xor_key, "verified_samples": 2},
+    ):
+        r_img = runner.invoke(
+            main,
+            ["keys", "--image-keys-only", "--db-dir", str(acct_root), "--output", str(keys_vm_out), "--json"],
+        )
+        assert r_img.exit_code == 0, r_img.output
+        assert fake_img_key not in r_img.output
+        assert json.loads(r_img.output)["verified_samples"] == 2
+
+    with (
+        patch("wechat_mcp.crypto.lldb_keys.find_wechat_pid", return_value=4321),
+        patch("wechat_mcp.crypto.vm_scan.scan_process_keys", return_value={"message/message_0.db": k_msg.hex()}),
+        patch("wechat_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None),
+    ):
+        r_vm = runner.invoke(
+            main,
+            ["keys", "--method", "vm", "--db-dir", str(acct_root), "--output", str(keys_vm_out), "--json"],
+        )
+        assert r_vm.exit_code == 0, r_vm.output
+        assert k_msg.hex() not in r_vm.output
+        vm_json = json.loads(r_vm.output)
+        assert vm_json["extracted_dbs"] == ["message/message_0.db"]
+        merged = json.loads(keys_vm_out.read_text(encoding="utf-8"))
+        assert merged["_existing"] == "keep_me"
+        assert merged["message/message_0.db"]["enc_key"] == k_msg.hex()
+
+    # P2 #3: SKILL.md no longer labels --shadow-bootstrap/--import as v0.4.0 on rule 3
+    skill_md = (Path(__file__).resolve().parents[1] / "skills" / "wechat-mcp" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "v0.4.0 `--shadow-bootstrap`" not in skill_md
+    assert "--passphrase-file" in skill_md
+

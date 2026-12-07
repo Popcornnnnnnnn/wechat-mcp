@@ -375,7 +375,14 @@ def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
     """Parse excluded_contacts/groups/tags from list/tuple or comma-separated string."""
     if raw is None:
         return []
-    if isinstance(raw, bool) or not isinstance(raw, (str, list, tuple, set)):
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if not isinstance(item, str):
+                raise WeChatConfigError(
+                    f"Invalid {field_name} entry: expected string, got {type(item).__name__}"
+                )
+        return list(_parse_entries(raw))
+    if not isinstance(raw, str):
         raise WeChatConfigError(
             f"Invalid {field_name} configuration: expected list or comma-separated string"
         )
@@ -385,6 +392,10 @@ def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
 def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Parse privacy hide-lists and live SQLCipher toggle from env + config JSON."""
     nested_privacy = json_cfg.get("privacy")
+    if nested_privacy is not None and not isinstance(nested_privacy, dict):
+        raise WeChatConfigError(
+            "Invalid privacy configuration: expected JSON object"
+        )
     privacy_section = nested_privacy if isinstance(nested_privacy, dict) else {}
 
     def _pick_list(env_name: str, cfg_key: str) -> List[str]:

@@ -52,8 +52,10 @@ npx skills add Popcornnnnnnnn/wechat-mcp
   ```bash
   wechat-mcp keys --discover-external --json
   wechat-mcp keys --import ~/.config/wechat-mcp/imported-keys.json --import-format auto --output ~/.config/wechat-mcp/keys.json
+  wechat-mcp keys --passphrase-file ~/.config/wechat-mcp/passphrase.key --output ~/.config/wechat-mcp/keys.json
   wechat-mcp keys --passphrase-hex <64-hex-passphrase> --output ~/.config/wechat-mcp/keys.json
   ```
+  > Prefer `--passphrase-file` (`0600` regular file, 64-hex text or 32 raw bytes); `--passphrase-hex` exposes the passphrase in shell history and process `argv` (`ps`).
 
 After acquiring keys, materialize decrypted SQLite snapshots:
 

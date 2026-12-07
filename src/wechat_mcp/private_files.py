@@ -227,12 +227,15 @@ def private_output(
 
 
 @contextmanager
-def open_private_input(path: Path, *, require_owner: bool = False):
+def open_private_input(path: Path, *, require_owner: bool = False, mode: str = "r"):
     """Open a regular file and tighten existing owner-managed permissions."""
+    if mode not in ("r", "rt", "rb"):
+        raise ValueError(f"Unsupported private input mode: {mode!r}")
     _reject_path_symlinks(path, check_leaf=True)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
-        file_obj = os.fdopen(fd, "r", encoding="utf-8")
+        options = {"encoding": "utf-8"} if "b" not in mode else {}
+        file_obj = os.fdopen(fd, mode, **options)
     except BaseException:
         os.close(fd)
         raise

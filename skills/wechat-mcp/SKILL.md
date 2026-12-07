@@ -82,7 +82,7 @@ See [references/workflows.md](references/workflows.md) for Python library snippe
 
 ## 4. Privacy Hide-List & `--redact`
 
-`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `doctor`, and MCP tools (`wechat_core_timeline`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_recalls`, and count-only `wechat_core_health`):
+`PrivacyPolicy` is wired across `Config`, `wechat-mcp timeline`, `wechat-mcp dossier`, `doctor`, and MCP tools/resources/prompts (`wechat_core_timeline`, `wechat_core_sessions`, `wechat_core_messages`, `wechat_core_search`, `wechat_core_search_all`, `wechat_core_contacts`, `wechat_core_group_members`, `wechat_core_recalls`, `wechat_core_moments*`, `wechat_core_events`, `wechat_core_media_*`, `wechat-core://dossier/{contact}`, `pre_meeting_brief`, `group_digest`, and count-only `wechat_core_health`):
 
 - **Hide-list inputs** (`config.json` and env vars):
   - Config keys: `excluded_contacts`, `excluded_groups`, `excluded_tags`
@@ -95,6 +95,6 @@ See [references/workflows.md](references/workflows.md) for Python library snippe
 
 1. **Never inspect or echo raw secrets:** Never print, quote, log, or paste `keys.json` contents, SQLCipher 64-hex keys, `x'<hex>'` pragmas, `WECHAT_IMAGE_AES_KEY`, or `api-token` into chat, markdown reports, or Git commits.
 2. **Enforce owner-only permissions:** Keep `keys.json`, `api-token`, and decrypted `.db` files at `0600` inside `0700` directories; never relocate decrypted databases into repo workspaces or shared folders.
-3. **Prefer non-invasive paths first:** Default to `doctor`, `--demo`, `--image-keys-only`, or v0.4.0 `--shadow-bootstrap` / `--import` rather than instructing users to disable macOS SIP.
+3. **Prefer non-invasive paths first:** Default to `doctor`, `--demo`, `--image-keys-only`, `--shadow-bootstrap`, `--import`, or `--passphrase-file` (`0600`) rather than instructing users to disable macOS SIP. Avoid passing secrets with `--passphrase-hex` on shared systems because command-line `argv` leaks into shell history and `ps`.
 4. **Preserve outbound read-only defaults:** Never bypass `SendSafetyPolicy`, allowlists, or `send-queue` approvals; outbound sending requires explicit user authorization and adapter configuration.
 5. **Verify before reporting:** Treat missing decrypted shards, un-wired CLI flags, or unverified media caches explicitly rather than guessing or claiming unrun checks passed.
