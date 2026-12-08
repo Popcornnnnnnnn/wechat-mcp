@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from wechat_mcp.config import get_user_home
 from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import (
     _make_private_directory,
     cross_process_file_lock,
@@ -296,6 +297,57 @@ def _tighten_tree_permissions(root: Path) -> None:
         dirs[:] = [d for d in dirs if not (dp / d).is_symlink()]
 
 
+def _clear_immutable_flags(root: Path) -> None:
+    """Clear macOS BSD user immutable (`uchg`) flags under *root* without following symlinks."""
+    chflags = getattr(os, "chflags", None)
+    uf_immutable = getattr(stat, "UF_IMMUTABLE", 0)
+    if chflags is None or not uf_immutable:
+        return
+    supports_nofollow = chflags in getattr(os, "supports_follow_symlinks", set())
+
+    def _clear_path(path: Path) -> None:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        flags = getattr(st, "st_flags", 0)
+        if not (flags & uf_immutable):
+            return
+        if stat.S_ISLNK(st.st_mode):
+            if not supports_nofollow:
+                return
+            try:
+                chflags(path, flags & ~uf_immutable, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                return
+            return
+        try:
+            chflags(path, flags & ~uf_immutable)
+        except (OSError, NotImplementedError):
+            return
+
+    _clear_path(root)
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        return
+
+    for dirpath, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        _clear_path(dp)
+        kept_dirs: List[str] = []
+        for dname in dirs:
+            sub = dp / dname
+            _clear_path(sub)
+            if not sub.is_symlink():
+                kept_dirs.append(dname)
+        dirs[:] = kept_dirs
+        for fname in files:
+            _clear_path(dp / fname)
+
+
 def _apfs_clone_path(src: Path, dst: Path) -> None:
     """Clone *src* to *dst* via APFS `cp -cR`, falling back to standard copy if unsupported."""
     try:
@@ -469,6 +521,7 @@ class ShadowWeChatBootstrap:
 
         _make_private_directory(dest.parent, invoking_user_owner())
         if dest.exists():
+            _clear_immutable_flags(dest)
             shutil.rmtree(dest)
 
         try:
@@ -478,6 +531,7 @@ class ShadowWeChatBootstrap:
                 capture_output=True,
                 text=True,
             )
+            _clear_immutable_flags(dest)
             try:
                 subprocess.run(
                     ["xattr", "-dr", "com.apple.quarantine", str(dest)],
@@ -493,8 +547,19 @@ class ShadowWeChatBootstrap:
                 capture_output=True,
                 text=True,
             )
+        except subprocess.CalledProcessError as exc:
+            if dest.exists() and not dest.is_symlink():
+                _clear_immutable_flags(dest)
+                shutil.rmtree(dest, ignore_errors=True)
+            stderr_text = exc.stderr if isinstance(exc.stderr, str) else ""
+            first_line = next((ln.strip() for ln in stderr_text.splitlines() if ln.strip()), "")
+            msg = redact_sensitive(str(exc))
+            if first_line:
+                msg = f"{msg}: {redact_sensitive(first_line)}"
+            raise RuntimeError(msg) from exc
         except Exception:
             if dest.exists() and not dest.is_symlink():
+                _clear_immutable_flags(dest)
                 shutil.rmtree(dest, ignore_errors=True)
             raise
 
