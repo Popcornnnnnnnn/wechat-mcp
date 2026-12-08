@@ -5,6 +5,21 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-08
+
+### Added
+- No-SIP shadow passphrase bootstrap (`wechat-mcp keys --shadow-bootstrap`), BYOK / external key discovery and import (`--discover-external`, `--import`, `--passphrase-file`, `--passphrase-hex`), LLDB mode/PBKDF hooks, cross-session `TimelineReader` (`wechat_core_timeline`), `LiveSQLCipherPool`, configurable `PrivacyPolicy` filtering/redaction across MCP/CLI/REST, and packaged `skills/wechat-mcp` agent skill (#10).
+- Agent-UX formatting and resolution upgrades across MCP/API/CLI: compact message mode (`compact=True`), latest-first window (`latest=True`), fuzzy session resolution (`wechat_core_resolve_session`), chronological context anchoring (`wechat_core_context`), unread summary (`wechat_core_unread`), V2 image key `crashinfo` fallback, and zero-write recall scanning (#11, #13).
+- Zero-SIP WeChat 4.1.13+ merge-forward ZIP importer (`wechat_core_import_zip`, `wechat_core_imported_search`), `OPUS_RAW_V1` voice decoding, rich XML/document/emoticon parsing, evidence verifier, zero-dependency HTML/CLI reports, style distillation, and private Obsidian/CSV exporters (#12).
+- `WECHAT_MCP_CORE_ONLY` / `--core-only` toggle exposing the slim 38-tool `wechat_core_*` set (vs 48 tools with legacy aliases), `wechat-send-bridge` draft staging (`draft_only=True`) with symmetric `STAGED` ledger reconciliation and HTTP 202 approval handling, and on-demand single-item Apple Vision OCR (`wechat_core_image_derive(ocr=True)`) and local STT (`wechat_core_audio_derive(transcribe=True)`) (#15).
+
+### Fixed
+- Cold-start zero-write safety and clearer `doctor` reporting explaining V2 image key gaps instead of bare `not_found` (#14).
+- Sender SQL pushdown, WeChat 4.2 LLDB key extraction hardening, `RecallArchive` latest scan sorting, and XML redaction / malformed-XML sanitization (#11, #13).
+
+### Security
+- Enforced `PrivacyPolicy` redaction/hide-list checks consistently across MCP/CLI/REST tools, stripped credentials/userinfo from extracted URLs, and hardened symlink and path-traversal checks across ZIP import and private exporters (#10, #12, #13).
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
@@ -86,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
+[0.4.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.1...v0.2.2
