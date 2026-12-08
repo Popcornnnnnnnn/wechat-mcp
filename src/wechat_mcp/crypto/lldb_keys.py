@@ -364,6 +364,8 @@ def run_lldb_extraction(
     output_keys_file: Path,
     pid: Optional[int] = None,
     timeout_seconds: int = 180,
+    *,
+    on_passphrase: Optional[Callable[[bytes], None]] = None,
 ) -> Dict[str, str]:
     """Launch LLDB process attached to WeChat, extract keys via breakpoints, and save JSON."""
     target_pid = pid if pid is not None else find_wechat_pid()
@@ -379,7 +381,24 @@ def run_lldb_extraction(
         work_path = Path(work_dir)
         os.chmod(work_path, 0o700)
         staged_keys = work_path / "keys.json"
-        _capture_lldb_keys(target_pid, db_dir, target_dbs, staged_keys, timeout_seconds)
+        staged_passphrase = (work_path / "passphrase.key") if on_passphrase is not None else None
+        if staged_passphrase is not None:
+            _capture_lldb_keys(
+                target_pid,
+                db_dir,
+                target_dbs,
+                staged_keys,
+                timeout_seconds,
+                staged_passphrase=staged_passphrase,
+            )
+        else:
+            _capture_lldb_keys(
+                target_pid,
+                db_dir,
+                target_dbs,
+                staged_keys,
+                timeout_seconds,
+            )
         if staged_keys.is_symlink():
             return {}
         try:
@@ -408,6 +427,22 @@ def run_lldb_extraction(
         merged.update(validated_new)
         with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
             json.dump(merged, output, indent=2)
+
+        if (
+            on_passphrase is not None
+            and staged_passphrase is not None
+            and not staged_passphrase.is_symlink()
+            and staged_passphrase.is_file()
+        ):
+            try:
+                pp_hex = staged_passphrase.read_text(encoding="utf-8").strip()
+                if _HEX64_RE.fullmatch(pp_hex):
+                    on_passphrase(bytes.fromhex(pp_hex))
+            except OSError:
+                pass
+            finally:
+                staged_passphrase.unlink(missing_ok=True)
+
         return {rel: info["enc_key"] for rel, info in validated_new.items()}
 
 
@@ -417,6 +452,8 @@ def _capture_lldb_keys(
     target_dbs: Dict[str, bytes],
     staged_keys: Path,
     timeout_seconds: int,
+    *,
+    staged_passphrase: Optional[Path] = None,
 ) -> None:
     wait_seconds = max(1.0, float(timeout_seconds))
     outer_timeout = max(int(timeout_seconds) + 15, int(float(timeout_seconds) * 1.2) + 5)
@@ -482,6 +519,8 @@ seen_keys = set()
 seen_pairs = set()
 complete = False
 output_path = Path({json.dumps(str(staged_keys))})
+passphrase_output_raw = {json.dumps(str(staged_passphrase)) if staged_passphrase is not None else "None"}
+passphrase_output_path = Path(passphrase_output_raw) if passphrase_output_raw else None
 
 def _persist_discovered():
     tmp_name = None
@@ -492,6 +531,22 @@ def _persist_discovered():
             json.dump(discovered, out_f, indent=2)
             out_f.flush()
         Path(tmp_name).replace(output_path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+
+def _persist_passphrase(pw_bytes):
+    if passphrase_output_path is None:
+        return
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=passphrase_output_path.parent, delete=False, encoding="utf-8") as out_f:
+            tmp_name = out_f.name
+            os.fchmod(out_f.fileno(), 0o600)
+            out_f.write(pw_bytes.hex())
+            out_f.flush()
+        Path(tmp_name).replace(passphrase_output_path)
         tmp_name = None
     finally:
         if tmp_name is not None:
@@ -606,6 +661,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
                 if probe_pair not in seen_pairs:
                     derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, probe_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
                     if verify_page1(probe_p1, derived):
+                        _persist_passphrase(pw_bytes)
                         discovered[probe_rel] = {{"enc_key": derived.hex()}}
                         _persist_discovered()
                         _derive_all_from_passphrase(pw_bytes)
@@ -616,6 +672,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
         derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
         for rel in rels:
             if verify_page1(db_pages[rel], derived):
+                _persist_passphrase(pw_bytes)
                 discovered[rel] = {{"enc_key": derived.hex()}}
                 _persist_discovered()
                 _derive_all_from_passphrase(pw_bytes)

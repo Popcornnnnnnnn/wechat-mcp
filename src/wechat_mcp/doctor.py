@@ -21,12 +21,13 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from wechat_mcp import __version__
 from wechat_mcp.bridge_client import derive_bridge_base_url, fetch_bridge_status
@@ -40,13 +41,14 @@ from wechat_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from wechat_mcp.crypto.decrypt import SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.crypto.image_keys import (
     collect_v2_dat_samples,
     derive_v2_image_keys,
     discover_kvcomm_uins,
 )
-from wechat_mcp.crypto.lldb_keys import find_wechat_pid
-from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources
+from wechat_mcp.crypto.lldb_keys import _read_page1_safe, _resolve_contained_db, find_wechat_pid
+from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources, has_saved_passphrase
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
 from wechat_mcp.db.opus_audio import find_libopus
 from wechat_mcp.importers.forward_zip import ImportedArchiveReader
@@ -56,6 +58,7 @@ from wechat_mcp.send_policy import SendSafetyPolicy
 from wechat_mcp.setup_wizard import classify_wechat_series
 
 _DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _make_check(
@@ -345,6 +348,47 @@ def _derive_image_keys(
     return None, "not_found"
 
 
+def _verify_keys_against_db_dir(
+    raw: Dict[str, Any],
+    db_dir: Optional[Path],
+) -> Tuple[int, int, List[str]]:
+    """Verify existing encrypted DB Page 1 HMACs without touching or writing DB files."""
+    if db_dir is None or db_dir.is_symlink() or not db_dir.is_dir():
+        return 0, 0, []
+
+    checked = 0
+    verified = 0
+    mismatched: List[str] = []
+    for rel_path in sorted(str(k) for k in raw if not str(k).startswith("_")):
+        db_path = _resolve_contained_db(db_dir, rel_path)
+        if db_path is None:
+            continue
+        page1 = _read_page1_safe(db_path)
+        if page1 is None or page1.startswith(SQLITE_HDR):
+            continue
+        checked += 1
+        entry = raw.get(rel_path)
+        raw_key = entry.get("enc_key") if isinstance(entry, dict) else entry
+        if not isinstance(raw_key, str):
+            mismatched.append(rel_path)
+            continue
+        cleaned = raw_key.strip()
+        if not _HEX64_RE.fullmatch(cleaned):
+            mismatched.append(rel_path)
+            continue
+        try:
+            key_bytes = bytes.fromhex(cleaned)
+        except ValueError:
+            mismatched.append(rel_path)
+            continue
+        if verify_page1_hmac(page1, key_bytes):
+            verified += 1
+        else:
+            mismatched.append(rel_path)
+
+    return checked, verified, mismatched
+
+
 def _check_keys_file(
     keys_path: Path,
     cfg: Optional[Config],
@@ -354,6 +398,14 @@ def _check_keys_file(
         (cfg is not None and cfg.image_aes_key)
         or os.environ.get("WECHAT_IMAGE_AES_KEY")
     )
+    try:
+        passphrase_saved = has_saved_passphrase(
+            wxid=cfg.wxid if cfg is not None else None,
+            keys_file=keys_path,
+        )
+    except Exception:
+        passphrase_saved = False
+
     if not keys_path.is_file():
         if has_env_or_cfg_img:
             derived_img, img_source = None, "configured"
@@ -376,6 +428,10 @@ def _check_keys_file(
             details={
                 "exists": False,
                 "db_key_count": 0,
+                "checked_db_count": 0,
+                "verified_db_count": 0,
+                "mismatched_dbs": [],
+                "passphrase_saved": passphrase_saved,
                 "image_keys_available": image_keys_available,
                 "image_key_source": img_source,
             },
@@ -405,7 +461,7 @@ def _check_keys_file(
             "fail",
             "keys.json could not be parsed as JSON",
             hint="Regenerate keys.json with `wechat-mcp keys`.",
-            details={"exists": True, "parse_ok": False},
+            details={"exists": True, "parse_ok": False, "passphrase_saved": passphrase_saved},
         )
 
     db_key_count = sum(1 for k in raw if not str(k).startswith("_"))
@@ -435,6 +491,52 @@ def _check_keys_file(
                 "exists": True,
                 "permissions_ok": perms_ok,
                 "db_key_count": 0,
+                "checked_db_count": 0,
+                "verified_db_count": 0,
+                "mismatched_dbs": [],
+                "passphrase_saved": passphrase_saved,
+                "image_keys_available": image_keys_available,
+                "image_key_source": img_source,
+            },
+        )
+
+    db_dir: Optional[Path] = None
+    if cfg is not None and cfg.db_dir is not None and not cfg.db_dir.is_symlink() and cfg.db_dir.is_dir():
+        db_dir = cfg.db_dir
+    elif wechat_base_dir is not None:
+        candidate = wechat_base_dir / "db_storage"
+        if not candidate.is_symlink() and candidate.is_dir():
+            db_dir = candidate
+
+    checked_db_count, verified_db_count, mismatched_dbs = _verify_keys_against_db_dir(raw, db_dir)
+    hmac_suffix = f" ({verified_db_count}/{checked_db_count} HMAC verified)" if checked_db_count > 0 else ""
+    pp_suffix = "; passphrase auto-heal: ready" if passphrase_saved else ""
+
+    if mismatched_dbs:
+        preview = ", ".join(mismatched_dbs[:3])
+        extra = f" (+{len(mismatched_dbs) - 3} more)" if len(mismatched_dbs) > 3 else ""
+        perm_note = f"; file permissions {oct(mode)} are wider than 0600" if not perms_ok else ""
+        summary = redact_sensitive(
+            f"{db_key_count} DB key(s) present, {len(mismatched_dbs)} Page 1 HMAC mismatch(es) "
+            f"({verified_db_count}/{checked_db_count} HMAC verified: {preview}{extra}){perm_note}"
+        )
+        return _make_check(
+            "keys_file",
+            "Encryption Keys",
+            "fail",
+            summary,
+            hint=(
+                "Re-extract mismatched keys (`wechat-mcp keys --save-passphrase` or "
+                "`wechat-mcp keys --shadow-bootstrap --save-passphrase`) to refresh rotated database salts."
+            ),
+            details={
+                "exists": True,
+                "permissions_ok": perms_ok,
+                "db_key_count": db_key_count,
+                "checked_db_count": checked_db_count,
+                "verified_db_count": verified_db_count,
+                "mismatched_dbs": mismatched_dbs,
+                "passphrase_saved": passphrase_saved,
                 "image_keys_available": image_keys_available,
                 "image_key_source": img_source,
             },
@@ -445,12 +547,16 @@ def _check_keys_file(
             "keys_file",
             "Encryption Keys",
             "warn",
-            f"{db_key_count} DB key(s) present, but file permissions {oct(mode)} are wider than 0600",
-            hint=f"Run `chmod 600 ~/.config/wechat-mcp/keys.json` to restrict access.",
+            f"{db_key_count} DB key(s) present, but file permissions {oct(mode)} are wider than 0600{hmac_suffix}{pp_suffix}",
+            hint="Run `chmod 600 ~/.config/wechat-mcp/keys.json` to restrict access.",
             details={
                 "exists": True,
                 "permissions_ok": False,
                 "db_key_count": db_key_count,
+                "checked_db_count": checked_db_count,
+                "verified_db_count": verified_db_count,
+                "mismatched_dbs": [],
+                "passphrase_saved": passphrase_saved,
                 "image_keys_available": image_keys_available,
                 "image_key_source": img_source,
             },
@@ -460,11 +566,15 @@ def _check_keys_file(
         "keys_file",
         "Encryption Keys",
         "ok",
-        f"{db_key_count} DB key(s) stored cleanly (0600); V2 image keys: {img_source}",
+        f"{db_key_count} DB key(s) stored cleanly (0600){hmac_suffix}; V2 image keys: {img_source}{pp_suffix}",
         details={
             "exists": True,
             "permissions_ok": True,
             "db_key_count": db_key_count,
+            "checked_db_count": checked_db_count,
+            "verified_db_count": verified_db_count,
+            "mismatched_dbs": [],
+            "passphrase_saved": passphrase_saved,
             "image_keys_available": image_keys_available,
             "image_key_source": img_source,
         },

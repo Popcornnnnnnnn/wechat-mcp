@@ -21,19 +21,26 @@ import json
 import logging
 import os
 import plistlib
+import pwd
 import re
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from wechat_mcp.config import get_user_home
 from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics
-from wechat_mcp.private_files import _make_private_directory, invoking_user_owner, private_output
+from wechat_mcp.private_files import (
+    _make_private_directory,
+    invoking_user_owner,
+    open_private_input,
+    private_output,
+)
 
 logger = logging.getLogger("wechat_mcp.crypto.passphrase_keys")
 
@@ -58,6 +65,8 @@ _WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 _DEFAULT_SOURCE_APP = Path("/Applications/WeChat.app")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HEX_32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+PASSPHRASE_KEYCHAIN_SERVICE = "wechat-mcp-passphrase"
+_SAFE_PASSPHRASE_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 def parse_passphrase_bytes(raw: Union[str, bytes, bytearray]) -> bytes:
@@ -997,6 +1006,7 @@ def run_until(timeout_s, kill_on_exit=False):
         timeout_seconds: int = 180,
         force_rebuild_app: bool = False,
         pid: Optional[int] = None,
+        on_passphrase: Optional[Callable[[bytes], None]] = None,
     ) -> Dict[str, Any]:
         """Run no-SIP shadow WeChat LLDB capture, derive missing shards offline, and clean up."""
         account_path = Path(account_dir).expanduser()
@@ -1079,6 +1089,8 @@ def run_until(timeout_s, kill_on_exit=False):
                 derived_all = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
                 if derived_all:
                     passphrase_captured = True
+                    if on_passphrase is not None:
+                        on_passphrase(pp_bytes)
                 for rel_path, info in derived_all.items():
                     if rel_path not in verified_keys:
                         verified_keys[rel_path] = info
@@ -1400,6 +1412,7 @@ def import_external_keys(
     output_keys_file: Optional[Path] = None,
     *,
     source_format: Optional[str] = None,
+    on_passphrase: Optional[Callable[[bytes], None]] = None,
 ) -> Dict[str, Any]:
     """Import, verify against page-1 HMAC, and optionally merge external BYOK keys/passphrase.
 
@@ -1444,6 +1457,8 @@ def import_external_keys(
         verified_keys = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
         derived_count = len(verified_keys)
         skipped_count = max(0, len(db_pages) - derived_count)
+        if verified_keys and on_passphrase is not None:
+            on_passphrase(pp_bytes)
 
     elif detected_format == "wcdb-key-tool":
         primary_cands, secondary_cands = _extract_wcdb_tool_passphrases(payload)
@@ -1462,11 +1477,16 @@ def import_external_keys(
                 pass
         if not parsed_candidates:
             raise ValueError(f"No valid 32-byte passphrase found in wcdb-key-tool file: {src}")
+        matched_passphrase: Optional[bytes] = None
         for pp_bytes in parsed_candidates:
             derived = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
+            if derived:
+                matched_passphrase = pp_bytes
             verified_keys.update(derived)
         derived_count = len(verified_keys)
         skipped_count = max(0, len(db_pages) - derived_count)
+        if matched_passphrase is not None and on_passphrase is not None:
+            on_passphrase(matched_passphrase)
 
     elif detected_format == "wxkey":
         if not isinstance(payload, dict):
@@ -1503,4 +1523,332 @@ def import_external_keys(
         "derived_count": derived_count,
         "verified_dbs": sorted(verified_keys.keys()),
         "skipped_count": skipped_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optional Account Passphrase Storage (macOS Keychain / Private 0600 File)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_passphrase_account(wxid: Optional[str]) -> str:
+    """Return a validated Keychain account name derived from *wxid* (defaulting cleanly)."""
+    if wxid is None:
+        return "default"
+    cleaned = wxid.strip()
+    if not cleaned:
+        return "default"
+    if not _SAFE_PASSPHRASE_ACCOUNT_RE.fullmatch(cleaned):
+        raise ValueError("Invalid account identifier for passphrase storage")
+    return cleaned
+
+
+def _default_passphrase_file(keys_file: Optional[Path] = None) -> Path:
+    """Resolve the private 0600 fallback passphrase file path."""
+    override = os.environ.get("WECHAT_PASSPHRASE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    base_dir = (
+        Path(keys_file).expanduser().parent
+        if keys_file is not None
+        else (get_user_home() / ".config" / "wechat-mcp")
+    )
+    return base_dir / "passphrase.key"
+
+
+def _keychain_allowed(keys_file: Optional[Path] = None) -> bool:
+    """Return True when macOS Keychain access is permitted and not inside a sandboxed HOME/temp test."""
+    if sys.platform != "darwin":
+        return False
+    if os.environ.get("WECHAT_MCP_DISABLE_KEYCHAIN", "").strip().lower() in ("1", "true", "yes"):
+        return False
+
+    try:
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    except (KeyError, OSError):
+        real_home = None
+
+    if os.geteuid() != 0 and real_home is not None:
+        env_home = os.environ.get("HOME")
+        if env_home:
+            try:
+                if Path(env_home).expanduser().resolve() != real_home:
+                    return False
+            except OSError:
+                return False
+
+    if keys_file is not None:
+        try:
+            resolved_keys = Path(keys_file).expanduser().resolve()
+            tmp_roots = [Path("/tmp").resolve(), Path("/private/tmp").resolve(), Path(tempfile.gettempdir()).resolve()]
+            if any(resolved_keys == r or resolved_keys.is_relative_to(r) for r in tmp_roots):
+                return False
+            if real_home is not None and not resolved_keys.is_relative_to(real_home):
+                return False
+        except OSError:
+            return False
+
+    return True
+
+
+def _build_security_cmd(args: List[str]) -> Tuple[List[str], Optional[Dict[str, str]]]:
+    """Build `/usr/bin/security` invocation targeting the invoking user's session under sudo."""
+    owner = invoking_user_owner()
+    if owner is not None and owner[0] != 0:
+        uid, gid = owner
+        try:
+            user_name = pwd.getpwuid(uid).pw_name
+        except (KeyError, ValueError, OverflowError):
+            user_name = os.environ.get("SUDO_USER", "")
+        env = {
+            "HOME": str(get_user_home()),
+            "PATH": "/usr/bin:/bin",
+        }
+        if user_name:
+            env["USER"] = user_name
+            env["LOGNAME"] = user_name
+        return [
+            "/bin/launchctl",
+            "asuser",
+            str(uid),
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            f"#{uid}",
+            "-g",
+            f"#{gid}",
+            "-H",
+            "/usr/bin/security",
+            *args,
+        ], env
+    return ["/usr/bin/security", *args], None
+
+
+def save_passphrase_keychain(passphrase: Union[bytes, str], *, wxid: Optional[str] = None) -> bool:
+    """Persist validated 64-hex SQLCipher 4 passphrase to macOS Keychain via stdin pipe (zero argv secret)."""
+    if sys.platform != "darwin":
+        return False
+    pp_hex = parse_passphrase_bytes(passphrase).hex()
+    account = _normalize_passphrase_account(wxid)
+    cmd, env = _build_security_cmd(["-i"])
+    # Feed add-generic-password over stdin (-i) so secret material never appears in process argv (`ps`).
+    stdin_script = (
+        f"add-generic-password -U -T /usr/bin/security "
+        f"-s {PASSPHRASE_KEYCHAIN_SERVICE} -a {account} -w {pp_hex}\n"
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            input=stdin_script,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def has_passphrase_keychain(*, wxid: Optional[str] = None) -> bool:
+    """Check whether a saved passphrase Keychain item exists without reading secret data (-w)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        account = _normalize_passphrase_account(wxid)
+    except ValueError:
+        return False
+    cmd, env = _build_security_cmd(
+        ["find-generic-password", "-s", PASSPHRASE_KEYCHAIN_SERVICE, "-a", account]
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def load_passphrase_keychain(*, wxid: Optional[str] = None) -> Optional[bytes]:
+    """Load and validate the 32-byte passphrase from macOS Keychain (returns None when absent)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        account = _normalize_passphrase_account(wxid)
+    except ValueError:
+        return None
+    cmd, env = _build_security_cmd(
+        ["find-generic-password", "-s", PASSPHRASE_KEYCHAIN_SERVICE, "-a", account, "-w"]
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    try:
+        return parse_passphrase_bytes(res.stdout)
+    except ValueError:
+        return None
+
+
+def delete_passphrase_keychain(*, wxid: Optional[str] = None) -> bool:
+    """Delete a saved passphrase item from macOS Keychain."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        account = _normalize_passphrase_account(wxid)
+    except ValueError:
+        return False
+    cmd, env = _build_security_cmd(
+        ["delete-generic-password", "-s", PASSPHRASE_KEYCHAIN_SERVICE, "-a", account]
+    )
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _load_passphrase_file(path: Path) -> Optional[bytes]:
+    """Read and validate a 32-byte or 64-hex passphrase from a private regular file."""
+    if path.is_symlink() or not path.exists() or not path.is_file():
+        return None
+    try:
+        with open_private_input(path, require_owner=True, mode="rb") as fh:
+            raw = fh.read(257)
+        if len(raw) > 256:
+            return None
+        if len(raw) == KEY_SZ:
+            return parse_passphrase_bytes(raw)
+        return parse_passphrase_bytes(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def save_saved_passphrase(
+    passphrase: Union[bytes, str],
+    *,
+    wxid: Optional[str] = None,
+    keys_file: Optional[Path] = None,
+    store: str = "auto",
+) -> str:
+    """Persist validated passphrase to Keychain or private 0600 file. Returns 'keychain' or 'file'."""
+    if store not in ("auto", "keychain", "file"):
+        raise ValueError(f"Unsupported passphrase store: {store}")
+
+    pp_hex = parse_passphrase_bytes(passphrase).hex()
+    _normalize_passphrase_account(wxid)
+    explicit_file_env = bool(os.environ.get("WECHAT_PASSPHRASE_FILE", "").strip())
+
+    if store == "keychain":
+        if not save_passphrase_keychain(pp_hex, wxid=wxid):
+            raise RuntimeError("Failed to save passphrase to macOS Keychain")
+        return "keychain"
+
+    if store == "auto" and not explicit_file_env and _keychain_allowed(keys_file):
+        if save_passphrase_keychain(pp_hex, wxid=wxid):
+            return "keychain"
+
+    target_file = _default_passphrase_file(keys_file)
+    with private_output(target_file, "w", owner=invoking_user_owner()) as out_f:
+        out_f.write(f"{pp_hex}\n")
+    return "file"
+
+
+def load_saved_passphrase(
+    *,
+    wxid: Optional[str] = None,
+    keys_file: Optional[Path] = None,
+) -> Optional[bytes]:
+    """Load saved passphrase from Keychain or private 0600 file (returns None if missing)."""
+    explicit_file_env = bool(os.environ.get("WECHAT_PASSPHRASE_FILE", "").strip())
+    file_path = _default_passphrase_file(keys_file)
+
+    if explicit_file_env:
+        pp = _load_passphrase_file(file_path)
+        if pp is not None:
+            return pp
+
+    if _keychain_allowed(keys_file):
+        pp = load_passphrase_keychain(wxid=wxid)
+        if pp is not None:
+            return pp
+        if wxid and wxid.strip():
+            # Fallback to account='default' only if per-wxid entry was saved before wxid discovery
+            pp_default = load_passphrase_keychain(wxid=None)
+            if pp_default is not None:
+                return pp_default
+
+    return _load_passphrase_file(file_path)
+
+
+def has_saved_passphrase(
+    *,
+    wxid: Optional[str] = None,
+    keys_file: Optional[Path] = None,
+) -> bool:
+    """Check whether a saved passphrase exists using metadata-only probes (zero secret reads)."""
+    file_path = _default_passphrase_file(keys_file)
+    try:
+        if not file_path.is_symlink() and file_path.is_file():
+            return True
+    except OSError:
+        pass
+
+    if _keychain_allowed(keys_file):
+        if has_passphrase_keychain(wxid=wxid):
+            return True
+        if wxid and wxid.strip():
+            return has_passphrase_keychain(wxid=None)
+    return False
+
+
+def clear_saved_passphrase(
+    *,
+    wxid: Optional[str] = None,
+    keys_file: Optional[Path] = None,
+) -> Dict[str, bool]:
+    """Remove saved passphrase from Keychain and local private file (refuses symlinks)."""
+    keychain_cleared = False
+    if _keychain_allowed(keys_file):
+        if delete_passphrase_keychain(wxid=wxid):
+            keychain_cleared = True
+        if wxid and wxid.strip() and delete_passphrase_keychain(wxid=None):
+            keychain_cleared = True
+
+    file_cleared = False
+    file_path = _default_passphrase_file(keys_file)
+    if file_path.is_symlink():
+        raise ValueError(f"Refusing to delete symlink passphrase file: {file_path}")
+    if file_path.exists():
+        if not file_path.is_file():
+            raise ValueError(f"Passphrase path is not a regular file: {file_path}")
+        file_path.unlink()
+        file_cleared = True
+
+    return {
+        "keychain_cleared": keychain_cleared,
+        "file_cleared": file_cleared,
     }

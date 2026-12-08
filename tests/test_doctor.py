@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 
 from click.testing import CliRunner
 import pytest
 
+from tests.conftest import create_empty_sqlite_db_with_reserve
 from wechat_mcp.cli import main
+from wechat_mcp.crypto.decrypt import PAGE_SZ, derive_mac_key, encrypt_page
+from wechat_mcp.crypto.passphrase_keys import derive_db_key_from_passphrase
 from wechat_mcp.db import media_crypto
 from wechat_mcp.db.multimodal_index import INDEX_FILENAME
 from wechat_mcp.doctor import _derive_image_keys, format_doctor_report, run_doctor
@@ -288,3 +292,111 @@ def test_doctor_invalid_config_and_offline_keys_without_keys_json(
     rep_default_bad = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
     assert rep_default_bad["overall"] == "fail"
     assert {c["id"]: c for c in rep_default_bad["checks"]}["config_file"]["status"] == "fail"
+
+
+def _make_encrypted_sqlite(db_path: Path, passphrase: bytes, salt: bytes, sql: str) -> bytes:
+    plain_path = db_path.with_suffix(".plain.tmp")
+    create_empty_sqlite_db_with_reserve(plain_path)
+    conn = sqlite3.connect(plain_path)
+    try:
+        conn.executescript(sql)
+        conn.commit()
+    finally:
+        conn.close()
+    enc_key = derive_db_key_from_passphrase(passphrase, salt)
+    mac_key = derive_mac_key(enc_key, salt)
+    plain_bytes = plain_path.read_bytes()
+    plain_path.unlink()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with db_path.open("wb") as fout:
+        for pgno in range(1, (len(plain_bytes) // PAGE_SZ) + 1):
+            page = plain_bytes[(pgno - 1) * PAGE_SZ : pgno * PAGE_SZ]
+            fout.write(encrypt_page(enc_key, mac_key, page, pgno, salt=salt if pgno == 1 else None))
+    return enc_key
+
+
+def test_doctor_verifies_per_db_page1_hmac_pass_and_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """doctor performs fast read-only Page 1 HMAC checks across keyed DBs and flags mismatches cleanly."""
+    home = tmp_path / "home"
+    cfg_dir = home / ".config" / "wechat-mcp"
+    dec_dir = home / ".local" / "share" / "wechat-mcp" / "decrypted"
+    db_dir = home / "db_storage"
+    cfg_dir.mkdir(parents=True)
+    dec_dir.mkdir(parents=True)
+
+    passphrase = bytes(range(10, 42))
+    k_sess = _make_encrypted_sqlite(
+        db_dir / "session" / "session.db",
+        passphrase,
+        b"S" * 16,
+        "CREATE TABLE SessionTable(id INT);",
+    )
+    k_msg = _make_encrypted_sqlite(
+        db_dir / "message" / "message_0.db",
+        passphrase,
+        b"M" * 16,
+        "CREATE TABLE MSG(id INT);",
+    )
+    # Plaintext DB in db_dir must be ignored cleanly during encrypted HMAC checks
+    plain_extra = db_dir / "auxiliary" / "plain.db"
+    plain_extra.parent.mkdir(parents=True)
+    plain_extra.write_bytes(b"SQLite format 3\x00" + b"\x00" * (PAGE_SZ - 16))
+
+    keys_file = cfg_dir / "keys.json"
+    keys_file.write_text(
+        json.dumps(
+            {
+                "session/session.db": {"enc_key": k_sess.hex()},
+                "message/message_0.db": {"enc_key": k_msg.hex()},
+                "auxiliary/plain.db": {"enc_key": k_sess.hex()},
+                "_image_aes_key": "0123456789abcdef0123456789abcdef",
+            }
+        ),
+        encoding="utf-8",
+    )
+    keys_file.chmod(0o600)
+    pp_file = cfg_dir / "passphrase.key"
+    pp_file.write_text(f"{passphrase.hex()}\n", encoding="utf-8")
+    pp_file.chmod(0o600)
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("WECHAT_MCP_DISABLE_KEYCHAIN", "1")
+    monkeypatch.delenv("WECHAT_PASSPHRASE_FILE", raising=False)
+    monkeypatch.setenv("WECHAT_DB_DIR", str(db_dir))
+    monkeypatch.setenv("WECHAT_KEYS_FILE", str(keys_file))
+    monkeypatch.setenv("WECHAT_DECRYPTED_DIR", str(dec_dir))
+    monkeypatch.setenv("WECHAT_WXID", "wxid_test_hmac")
+    monkeypatch.setattr("wechat_mcp.doctor.discover_accounts", lambda: [])
+
+    rep_ok = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
+    kf_ok = {c["id"]: c for c in rep_ok["checks"]}["keys_file"]
+    assert kf_ok["status"] == "ok"
+    assert kf_ok["details"]["checked_db_count"] == 2
+    assert kf_ok["details"]["verified_db_count"] == 2
+    assert kf_ok["details"]["mismatched_dbs"] == []
+    assert kf_ok["details"]["passphrase_saved"] is True
+    assert "2/2 HMAC verified" in kf_ok["summary"]
+    assert "passphrase auto-heal: ready" in kf_ok["summary"]
+    assert k_sess.hex() not in json.dumps(rep_ok)
+    assert passphrase.hex() not in json.dumps(rep_ok)
+
+    # Simulate salt rotation on message_0.db without updating keys.json
+    _make_encrypted_sqlite(
+        db_dir / "message" / "message_0.db",
+        passphrase,
+        b"R" * 16,
+        "CREATE TABLE MSG(id INT);",
+    )
+    rep_bad = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
+    kf_bad = {c["id"]: c for c in rep_bad["checks"]}["keys_file"]
+    assert kf_bad["status"] == "fail"
+    assert rep_bad["overall"] == "fail"
+    assert kf_bad["details"]["checked_db_count"] == 2
+    assert kf_bad["details"]["verified_db_count"] == 1
+    assert kf_bad["details"]["mismatched_dbs"] == ["message/message_0.db"]
+    assert "message/message_0.db" in kf_bad["summary"]
+    assert "wechat-mcp keys" in (kf_bad.get("hint") or "")
+    assert k_msg.hex() not in json.dumps(rep_bad)
+    assert passphrase.hex() not in json.dumps(rep_bad)
