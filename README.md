@@ -1,4 +1,4 @@
-<!-- mcp-name: io.github.popcornnnnnnnn/wechat-mcp -->
+<!-- mcp-name: io.github.Popcornnnnnnnn/wechat-mcp -->
 # wechat-mcp
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
@@ -75,7 +75,7 @@ flowchart LR
    ```
    Or install with `uv` from the GitHub Release wheel, PyPI distribution `popcornnn-wechat-mcp` (once enabled), or from source:
    ```bash
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.4.0/popcornnn_wechat_mcp-0.4.0-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.4.1/popcornnn_wechat_mcp-0.4.1-py3-none-any.whl
    # once PyPI publishing is enabled (`uv tool install popcornnn-wechat-mcp` / `uvx popcornnn-wechat-mcp`):
    # pip install popcornnn-wechat-mcp
    # or from source:
