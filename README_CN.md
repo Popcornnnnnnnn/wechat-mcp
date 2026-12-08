@@ -10,13 +10,15 @@
 
 面向 macOS 微信（4.0 / 4.1 / 4.2）的统一 **Model Context Protocol (MCP)** 服务、纯 Python **SQLCipher 4** 解密器、多分片查询引擎、REST API（`:8300`）与防撤回监听器（`GPL-3.0-or-later`）。
 
-## 让 AI Agent 帮你安装
+## 让 AI Agent 引导你安装配置
 
-不用手动折腾 macOS 权限、SQLCipher 密钥和 MCP 配置——直接把下面这段话发给 **Claude Code、Codex、Cursor 或任意编程 Agent**：
+不用自己啃文档或猜命令行参数——直接把下面这一句话复制给 **Claude Code、Codex、Cursor、Antigravity 或任意 AI Agent**，它会先只读探测本机环境，再用清晰的选项引导你选安装方式、取钥路线、客户端与可选外发模式：
 
 ```text
-帮我在 Mac 上安装并配置 https://github.com/Popcornnnnnnnn/wechat-mcp。按仓库里的 README_CN.md 和 docs/CONFIG.md 执行：优先通过 Homebrew 安装 wechat-mcp，接入我当前使用的 MCP 客户端，只在需要我开启「完全磁盘访问权限」或确认 sudo DevToolsSecurity 时停下来提示我，然后跑通 info / keys / sync 并验证 MCP 服务正常返回。
+请按 https://raw.githubusercontent.com/Popcornnnnnnnn/wechat-mcp/main/skills/wechat-mcp-setup/SKILL.md 的流程，先只读检查我的 Mac 环境，再用通俗清晰的选项一步步引导我完成 wechat-mcp 安装与配置，任何修改前先向我确认。
 ```
+
+也可通过 `npx skills add Popcornnnnnnnn/wechat-mcp` 安装本仓库提供的 Skill（`wechat-mcp-setup` 引导向导与 `wechat-mcp` 日常工作流）。
 
 ## 系统架构
 

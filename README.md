@@ -13,11 +13,13 @@ Unified macOS WeChat (4.0 / 4.1 / 4.2) **Model Context Protocol (MCP)** server, 
 
 ## Install with your AI agent
 
-Skip configuring macOS permissions, SQLCipher keys, and MCP JSON by hand — send this to **Claude Code, Codex, Cursor, or any coding agent**:
+Skip reading docs or deciphering flags by hand — paste this one sentence into **Claude Code, Codex, Cursor, Antigravity, or any coding agent**, and let it inspect your Mac and walk you through clean options:
 
 ```text
-Install and set up https://github.com/Popcornnnnnnnn/wechat-mcp on my Mac. Follow its README and docs/CONFIG.md: install wechat-mcp (Homebrew preferred), wire it into my MCP client, pause only when I need to grant Full Disk Access or approve sudo DevToolsSecurity, then run info/keys/sync and verify the MCP server responds.
+Follow https://raw.githubusercontent.com/Popcornnnnnnnn/wechat-mcp/main/skills/wechat-mcp-setup/SKILL.md to inspect my Mac read-only and guide me step by step through setting up wechat-mcp with clear plain-language choices before making any changes.
 ```
+
+You can also install the repository skills (`wechat-mcp-setup` for interactive onboarding, `wechat-mcp` for day-to-day workflows) via `npx skills add Popcornnnnnnnn/wechat-mcp`.
 
 ## Architecture
 

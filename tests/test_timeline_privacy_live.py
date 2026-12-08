@@ -1087,3 +1087,46 @@ def test_official_agent_skill_frontmatter_and_coverage():
 
     # Verify zero hardcoded /Users/<name> paths in skill docs
     assert not re.search(r"/(?:Users|home)/[A-Za-z0-9_.-]+", combined)
+
+
+def test_setup_onboarding_skill_frontmatter_and_coverage():
+    setup_skill = PROJECT_ROOT / "skills" / "wechat-mcp-setup" / "SKILL.md"
+    assert setup_skill.is_file(), "skills/wechat-mcp-setup/SKILL.md missing"
+
+    content = setup_skill.read_text(encoding="utf-8")
+    m = re.match(r"^---\n(.*?)\n---\n", content, re.DOTALL)
+    assert m is not None, "wechat-mcp-setup SKILL.md must begin with YAML frontmatter"
+    frontmatter = m.group(1)
+
+    name_match = re.search(r"^name:\s*(.+)$", frontmatter, re.MULTILINE)
+    desc_match = re.search(r"^description:\s*(.+)$", frontmatter, re.MULTILINE)
+    assert name_match and name_match.group(1).strip() == "wechat-mcp-setup"
+    assert desc_match and 20 <= len(desc_match.group(1).strip()) <= 1024
+
+    for required_term in (
+        "wechat-mcp doctor --json",
+        "wechat-mcp setup --json",
+        "--demo",
+        "--shadow-bootstrap",
+        "import-zip",
+        "--discover-external",
+        "NSWindowSharingNone",
+        "ilink",
+        "stage",
+        "send",
+        "non_allowlist",
+        "excluded_contacts",
+        "wechat-mcp setup --verify --json",
+        "wechat-mcp send-queue review",
+        "bot_token",
+    ):
+        assert required_term in content, f"Onboarding skill missing required coverage: {required_term}"
+
+    assert not re.search(r"/(?:Users|home)/[A-Za-z0-9_.-]+", content)
+
+    readme_en = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    readme_cn = (PROJECT_ROOT / "README_CN.md").read_text(encoding="utf-8")
+    assert "skills/wechat-mcp-setup/SKILL.md" in readme_en
+    assert "skills/wechat-mcp-setup/SKILL.md" in readme_cn
+    assert "npx skills add Popcornnnnnnnn/wechat-mcp" in readme_en
+    assert "npx skills add Popcornnnnnnnn/wechat-mcp" in readme_cn

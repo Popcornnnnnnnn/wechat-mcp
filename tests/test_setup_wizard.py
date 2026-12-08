@@ -410,12 +410,17 @@ def test_write_outbound_config_cli_and_interactive_wizard(
             ],
         },
     )
+    cfg_before = json.loads(cfg_file.read_text(encoding="utf-8"))
+    cfg_before.pop("send_outbound_mode", None)
+    cfg_file.write_text(json.dumps(cfg_before), encoding="utf-8")
     wizard_input = "\n".join(
         [
             "cursor",  # choose MCP client
             "y",  # core-only
             "y",  # write config
             "y",  # configure outbound bridge
+            "stage",  # blocked/warned GUI mode on 4.2+
+            "n",  # decline forced re-login risk -> re-prompt mode
             "ilink",  # outbound mode
             "http://example.com/send",  # invalid remote http -> retry loop
             "http://127.0.0.1:36060/send",  # valid bridge URL
@@ -428,7 +433,9 @@ def test_write_outbound_config_cli_and_interactive_wizard(
         input=wizard_input,
     )
     assert res_wizard.exit_code == 0, res_wizard.output
+    assert "NSWindowSharingNone" in res_wizard.output
     assert "Invalid URL:" in res_wizard.output
     assert "ilink_bot" in res_wizard.output
+    assert json.loads(cfg_file.read_text(encoding="utf-8"))["send_outbound_mode"] == "ilink"
     assert "--core-only" in json.loads(client_cfg.read_text(encoding="utf-8"))["mcpServers"]["wechat"]["args"]
 
