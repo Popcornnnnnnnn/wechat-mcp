@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import plistlib
+import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -47,6 +50,7 @@ from wechat_mcp.crypto.lldb_keys import (
 from wechat_mcp.crypto.passphrase_keys import (
     SHADOW_SKIP_DIRS,
     ShadowWeChatBootstrap,
+    _clear_immutable_flags,
     _collect_real_db_pages,
     derive_all_db_keys_from_passphrase,
     derive_db_key_from_passphrase,
@@ -738,6 +742,120 @@ def test_shadow_cleanup_and_app_safety_boundaries(tmp_path: Path):
     ) as mock_rebuild:
         bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
     assert mock_rebuild.call_count == 4
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or not hasattr(os, "chflags")
+    or not hasattr(stat, "UF_IMMUTABLE"),
+    reason="BSD UF_IMMUTABLE flags are macOS-only",
+)
+def test_prepare_shadow_app_clears_immutable_flags_and_preserves_source(tmp_path: Path):
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+
+    source_app = _make_synthetic_wechat_app(tmp_path / "SourceWeChat.app")
+    src_bin = source_app / "Contents" / "MacOS" / "WeChat"
+    src_helper_dir = source_app / "Contents" / "MacOS" / "WeChatAppEx.app" / "Contents"
+    src_helper_dir.mkdir(parents=True, exist_ok=True)
+    src_helper = src_helper_dir / "WeChatAppEx"
+    src_helper.write_bytes(b"\xfe\xed\xfa\xcf")
+
+    canary = tmp_path / "external_canary.txt"
+    canary.write_text("keep-immutable", encoding="utf-8")
+    (source_app / "Contents" / "Frameworks").mkdir(exist_ok=True)
+    (source_app / "Contents" / "Frameworks" / "ExternalLink").symlink_to(canary)
+
+    dest_app = _make_synthetic_wechat_app(work_root / "shadow-app" / "WeChat.app")
+    stale_dir = dest_app / "Contents" / "MacOS"
+    stale_bin = stale_dir / "WeChat"
+
+    uf_immutable = stat.UF_IMMUTABLE
+    try:
+        os.chflags(canary, os.lstat(canary).st_flags | uf_immutable)
+        for p in (src_bin, src_helper, src_helper_dir):
+            os.chflags(p, os.lstat(p).st_flags | uf_immutable)
+        for p in (stale_bin, stale_dir):
+            os.chflags(p, os.lstat(p).st_flags | uf_immutable)
+
+        saw_clean_before_codesign = []
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "codesign" and "-v" in cmd:
+                return MagicMock(returncode=1)
+            if cmd[0] == "ditto":
+                src, dst = Path(cmd[3]), Path(cmd[4])
+                shutil.copytree(src, dst, symlinks=True)
+                for p in (
+                    dst / "Contents" / "MacOS" / "WeChat",
+                    dst / "Contents" / "MacOS" / "WeChatAppEx.app" / "Contents" / "WeChatAppEx",
+                    dst / "Contents" / "MacOS" / "WeChatAppEx.app" / "Contents",
+                ):
+                    os.chflags(p, os.lstat(p).st_flags | uf_immutable)
+                return MagicMock(returncode=0)
+            if cmd[0] == "codesign" and "--sign" in cmd:
+                dst = Path(cmd[-1])
+                still_locked = [
+                    p
+                    for p in dst.rglob("*")
+                    if not p.is_symlink() and (os.lstat(p).st_flags & uf_immutable)
+                ]
+                saw_clean_before_codesign.append(still_locked)
+                return MagicMock(returncode=0)
+            return MagicMock(returncode=0)
+
+        with patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=fake_run):
+            out = bootstrap.prepare_shadow_app(
+                source_app=source_app,
+                dest_app=dest_app,
+                force_rebuild=True,
+            )
+
+        assert out == dest_app
+        assert saw_clean_before_codesign == [[]]
+        assert bool(os.lstat(src_bin).st_flags & uf_immutable)
+        assert bool(os.lstat(canary).st_flags & uf_immutable)
+    finally:
+        _clear_immutable_flags(canary)
+        _clear_immutable_flags(source_app)
+        _clear_immutable_flags(dest_app)
+
+
+def test_prepare_shadow_app_called_process_error_redacts_stderr_and_cleans_dest(tmp_path: Path):
+    work_root = tmp_path / "work"
+    bootstrap = ShadowWeChatBootstrap(work_root=work_root)
+    source_app = _make_synthetic_wechat_app(tmp_path / "SourceWeChat.app")
+    dest_app = work_root / "shadow-app" / "WeChat.app"
+    fake_owner_path = "/" + "Users" + "/fake_owner/WeChat.app"
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[0] == "ditto":
+            dst = Path(cmd[4])
+            (dst / "Contents").mkdir(parents=True, exist_ok=True)
+            marker = dst / "Contents" / "marker"
+            marker.write_text("x", encoding="utf-8")
+            uf_immutable = getattr(stat, "UF_IMMUTABLE", 0)
+            if sys.platform == "darwin" and hasattr(os, "chflags") and uf_immutable:
+                os.chflags(marker, os.lstat(marker).st_flags | uf_immutable)
+            return MagicMock(returncode=0)
+        if cmd[0] == "xattr":
+            return MagicMock(returncode=0)
+        raise subprocess.CalledProcessError(
+            1,
+            cmd,
+            stderr=f"{fake_owner_path}: Operation not permitted\nsecond line ignored",
+        )
+
+    with patch("wechat_mcp.crypto.passphrase_keys.subprocess.run", side_effect=fake_run):
+        with pytest.raises(RuntimeError) as exc_info:
+            bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
+
+    msg = str(exc_info.value)
+    assert "Operation not permitted" in msg
+    assert "fake_owner" not in msg
+    assert "/Users/[USER]/WeChat.app" in msg
+    assert "second line ignored" not in msg
+    assert not dest_app.exists()
 
 
 def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
