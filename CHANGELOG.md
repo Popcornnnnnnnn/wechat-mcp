@@ -5,6 +5,17 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-08
+
+### Added
+- Live Mach VM `codec_ctx` scanner (`MachVMScanner.scan_codec_contexts`) via pure-ctypes `mach_vm_region_recurse`, with self-contained 32-byte WCDB 2.x XOR-mask recovery from `keyspec` parity (`_recover_codec_key_candidates`) to extract live WeChat 4.1 keys without restarting or re-logging in (#24).
+
+### Fixed
+- Pure-Python macOS `UF_IMMUTABLE` (`uchg`) flag clearing (`_clear_immutable_flags`) before stale shadow-bundle removal, immediately after `ditto --noqtn`, and on error cleanup in `ShadowWeChatBootstrap.prepare_shadow_app`, plus redacted first-line `stderr` surfacing on `CalledProcessError` (#23).
+
+### Changed
+- Refreshed `README.md`, `README_CN.md`, and `skills/wechat-mcp-setup/SKILL.md` with live PyPI install commands (`popcornnn-wechat-mcp`), WeChat 4.1 `Mach VM` support, and top-level `v0.5.0` continuous sync, `--core-only`, draft staging, and key auto-heal highlights.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
@@ -117,6 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
+[0.5.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.3.0...v0.4.0
