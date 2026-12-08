@@ -5,6 +5,17 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-08
+
+### Added
+- Continuous `kqueue` incremental sync daemon mode (`wechat-mcp sync --watch` supporting `--core-only`, `--debounce-ms`, `--fallback-interval`, `--full-sync-interval`, and aggregate `--status-file`), cross-process `flock` serialization, nanosecond `is_stale`, O(1) stat/inode shard & sender cache auto-invalidation, and MCP pre-query incremental auto-sync (`WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`) (#20).
+- Fast read-only per-DB Page 1 HMAC health verification in `wechat-mcp doctor`, optional Keychain/0600 account passphrase storage with automatic single-DB salt-rotation self-heal during sync (`keys --save-passphrase` / `--clear-passphrase`), and built-in macOS LaunchAgent daemon management (`wechat-mcp daemon install|status|uninstall`) (#21).
+- Standalone `skills/wechat-mcp-setup/SKILL.md` interactive onboarding skill, one-sentence agent setup prompts in README, `--interactive` plain-language outbound explanations, and WeChat `4.2+` GUI automation guard (#19).
+- Outbound `iLink` bridge alignment and setup UX polish (#18).
+
+### Security
+- Enforced `/usr/bin/security -i` stdin-pipe passphrase writes (zero secret in process `argv`), isolated Keychain probes from sandboxed tests, symlink & NUL-byte guards on Page 1 HMAC health verification, and shared `cross_process_file_lock` across key extraction and auto-heal writes (#21).
+
 ## [0.4.1] - 2026-12-08
 
 ### Fixed
@@ -106,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
+[0.5.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.2.3...v0.3.0
