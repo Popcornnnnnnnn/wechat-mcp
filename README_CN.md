@@ -74,7 +74,7 @@ flowchart LR
    ```
    或使用 `uv` 从 GitHub Release wheel、PyPI 包名 `popcornnn-wechat-mcp`（启用 OIDC 发布后）或从源码安装：
    ```bash
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.4.0/popcornnn_wechat_mcp-0.4.0-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.4.1/popcornnn_wechat_mcp-0.4.1-py3-none-any.whl
    # 启用 PyPI Trusted Publishing 后亦可使用：
    # pip install popcornnn-wechat-mcp   # 或 uvx popcornnn-wechat-mcp mcp --demo
    # 或源码安装：
