@@ -133,6 +133,7 @@ def create_mcp_server(
 
     server = FastMCP("wechat")
 
+    reader_was_auto_created = reader is None
     if reader is None and config is None:
         try:
             _read_config_file_strict(require_explicit=False)
@@ -145,9 +146,52 @@ def create_mcp_server(
         except Exception as e:
             logger.warning("Could not auto-load config for HistoryReader: %s", e)
 
+    auto_sync_core: Optional[Callable[[], Any]] = None
+    core_refresh_syncer: Optional[Callable[[], Any]] = None
+    explicit_syncer: Optional[Callable[[], Any]] = None
+    if (
+        reader_was_auto_created
+        and not demo_mode
+        and config is not None
+        and getattr(config, "db_dir", None) is not None
+        and getattr(config, "keys_file", None) is not None
+        and config.db_dir.is_dir()
+        and config.keys_file.is_file()
+    ):
+        from wechat_mcp.crypto.sync import SyncManager
+
+        sync_manager = SyncManager(config)
+        auto_sync_raw = os.environ.get("WECHAT_MCP_AUTO_SYNC", "1").strip().lower()
+        auto_sync_enabled = auto_sync_raw not in ("0", "false", "off", "no")
+        try:
+            auto_sync_interval = max(
+                0.0, float(os.environ.get("WECHAT_MCP_AUTO_SYNC_INTERVAL", "2.0"))
+            )
+        except ValueError:
+            auto_sync_interval = 2.0
+
+        def _explicit_syncer() -> Any:
+            return sync_manager.sync_all(force=False, failure_cooldown_seconds=0.0)
+
+        def _core_refresh_syncer() -> Any:
+            return sync_manager.sync_core_if_stale(
+                min_interval_seconds=0.0, force=False, failure_cooldown_seconds=0.0
+            )
+
+        explicit_syncer = _explicit_syncer
+        core_refresh_syncer = _core_refresh_syncer
+        if auto_sync_enabled:
+            def _auto_sync_core() -> Any:
+                return sync_manager.sync_core_if_stale(min_interval_seconds=auto_sync_interval)
+
+            auto_sync_core = _auto_sync_core
+
     recall_dir = getattr(reader, "db_dir", None) or (config.decrypted_dir if config else None)
     if reader is None:
-        reader = HistoryReader(recall_dir if recall_dir is not None else Path("decrypted"))
+        reader = HistoryReader(
+            recall_dir if recall_dir is not None else Path("decrypted"),
+            syncer=explicit_syncer,
+        )
     moments_reader = MomentsReader(
         recall_dir if recall_dir is not None else Path("decrypted"),
         container_dir=config.wechat_base_dir if config else None,
@@ -216,6 +260,34 @@ def create_mcp_server(
             return method(*args, **kwargs)
         except Exception as error:
             return safe_error(error)
+
+    def _ensure_fresh(refresh: bool = False) -> None:
+        """Keep core DBs fresh automatically or via explicit refresh without failing reads."""
+        if reader is None:
+            return
+        if refresh:
+            if core_refresh_syncer is not None:
+                core_refresh_syncer()
+                if hasattr(reader, "invalidate_caches"):
+                    reader.invalidate_caches()
+                    return
+            reader.refresh()
+            return
+        if auto_sync_core is not None:
+            try:
+                summary = auto_sync_core()
+                if summary is not None and getattr(summary, "synced", 0) > 0:
+                    if hasattr(reader, "invalidate_caches"):
+                        reader.invalidate_caches()
+                    else:
+                        shards = getattr(reader, "shards", None)
+                        if shards is not None:
+                            shards.close()
+                        sender_obj = getattr(reader, "sender", None)
+                        if sender_obj is not None:
+                            sender_obj.reload()
+            except Exception as exc:
+                logger.debug("Pre-query auto-sync skipped: %s", type(exc).__name__)
 
     policy_cache: Dict[str, Any] = {"key": None, "policy": PrivacyPolicy()}
 
@@ -905,8 +977,7 @@ def create_mcp_server(
     ) -> dict:
         """Read existing all-account history sessions with optional filters; freshness is explicit."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             filter_kw: Dict[str, Any] = {}
             if query:
                 filter_kw["query"] = query
@@ -969,8 +1040,7 @@ def create_mcp_server(
     def wechat_core_stats(refresh: bool = False) -> dict:
         """Count stored sessions/messages and their time span across all existing shards."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             s = reader.get_stats()
             return {
                 "schema": "wechat.core.v1",
@@ -988,8 +1058,8 @@ def create_mcp_server(
     def wechat_core_sync_history() -> dict:
         """Refresh all already-authorized history snapshots; no event cursor or send scope change."""
         def _impl() -> dict:
-            reader.refresh()
-            return {
+            res = reader.refresh()
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "status": "synced",
                 "refresh_performed": True,
@@ -997,6 +1067,9 @@ def create_mcp_server(
                 "event_cursor_advanced": False,
                 "timestamp": int(time.time()),
             }
+            if isinstance(res, Mapping) and isinstance(res.get("sync_summary"), Mapping):
+                payload["sync_summary"] = dict(res["sync_summary"])
+            return payload
         return safe(_impl)
 
     @server.tool()
@@ -1005,8 +1078,7 @@ def create_mcp_server(
     ) -> dict:
         """Search the existing local contact directory literally."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if policy.is_empty:
                 contacts = reader.list_contacts(query=query, limit=limit, offset=offset)
@@ -1044,8 +1116,7 @@ def create_mcp_server(
     ) -> dict:
         """Read exact stored group member relations, not a guaranteed live server roster."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return reader.get_group_members(group, limit=limit, offset=offset)
@@ -1138,8 +1209,7 @@ def create_mcp_server(
     ) -> dict:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates with ambiguity detection."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
             needle_l = (query or "").strip().lower()
             policy = _get_privacy_policy()
@@ -1222,8 +1292,7 @@ def create_mcp_server(
             parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
 
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
@@ -1362,8 +1431,7 @@ def create_mcp_server(
                 raise ValueError("Provide either server_id or around_time")
             eff_before = max(0, min(int(before), 100))
             eff_after = max(0, min(int(after), 100))
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
@@ -1434,8 +1502,7 @@ def create_mcp_server(
     ) -> dict:
         """Summarize unread sessions with optional compact previews of the latest messages in one call."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             eff_limit = max(1, min(int(limit), 100))
             eff_preview = max(0, min(int(preview_messages), 10))
             group_filter = None if include_groups else False
@@ -1525,8 +1592,7 @@ def create_mcp_server(
                 raise ValueError(f"Invalid format: {format!r}; expected 'markdown' or 'json'")
             eff_days = max(0, min(int(days), 3650))
             eff_max = max(1, min(int(max_messages), 500))
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             meta_map: Dict[str, Dict[str, Any]] = {}
             if not policy.is_empty:
@@ -1664,8 +1730,7 @@ def create_mcp_server(
     ) -> dict:
         """Query unified chronological messages across decrypted sessions with privacy filtering."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             tl = TimelineReader(reader, privacy_policy=policy)
             res = tl.query_timeline(
@@ -1841,8 +1906,7 @@ def create_mcp_server(
                 if not compact:
                     empty_payload["messages"] = []
                 return empty_payload
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             since_val = since or None
             if not policy.is_empty:
@@ -1976,8 +2040,7 @@ def create_mcp_server(
                     "has_more": False,
                     "next_cursor": None,
                 }
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             since_val = since or None
             if policy.is_empty:
@@ -2541,14 +2604,17 @@ def create_mcp_server(
     def wechat_core_refresh() -> dict:
         """Refresh configured group history and durable discovery events; never sends."""
         def _impl() -> dict:
-            reader.refresh()
-            return {
+            res = reader.refresh()
+            payload: Dict[str, Any] = {
                 "schema": "wechat.core.v1",
                 "refreshed": True,
                 "new_events": 0,
                 "timestamp": int(time.time()),
                 "status": "synced",
             }
+            if isinstance(res, Mapping) and isinstance(res.get("sync_summary"), Mapping):
+                payload["sync_summary"] = dict(res["sync_summary"])
+            return payload
         return safe(_impl)
 
     @server.tool()
@@ -2560,8 +2626,7 @@ def create_mcp_server(
     ) -> dict:
         """Resumable discovery poll. Persist cursor after processing; duplicates are possible."""
         def _impl() -> dict:
-            if refresh and reader is not None:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if not policy.is_empty:
                 meta_map = _build_session_meta_map()
@@ -2612,8 +2677,7 @@ def create_mcp_server(
     ) -> dict:
         """Resolve source-bound local media; encrypted containers and remote availability stay explicit."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if not policy.is_empty:
                 meta_map = _build_session_meta_map()
@@ -2664,8 +2728,7 @@ def create_mcp_server(
     ) -> dict:
         """List exact media messages whose original is not verified locally; read-only, no download."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return active_media.media_inbox(
@@ -2746,8 +2809,7 @@ def create_mcp_server(
     ) -> dict:
         """List missing originals with arrival age and an age-based risk hint; read-only."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             policy = _get_privacy_policy()
             if policy.is_empty:
                 return active_media.media_retention(
@@ -2803,8 +2865,7 @@ def create_mcp_server(
     ) -> dict:
         """Export unchanged local bytes to a private configured directory; never downloads or sends."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
@@ -2825,8 +2886,7 @@ def create_mcp_server(
     ) -> dict:
         """Derive bounded WAV from exact local SILK or OPUS_RAW_V1 voice; optionally transcribe locally when transcribe=True."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
@@ -2869,8 +2929,7 @@ def create_mcp_server(
     ) -> dict:
         """Decode an exact local V1/V2/XOR DAT image; optionally extract text via Apple Vision/Tesseract when ocr=True."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
@@ -2971,8 +3030,7 @@ def create_mcp_server(
     ) -> dict:
         """Check exact local record; optional confirm checks local history and updates ledger."""
         def _impl() -> dict:
-            if refresh:
-                reader.refresh()
+            _ensure_fresh(refresh)
             ledger = _get_outbound_ledger(create=False)
             if ledger is None:
                 return {

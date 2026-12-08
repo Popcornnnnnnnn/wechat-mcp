@@ -19,11 +19,12 @@ from __future__ import annotations
 import contextlib
 import datetime
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, Union
 
 from wechat_mcp.db.decompress import (
     MAX_CONTENT_BYTES,
@@ -176,36 +177,79 @@ class HistoryReader:
         self._table_to_session: Dict[str, Dict[str, Any]] = {}
         self._active_table_order: List[str] = []
         self._table_map_loaded = False
+        self._table_map_source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
 
-    def refresh(self) -> Dict[str, Any]:
-        """Trigger sync callback and invalidate cached connections and resolvers."""
+    @staticmethod
+    def _serialize_sync_result(sync_res: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(sync_res, Mapping):
+            return dict(sync_res)
+        if all(hasattr(sync_res, k) for k in ("total", "synced", "up_to_date", "skipped", "failed")):
+            failed_dbs = []
+            for item in getattr(sync_res, "results", ()) or ():
+                st = getattr(item, "status", None)
+                if getattr(st, "value", st) == "failed":
+                    rel = getattr(item, "rel_path", "")
+                    if rel:
+                        failed_dbs.append(rel)
+            return {
+                "total": int(sync_res.total),
+                "synced": int(sync_res.synced),
+                "up_to_date": int(sync_res.up_to_date),
+                "skipped": int(sync_res.skipped),
+                "failed": int(sync_res.failed),
+                "failed_dbs": failed_dbs,
+            }
+        return None
+
+    def invalidate_caches(self) -> None:
+        """Close pooled SQLite handles and clear cached contact/session maps."""
         with self.shards._lock:
-            if self.syncer:
-                try:
-                    self.syncer()
-                except Exception as e:
-                    logger.error("Syncer execution failed: %s", e)
             self.shards.close()
             self.sender.reload()
             with self._lock:
                 self._table_to_session.clear()
                 self._active_table_order.clear()
                 self._table_map_loaded = False
-            return {"status": "ok", "refreshed_at": int(time.time())}
+                self._table_map_source_state = ()
+
+    def refresh(self) -> Dict[str, Any]:
+        """Trigger sync callback (outside shard read lock) and invalidate cached connections."""
+        sync_summary: Optional[Dict[str, Any]] = None
+        if self.syncer:
+            try:
+                sync_summary = self._serialize_sync_result(self.syncer())
+            except Exception as e:
+                logger.error("Syncer execution failed: %s", e)
+        self.invalidate_caches()
+        out: Dict[str, Any] = {"status": "ok", "refreshed_at": int(time.time())}
+        if sync_summary is not None:
+            out["sync_summary"] = sync_summary
+        return out
 
     # Alias for legacy core protocol
     sync_history = refresh
 
+    def _compute_table_map_source_state(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        fps: List[Tuple[Path, int, int, int, int]] = []
+        for p in (self.session_db, self.contact_db):
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                fps.append((p, 0, 0, -1, -1))
+        return tuple(fps)
+
     def _ensure_table_map(self) -> None:
         """Build cached MD5 table -> session/chat metadata mapping and recency order."""
         with self._lock:
-            if self._table_map_loaded:
+            current_state = self._compute_table_map_source_state()
+            if self._table_map_loaded and current_state == self._table_map_source_state:
                 return
             table_map: Dict[str, Dict[str, Any]] = {}
             active_order: List[str] = []
             seen_order: set[str] = set()
 
-            self.sender._ensure_loaded()
+            self.sender.reload_if_changed()
             with self.sender._lock:
                 contact_items = list(self.sender._contact_cache.items())
 
@@ -254,6 +298,7 @@ class HistoryReader:
 
             self._table_to_session = table_map
             self._active_table_order = active_order
+            self._table_map_source_state = current_state
             self._table_map_loaded = True
 
     def resolve_table_info(self, table_name: str) -> Dict[str, Any]:
@@ -272,6 +317,7 @@ class HistoryReader:
 
     def get_stats(self) -> Dict[str, Any]:
         """Return aggregate statistics across chats, messages, and contacts."""
+        self.sender.reload_if_changed()
         with self.shards._lock:
             # 1. Contacts count
             contacts_count = 0
@@ -396,10 +442,10 @@ class HistoryReader:
         q_low = (query or "").strip().lower()
 
         results: List[Dict[str, Any]] = []
+        self.sender.reload_if_changed()
         with self.shards._lock:
             if self.session_db.exists():
                 try:
-                    self.sender._ensure_loaded()
                     with contextlib.closing(
                         sqlite3.connect(
                             f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
@@ -576,8 +622,8 @@ class HistoryReader:
             }
         needle_l = needle.lower()
 
+        self.sender.reload_if_changed()
         with self.shards._lock:
-            self.sender._ensure_loaded()
             with self.sender._lock:
                 contact_cache = dict(self.sender._contact_cache)
 
@@ -838,6 +884,7 @@ class HistoryReader:
             raise ValueError(f"Invalid order: {order!r}; expected 'asc' or 'desc'")
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
+        self.sender.reload_if_changed()
         tname = md5_table(username)
         sender_raw = (sender or "").strip()
         sender_low = sender_raw.lower()
@@ -1082,6 +1129,7 @@ class HistoryReader:
             raise ValueError("Provide either server_id or around_time")
         before = max(0, min(int(before), 100))
         after = max(0, min(int(after), 100))
+        self.sender.reload_if_changed()
 
         tname = md5_table(session)
         tinfo = self.resolve_table_info(tname)
@@ -1279,6 +1327,7 @@ class HistoryReader:
 
         sender_raw = (sender or "").strip()
         sender_low = sender_raw.lower()
+        self.sender.reload_if_changed()
 
         with self.shards._lock:
             try:

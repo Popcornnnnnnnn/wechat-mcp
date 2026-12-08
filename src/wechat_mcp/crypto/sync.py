@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import ctypes
 import json
 import logging
@@ -34,7 +35,12 @@ import weakref
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from wechat_mcp.config import WeChatConfig, load_config
 from wechat_mcp.crypto.decrypt import (
@@ -46,6 +52,7 @@ from wechat_mcp.crypto.decrypt import (
     _verify_page_hmac_raw,
     decrypt_database,
     derive_mac_key,
+    verify_page1_hmac,
 )
 from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.private_files import (
@@ -58,6 +65,7 @@ from wechat_mcp.private_files import (
 logger = logging.getLogger("wechat_mcp.crypto.sync")
 
 _HEX_KEY_RE = re.compile(r"[0-9a-fA-F]{64}")
+_CORE_MESSAGE_DB_RE = re.compile(r"^message_[0-9]+\.db$")
 _WAL_MAGIC_LE = 0x377F0682
 _WAL_MAGIC_BE = 0x377F0683
 _WAL_VERSION = 3007000
@@ -197,6 +205,13 @@ class DatabaseCategory(str, Enum):
     AUXILIARY = "auxiliary"
 
 
+CORE_QUERY_CATEGORIES: Tuple[DatabaseCategory, ...] = (
+    DatabaseCategory.CORE_SESSION,
+    DatabaseCategory.CORE_CONTACT,
+    DatabaseCategory.CORE_MESSAGE,
+)
+
+
 class SyncStatus(str, Enum):
     SYNCED = "synced"
     UP_TO_DATE = "up-to-date"
@@ -215,6 +230,8 @@ class DatabaseEntry:
     wal_size: int
     mtime: float
     wal_mtime: float
+    mtime_ns: int = 0
+    wal_mtime_ns: int = 0
 
 
 @dataclass
@@ -251,6 +268,41 @@ def is_sqlite_plaintext(path: Path) -> bool:
         return False
 
 
+def _classify_database(rel_path: str, filename: str) -> DatabaseCategory:
+    if rel_path == "session/session.db":
+        return DatabaseCategory.CORE_SESSION
+    if rel_path == "contact/contact.db":
+        return DatabaseCategory.CORE_CONTACT
+    if rel_path.startswith("message/"):
+        if _CORE_MESSAGE_DB_RE.fullmatch(filename):
+            return DatabaseCategory.CORE_MESSAGE
+        if "media_" in filename or "biz_message_" in filename:
+            return DatabaseCategory.MEDIA
+    return DatabaseCategory.AUXILIARY
+
+
+def _build_database_entry(
+    rel_path: str,
+    abs_path: Path,
+    category: DatabaseCategory,
+    src_stat: os.stat_result,
+) -> DatabaseEntry:
+    wal_p = Path(str(abs_path) + "-wal")
+    wal_st = _stat_regular_nofollow(wal_p)
+    return DatabaseEntry(
+        rel_path=rel_path,
+        abs_path=abs_path,
+        category=category,
+        is_encrypted=not is_sqlite_plaintext(abs_path),
+        has_wal=wal_st is not None,
+        wal_size=wal_st.st_size if wal_st is not None else 0,
+        mtime=src_stat.st_mtime,
+        wal_mtime=wal_st.st_mtime if wal_st is not None else 0.0,
+        mtime_ns=int(src_stat.st_mtime_ns),
+        wal_mtime_ns=int(wal_st.st_mtime_ns) if wal_st is not None else 0,
+    )
+
+
 class DatabaseCatalog:
     """Catalogs all databases in WeChat db_storage."""
 
@@ -278,35 +330,8 @@ class DatabaseCatalog:
                 if st is None:
                     continue
 
-                wal_p = Path(str(abs_p) + "-wal")
-                wal_st = _stat_regular_nofollow(wal_p)
-                has_wal = wal_st is not None
-                wal_size = wal_st.st_size if wal_st is not None else 0
-                wal_mtime = wal_st.st_mtime if wal_st is not None else 0.0
-
-                # Determine category
-                cat = DatabaseCategory.AUXILIARY
-                if rel_p.startswith("session/"):
-                    cat = DatabaseCategory.CORE_SESSION
-                elif rel_p.startswith("contact/"):
-                    cat = DatabaseCategory.CORE_CONTACT
-                elif rel_p.startswith("message/"):
-                    if "media_" in f or "biz_message_" in f:
-                        cat = DatabaseCategory.MEDIA
-                    else:
-                        cat = DatabaseCategory.CORE_MESSAGE
-
-                encrypted = not is_sqlite_plaintext(abs_p)
-                entries[rel_p] = DatabaseEntry(
-                    rel_path=rel_p,
-                    abs_path=abs_p,
-                    category=cat,
-                    is_encrypted=encrypted,
-                    has_wal=has_wal,
-                    wal_size=wal_size,
-                    mtime=st.st_mtime,
-                    wal_mtime=wal_mtime,
-                )
+                cat = _classify_database(rel_p, f)
+                entries[rel_p] = _build_database_entry(rel_p, abs_p, cat, st)
         return entries
 
 
@@ -600,23 +625,30 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
 
     try:
         dst_mtime = dst_st.st_mtime
+        dst_mtime_ns = dst_st.st_mtime_ns
         if isinstance(src, DatabaseEntry):
-            if src.mtime > dst_mtime:
-                return True
-            if src.has_wal and src.wal_size > 0 and src.wal_mtime > dst_mtime:
-                return True
+            if src.mtime_ns > 0:
+                if src.mtime_ns > dst_mtime_ns:
+                    return True
+                if src.has_wal and src.wal_size > 0 and src.wal_mtime_ns > dst_mtime_ns:
+                    return True
+            else:
+                if src.mtime > dst_mtime:
+                    return True
+                if src.has_wal and src.wal_size > 0 and src.wal_mtime > dst_mtime:
+                    return True
         else:
             src_st = os.lstat(src)
             if not stat.S_ISREG(src_st.st_mode):
                 return True
-            if src_st.st_mtime > dst_mtime:
+            if src_st.st_mtime_ns > dst_mtime_ns:
                 return True
             wal_p = Path(str(src) + "-wal")
             try:
                 wal_st = os.lstat(wal_p)
                 if not stat.S_ISREG(wal_st.st_mode):
                     return True
-                if wal_st.st_size > 0 and wal_st.st_mtime > dst_mtime:
+                if wal_st.st_size > 0 and wal_st.st_mtime_ns > dst_mtime_ns:
                     return True
             except FileNotFoundError:
                 pass
@@ -625,6 +657,56 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     except OSError:
         return True
     return False
+
+
+@contextlib.contextmanager
+def _cross_process_lock(dst_path: Path, timeout_seconds: float = 15.0) -> Iterator[None]:
+    """Serialize sync writes to *dst_path* across sibling processes with bounded flock(2)."""
+    if fcntl is None:
+        yield
+        return
+    _make_private_directory(dst_path.parent, None)
+    # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
+    lock_path = dst_path.parent / f".{dst_path.name}.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, open_flags, 0o600)
+    acquired = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+        nonblock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB
+        while True:
+            try:
+                fcntl.flock(fd, nonblock_flags)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
+                time.sleep(0.05)
+            except OSError as exc:
+                if exc.errno in (getattr(os, "EAGAIN", 11), getattr(os, "EACCES", 13)):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
+                    time.sleep(0.05)
+                else:
+                    raise
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def _syncstate_path(dst_path: Path) -> Path:
@@ -876,81 +958,114 @@ def sync_database_file(
             else:
                 return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
 
-        last_error: Optional[Exception] = None
-        attempts = max(1, max_retries)
-
-        for attempt in range(1, attempts + 1):
-            tmp_dir = _make_private_staging_dir(dst_path)
-            try:
-                if not force and _try_incremental_wal_sync(entry, dst_path, key_bytes, tmp_dir):
-                    return SyncResult(
-                        entry.rel_path,
-                        SyncStatus.SYNCED,
-                        (time.monotonic() - t0) * 1000,
-                    )
-
-                snap_db = tmp_dir / "data.db"
-                snap_wal = tmp_dir / "data.db-wal"
-
-                st_before = _stat_regular_nofollow(entry.abs_path)
-                if st_before is None:
-                    raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
-
-                # 1. Snapshot copy (omit live -shm)
-                if not _copy_regular_snapshot(entry.abs_path, snap_db):
-                    raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
-                src_wal = Path(str(entry.abs_path) + "-wal")
-                _copy_regular_snapshot(src_wal, snap_wal)
-                st_after = _stat_regular_nofollow(entry.abs_path)
-                stable_src = st_after is not None and (
-                    st_after.st_dev,
-                    st_after.st_ino,
-                    st_after.st_size,
-                    st_after.st_mtime_ns,
-                ) == (
-                    st_before.st_dev,
-                    st_before.st_ino,
-                    st_before.st_size,
-                    st_before.st_mtime_ns,
-                )
-
-                # 2. Checkpoint WAL into snap_db
-                if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
-                    raise RuntimeError("WAL checkpoint failed")
-
-                snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
-
-                # Decryption publishes a private file atomically.
-                if decrypt_database(snap_db, dst_path, key_bytes):
-                    if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
-                        _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
+        try:
+            lock_ctx = _cross_process_lock(dst_path)
+            with lock_ctx:
+                if not force and not is_stale(entry, dst_path):
+                    try:
+                        restrict_existing_database(dst_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        return SyncResult(
+                            entry.rel_path,
+                            SyncStatus.FAILED,
+                            error=_redact_sync_error(error, entry.rel_path, entry.abs_path, dst_path),
+                        )
                     else:
-                        _syncstate_path(dst_path).unlink(missing_ok=True)
-                    return SyncResult(
-                        entry.rel_path,
-                        SyncStatus.SYNCED,
-                        (time.monotonic() - t0) * 1000,
-                    )
-                raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
+                        return SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
 
-            except Exception as e:
-                last_error = e
-                if attempt < attempts:
-                    time.sleep(0.2 * attempt)
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                last_error: Optional[Exception] = None
+                attempts = max(1, max_retries)
 
-        err_msg = (
-            _redact_sync_error(last_error, entry.rel_path, entry.abs_path, dst_path)
-            if last_error
-            else "Unknown sync error"
-        )
-        return SyncResult(
-            entry.rel_path,
-            SyncStatus.FAILED,
-            (time.monotonic() - t0) * 1000,
-            err_msg,
-        )
+                for attempt in range(1, attempts + 1):
+                    tmp_dir = _make_private_staging_dir(dst_path)
+                    try:
+                        if not force and _try_incremental_wal_sync(entry, dst_path, key_bytes, tmp_dir):
+                            return SyncResult(
+                                entry.rel_path,
+                                SyncStatus.SYNCED,
+                                (time.monotonic() - t0) * 1000,
+                            )
+
+                        snap_db = tmp_dir / "data.db"
+                        snap_wal = tmp_dir / "data.db-wal"
+
+                        st_before = _stat_regular_nofollow(entry.abs_path)
+                        if st_before is None:
+                            raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
+
+                        # 1. Snapshot copy (omit live -shm)
+                        if not _copy_regular_snapshot(entry.abs_path, snap_db):
+                            raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
+                        src_wal = Path(str(entry.abs_path) + "-wal")
+                        _copy_regular_snapshot(src_wal, snap_wal)
+                        st_after = _stat_regular_nofollow(entry.abs_path)
+                        stable_src = st_after is not None and (
+                            st_after.st_dev,
+                            st_after.st_ino,
+                            st_after.st_size,
+                            st_after.st_mtime_ns,
+                        ) == (
+                            st_before.st_dev,
+                            st_before.st_ino,
+                            st_before.st_size,
+                            st_before.st_mtime_ns,
+                        )
+
+                        # 2. Checkpoint WAL into snap_db
+                        if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
+                            raise RuntimeError("WAL checkpoint failed")
+
+                        snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
+
+                        # Decryption publishes a private file atomically.
+                        if decrypt_database(snap_db, dst_path, key_bytes):
+                            if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
+                                _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
+                            else:
+                                _syncstate_path(dst_path).unlink(missing_ok=True)
+                            return SyncResult(
+                                entry.rel_path,
+                                SyncStatus.SYNCED,
+                                (time.monotonic() - t0) * 1000,
+                            )
+                        snap_page1 = _read_regular_prefix(snap_db, PAGE_SZ)
+                        if (
+                            snap_page1 is not None
+                            and len(snap_page1) == PAGE_SZ
+                            and not verify_page1_hmac(snap_page1, key_bytes)
+                        ):
+                            raise RuntimeError(
+                                "HMAC verification failed (key mismatch or inconsistent snapshot; re-run 'wechat-mcp keys' if persistent)"
+                            )
+                        raise RuntimeError("HMAC verification failed (inconsistent snapshot or key mismatch)")
+
+                    except Exception as e:
+                        last_error = e
+                        if attempt < attempts:
+                            time.sleep(0.2 * attempt)
+                    finally:
+                        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+                err_msg = (
+                    _redact_sync_error(last_error, entry.rel_path, entry.abs_path, dst_path)
+                    if last_error
+                    else "Unknown sync error"
+                )
+                return SyncResult(
+                    entry.rel_path,
+                    SyncStatus.FAILED,
+                    (time.monotonic() - t0) * 1000,
+                    err_msg,
+                )
+        except Exception as lock_exc:
+            return SyncResult(
+                entry.rel_path,
+                SyncStatus.FAILED,
+                (time.monotonic() - t0) * 1000,
+                _redact_sync_error(lock_exc, entry.rel_path, entry.abs_path, dst_path),
+            )
 
 
 def sync_one_database(
@@ -980,21 +1095,11 @@ def sync_one_database(
     if src_st is None:
         return "skip(no src)"
 
-    wal_p = Path(str(src_db) + "-wal")
-    wal_st = _stat_regular_nofollow(wal_p)
-    has_wal = wal_st is not None
-    wal_size = wal_st.st_size if wal_st is not None else 0
-    wal_mtime = wal_st.st_mtime if wal_st is not None else 0.0
-
-    entry = DatabaseEntry(
-        rel_path=rel.as_posix(),
-        abs_path=src_db,
-        category=DatabaseCategory.AUXILIARY,
-        is_encrypted=not is_sqlite_plaintext(src_db),
-        has_wal=has_wal,
-        wal_size=wal_size,
-        mtime=src_st.st_mtime,
-        wal_mtime=wal_mtime,
+    entry = _build_database_entry(
+        rel.as_posix(),
+        src_db,
+        _classify_database(rel.as_posix(), src_db.name),
+        src_st,
     )
     result = sync_database_file(
         entry=entry,
@@ -1056,18 +1161,35 @@ class SyncManager:
         self.config = config or load_config()
         self.catalog = DatabaseCatalog(self.config.db_dir)
         self._last_sync_time: Optional[float] = None
+        self._last_core_check_time: Optional[float] = None
+        self._cached_keys: Optional[Dict[str, str]] = None
+        self._cached_keys_fp: Optional[Tuple[int, int, int, int]] = None
+        self._failed_backoff: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], float]] = {}
         self._lock = threading.RLock()
 
-    def load_keys(self) -> Dict[str, str]:
-        """Load database keys mapping rel_path -> enc_key_hex."""
-        if not self.config.keys_file.is_file():
-            return {}
+    def _keys_file_fp(self) -> Optional[Tuple[int, int, int, int]]:
+        st = _stat_regular_nofollow(self.config.keys_file)
+        if st is None:
+            return None
+        return (int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+    def _read_keys_cached(self) -> Tuple[Dict[str, str], Optional[Tuple[int, int, int, int]]]:
+        """Load database keys with stat-fingerprint caching."""
+        fp = self._keys_file_fp()
+        if fp is None:
+            self._cached_keys = None
+            self._cached_keys_fp = None
+            return {}, None
+        if self._cached_keys is not None and self._cached_keys_fp == fp:
+            return dict(self._cached_keys), fp
         try:
             with open_private_input(self.config.keys_file, require_owner=True) as f:
                 raw = json.load(f)
             if not isinstance(raw, dict):
                 logger.warning("Keys file %s does not contain a JSON object", self.config.keys_file)
-                return {}
+                self._cached_keys = {}
+                self._cached_keys_fp = fp
+                return {}, fp
             loaded: Dict[str, str] = {}
             for rel, info in raw.items():
                 if not isinstance(rel, str) or rel.startswith("_"):
@@ -1077,79 +1199,224 @@ class SyncManager:
                     loaded[rel] = key_val
                 else:
                     logger.warning("Skipping invalid key entry for %s", rel)
-            return loaded
+            self._cached_keys = loaded
+            self._cached_keys_fp = fp
+            return dict(loaded), fp
         except Exception as e:
             logger.warning("Failed to load keys file %s: %s", self.config.keys_file, e)
-            return {}
+            self._cached_keys = {}
+            self._cached_keys_fp = fp
+            return {}, fp
+
+    def _load_keys_with_fp(self) -> Tuple[Dict[str, str], Optional[Tuple[int, int, int, int]]]:
+        if type(self).load_keys is not SyncManager.load_keys or "load_keys" in self.__dict__:
+            return self.load_keys(), self._keys_file_fp()
+        return self._read_keys_cached()
+
+    def load_keys(self) -> Dict[str, str]:
+        """Load database keys mapping rel_path -> enc_key_hex."""
+        keys, _ = self._read_keys_cached()
+        return keys
+
+    def _scan_core_entries(self) -> Dict[str, DatabaseEntry]:
+        """Fast stat-only discovery for core session, contact, and message_N shards."""
+        entries: Dict[str, DatabaseEntry] = {}
+        db_dir = self.catalog.db_dir
+        if not db_dir.is_dir():
+            return entries
+
+        for rel_p, category in (
+            ("session/session.db", DatabaseCategory.CORE_SESSION),
+            ("contact/contact.db", DatabaseCategory.CORE_CONTACT),
+        ):
+            abs_p = db_dir / rel_p
+            st = _stat_regular_nofollow(abs_p)
+            if st is not None:
+                entries[rel_p] = _build_database_entry(rel_p, abs_p, category, st)
+
+        msg_dir = db_dir / "message"
+        if msg_dir.is_dir() and not msg_dir.is_symlink():
+            try:
+                with os.scandir(msg_dir) as it:
+                    for dirent in sorted(it, key=lambda d: d.name):
+                        if not _CORE_MESSAGE_DB_RE.fullmatch(dirent.name):
+                            continue
+                        abs_p = Path(dirent.path)
+                        st = _stat_regular_nofollow(abs_p)
+                        if st is not None:
+                            rel_p = f"message/{dirent.name}"
+                            entries[rel_p] = _build_database_entry(
+                                rel_p, abs_p, DatabaseCategory.CORE_MESSAGE, st
+                            )
+            except OSError:
+                pass
+        return entries
+
+    @staticmethod
+    def _sort_entries(entries: Dict[str, DatabaseEntry]) -> List[DatabaseEntry]:
+        priority_order = [
+            DatabaseCategory.CORE_SESSION,
+            DatabaseCategory.CORE_CONTACT,
+            DatabaseCategory.CORE_MESSAGE,
+            DatabaseCategory.MEDIA,
+            DatabaseCategory.AUXILIARY,
+        ]
+        return sorted(
+            entries.values(),
+            key=lambda e: (
+                priority_order.index(e.category) if e.category in priority_order else 99,
+                e.rel_path,
+            ),
+        )
+
+    def _run_entry_tasks(
+        self,
+        filtered_entries: List[DatabaseEntry],
+        keys: Dict[str, str],
+        *,
+        force: bool,
+        keys_fp: Optional[Tuple[int, int, int, int]],
+        use_stale_fast_path: bool,
+        failure_cooldown_seconds: float,
+    ) -> SyncSummary:
+        summary = SyncSummary(total=len(filtered_entries))
+        ordered_results: List[Optional[SyncResult]] = [None] * len(filtered_entries)
+        to_sync: List[Tuple[int, DatabaseEntry, Path, str]] = []
+        now = time.monotonic()
+
+        for idx, entry in enumerate(filtered_entries):
+            if entry.rel_path not in keys:
+                ordered_results[idx] = SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_KEY)
+                continue
+            dst_path = self.config.decrypted_dir / entry.rel_path
+            if use_stale_fast_path and not force and not is_stale(entry, dst_path):
+                dst_st = _stat_regular_nofollow(dst_path)
+                if dst_st is None or (dst_st.st_mode & 0o777) != 0o600:
+                    try:
+                        restrict_existing_database(dst_path)
+                    except OSError as error:
+                        ordered_results[idx] = SyncResult(
+                            entry.rel_path,
+                            SyncStatus.FAILED,
+                            error=_redact_sync_error(error, entry.rel_path, entry.abs_path, dst_path),
+                        )
+                        continue
+                ordered_results[idx] = SyncResult(entry.rel_path, SyncStatus.UP_TO_DATE)
+                continue
+            if not force and failure_cooldown_seconds > 0:
+                backoff = self._failed_backoff.get(entry.rel_path)
+                if backoff is not None and backoff[0] == keys_fp and now < backoff[1]:
+                    ordered_results[idx] = SyncResult(
+                        entry.rel_path,
+                        SyncStatus.FAILED,
+                        error="Skipped during key-mismatch cooldown (re-run 'wechat-mcp keys' to retry immediately)",
+                    )
+                    continue
+            to_sync.append((idx, entry, dst_path, keys[entry.rel_path]))
+
+        if len(to_sync) == 1:
+            idx, entry, dst_path, key = to_sync[0]
+            ordered_results[idx] = sync_database_file(
+                entry,
+                dst_path,
+                key,
+                self.config.sqlcipher_bin,
+                force=force,
+            )
+        elif len(to_sync) > 1:
+            max_workers = min(4, len(to_sync), os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                future_map = {
+                    pool.submit(
+                        sync_database_file,
+                        entry,
+                        dst_path,
+                        key,
+                        self.config.sqlcipher_bin,
+                        force=force,
+                    ): idx
+                    for idx, entry, dst_path, key in to_sync
+                }
+                for fut, idx in future_map.items():
+                    ordered_results[idx] = fut.result()
+
+        synced_at = time.monotonic()
+        for res in ordered_results:
+            assert res is not None
+            summary.results.append(res)
+            if res.status == SyncStatus.SYNCED:
+                summary.synced += 1
+                self._failed_backoff.pop(res.rel_path, None)
+            elif res.status == SyncStatus.UP_TO_DATE:
+                summary.up_to_date += 1
+                self._failed_backoff.pop(res.rel_path, None)
+            elif res.status == SyncStatus.FAILED:
+                summary.failed += 1
+                if failure_cooldown_seconds > 0 and res.error and not res.error.startswith(
+                    "Skipped during key-mismatch cooldown"
+                ):
+                    self._failed_backoff[res.rel_path] = (
+                        keys_fp,
+                        synced_at + failure_cooldown_seconds,
+                    )
+            else:
+                summary.skipped += 1
+
+        return summary
 
     def sync_all(
         self,
         force: bool = False,
         categories: Optional[List[DatabaseCategory]] = None,
+        failure_cooldown_seconds: float = 0.0,
     ) -> SyncSummary:
         """Synchronize cataloged databases matching the specified categories."""
         with self._lock:
-            keys = self.load_keys()
+            keys, keys_fp = self._load_keys_with_fp()
             entries = self.catalog.scan()
-
-            priority_order = [
-                DatabaseCategory.CORE_SESSION,
-                DatabaseCategory.CORE_CONTACT,
-                DatabaseCategory.CORE_MESSAGE,
-                DatabaseCategory.MEDIA,
-                DatabaseCategory.AUXILIARY,
-            ]
-            sorted_entries = sorted(
-                entries.values(),
-                key=lambda e: (
-                    priority_order.index(e.category) if e.category in priority_order else 99,
-                    e.rel_path,
-                ),
-            )
+            sorted_entries = self._sort_entries(entries)
             filtered_entries = [
                 e for e in sorted_entries if not categories or e.category in categories
             ]
-
-            summary = SyncSummary(total=len(filtered_entries))
-            ordered_results: List[Optional[SyncResult]] = [None] * len(filtered_entries)
-            to_sync: List[Tuple[int, DatabaseEntry, Path, str]] = []
-
-            for idx, entry in enumerate(filtered_entries):
-                if entry.rel_path not in keys:
-                    ordered_results[idx] = SyncResult(entry.rel_path, SyncStatus.SKIPPED_NO_KEY)
-                    continue
-                to_sync.append((idx, entry, self.config.decrypted_dir / entry.rel_path, keys[entry.rel_path]))
-
-            if to_sync:
-                max_workers = min(4, os.cpu_count() or 2)
-                with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    future_map = {
-                        pool.submit(
-                            sync_database_file,
-                            entry,
-                            dst_path,
-                            key,
-                            self.config.sqlcipher_bin,
-                            force=force,
-                        ): idx
-                        for idx, entry, dst_path, key in to_sync
-                    }
-                    for fut, idx in future_map.items():
-                        ordered_results[idx] = fut.result()
-
-            for res in ordered_results:
-                assert res is not None
-                summary.results.append(res)
-                if res.status == SyncStatus.SYNCED:
-                    summary.synced += 1
-                elif res.status == SyncStatus.UP_TO_DATE:
-                    summary.up_to_date += 1
-                elif res.status == SyncStatus.FAILED:
-                    summary.failed += 1
-                else:
-                    summary.skipped += 1
-
+            summary = self._run_entry_tasks(
+                filtered_entries,
+                keys,
+                force=force,
+                keys_fp=keys_fp,
+                use_stale_fast_path=False,
+                failure_cooldown_seconds=failure_cooldown_seconds,
+            )
             self._last_sync_time = time.monotonic()
+            return summary
+
+    def sync_core_if_stale(
+        self,
+        min_interval_seconds: float = 1.0,
+        force: bool = False,
+        failure_cooldown_seconds: float = 30.0,
+    ) -> Optional[SyncSummary]:
+        """Fast stat-first incremental sync for core session, contact, and message shards."""
+        with self._lock:
+            now = time.monotonic()
+            if (
+                not force
+                and min_interval_seconds > 0
+                and self._last_core_check_time is not None
+                and (now - self._last_core_check_time) < min_interval_seconds
+            ):
+                return None
+            keys, keys_fp = self._load_keys_with_fp()
+            entries = self._scan_core_entries()
+            sorted_entries = self._sort_entries(entries)
+            summary = self._run_entry_tasks(
+                sorted_entries,
+                keys,
+                force=force,
+                keys_fp=keys_fp,
+                use_stale_fast_path=True,
+                failure_cooldown_seconds=failure_cooldown_seconds,
+            )
+            self._last_core_check_time = time.monotonic()
             return summary
 
     def fresh_sync(self, max_age_seconds: float = 30.0) -> bool:
@@ -1160,3 +1427,152 @@ class SyncManager:
                 return False
             summary = self.sync_all(force=False)
             return summary.synced > 0
+
+
+def write_sync_status_file(status_file: Path, summary: SyncSummary, cli_exit: int = 0) -> None:
+    """Atomically persist aggregate-only sync counts (never logging paths, wxids, or secrets)."""
+    is_ok = (
+        cli_exit == 0
+        and summary.total > 0
+        and (summary.synced + summary.up_to_date) > 0
+        and summary.failed == 0
+    )
+    state_word = "ok" if is_ok else "failed"
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload = "\n".join(
+        [
+            f"{ts} {state_word} (CLI exit {cli_exit})",
+            f"  Total:      {summary.total}",
+            f"  Synced:     {summary.synced}",
+            f"  Up-to-date: {summary.up_to_date}",
+            f"  Skipped:    {summary.skipped}",
+            f"  Failed:     {summary.failed}",
+            "",
+        ]
+    )
+    with private_output(status_file, "w") as out:
+        out.write(payload)
+
+
+def _interruptible_sleep(seconds: float, stop_event: Optional[threading.Event]) -> bool:
+    if seconds <= 0:
+        return stop_event.is_set() if stop_event is not None else False
+    if stop_event is not None:
+        return stop_event.wait(seconds)
+    time.sleep(seconds)
+    return False
+
+
+def run_sync_watch(
+    manager: SyncManager,
+    *,
+    core_only: bool = False,
+    initial_force: bool = False,
+    debounce_ms: int = 300,
+    fallback_interval: float = 15.0,
+    full_sync_interval: float = 300.0,
+    status_file: Optional[Path] = None,
+    stop_event: Optional[threading.Event] = None,
+    on_cycle: Optional[Callable[[SyncSummary, str], None]] = None,
+) -> SyncSummary:
+    """Run continuous kqueue-driven incremental sync with periodic full fallback sweeps."""
+    from wechat_mcp.watcher.kqueue import VnodeWatch
+
+    def _safe_write_status(summary: SyncSummary, cli_exit: Optional[int] = None) -> None:
+        if status_file is None:
+            return
+        code = (1 if summary.failed > 0 else 0) if cli_exit is None else cli_exit
+        try:
+            write_sync_status_file(status_file, summary, cli_exit=code)
+        except Exception as exc:
+            logger.warning("Failed to write sync status file (%s)", type(exc).__name__)
+
+    categories = list(CORE_QUERY_CATEGORIES) if core_only else None
+    debounce_s = max(0.0, float(debounce_ms) / 1000.0)
+    fallback_s = max(0.2, float(fallback_interval))
+    full_s = max(5.0, float(full_sync_interval))
+
+    last_summary = SyncSummary()
+    try:
+        last_summary = manager.sync_all(
+            force=initial_force,
+            categories=categories,
+            failure_cooldown_seconds=30.0,
+        )
+        _safe_write_status(last_summary)
+        if on_cycle is not None:
+            on_cycle(last_summary, "initial")
+    except Exception as exc:
+        logger.warning("Initial watch sync cycle failed (%s); continuing watch loop", type(exc).__name__)
+        _safe_write_status(last_summary, cli_exit=1)
+
+    last_full_ts = time.monotonic()
+    last_fallback_ts = last_full_ts
+
+    watcher: Optional[VnodeWatch] = None
+    try:
+        watcher = VnodeWatch(
+            manager.config.db_dir,
+            debounce_interval_ms=max(50.0, float(debounce_ms)),
+            auto_rescan=True,
+        )
+    except Exception as exc:
+        logger.warning("Falling back to polling sync watcher (%s)", type(exc).__name__)
+
+    try:
+        while not (stop_event is not None and stop_event.is_set()):
+            try:
+                changed = False
+                has_kqueue = watcher is not None and getattr(watcher, "_queue", None) is not None
+                if has_kqueue:
+                    wait_s = min(fallback_s, 1.0) if stop_event is not None else fallback_s
+                    changed = watcher.wait(timeout=wait_s)
+                else:
+                    if _interruptible_sleep(min(fallback_s, 1.0), stop_event):
+                        break
+
+                if stop_event is not None and stop_event.is_set():
+                    break
+
+                now = time.monotonic()
+                if not core_only and (now - last_full_ts) >= full_s:
+                    last_summary = manager.sync_all(force=False, failure_cooldown_seconds=30.0)
+                    last_full_ts = time.monotonic()
+                    last_fallback_ts = last_full_ts
+                    _safe_write_status(last_summary)
+                    if on_cycle is not None:
+                        on_cycle(last_summary, "periodic_full")
+                    continue
+
+                due_fallback = (now - last_fallback_ts) >= fallback_s
+                if not changed and not due_fallback:
+                    continue
+
+                if changed and debounce_s > 0:
+                    if _interruptible_sleep(min(debounce_s, 1.0), stop_event):
+                        break
+
+                # watcher.wait() already rescans internally; only rescan when polling without kqueue.
+                if watcher is not None and not has_kqueue:
+                    watcher.rescan()
+
+                core_summary = manager.sync_core_if_stale(min_interval_seconds=0.0)
+                last_fallback_ts = time.monotonic()
+                if core_summary is not None and (
+                    core_summary.synced > 0 or changed or (due_fallback and core_summary.failed > 0)
+                ):
+                    if core_summary.synced > 0 or core_summary.failed > 0:
+                        last_summary = core_summary
+                        _safe_write_status(core_summary)
+                    if on_cycle is not None and (core_summary.synced > 0 or changed):
+                        on_cycle(core_summary, "incremental" if changed else "fallback_core")
+            except Exception as exc:
+                logger.warning("Sync watcher cycle error (%s); retrying", type(exc).__name__)
+                _safe_write_status(last_summary, cli_exit=1)
+                if _interruptible_sleep(min(fallback_s, 2.0), stop_event):
+                    break
+    finally:
+        if watcher is not None:
+            watcher.close()
+
+    return last_summary

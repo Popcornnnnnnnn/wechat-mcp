@@ -22,8 +22,10 @@ import json
 import logging
 from pathlib import Path
 import re
+import signal
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 import click
@@ -39,7 +41,12 @@ from wechat_mcp.config import (
     resolve_imported_archive_path,
 )
 from wechat_mcp.crypto.decrypt import decrypt_database
-from wechat_mcp.crypto.sync import SyncManager
+from wechat_mcp.crypto.sync import (
+    CORE_QUERY_CATEGORIES,
+    SyncManager,
+    run_sync_watch,
+    write_sync_status_file,
+)
 from wechat_mcp.db.moments_refresh import refresh_moments
 from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
 from wechat_mcp.update import maybe_notify_update, run_upgrade
@@ -570,12 +577,32 @@ def keys(
 @main.command()
 @click.option("--force", "-f", is_flag=True, help="Force sync even if up to date")
 @click.option("--refresh", is_flag=True, help="Open Moments briefly so WeChat fetches the latest timeline")
+@click.option("--watch", "-w", is_flag=True, help="Continuously watch WeChat db_storage via kqueue for incremental sync")
+@click.option("--core-only", is_flag=True, help="Sync only core query databases (session, contact, message shards)")
+@click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts in --watch mode")
+@click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds) in --watch mode")
+@click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds) in --watch mode")
+@click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Optional atomic status file path for aggregate sync counts")
 @click.option("--db-dir", type=click.Path(), default=None, help="Source db_storage directory")
 @click.option("--keys", "-k", type=click.Path(), default=None, help="Path to keys.json")
 @click.option("--output", "-o", type=click.Path(), default=None, help="Decrypted output directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
-def sync(ctx: click.Context, force: bool, refresh: bool, db_dir: str | None, keys: str | None, output: str | None, config: str | None) -> None:
+def sync(
+    ctx: click.Context,
+    force: bool,
+    refresh: bool,
+    watch: bool,
+    core_only: bool,
+    debounce_ms: int,
+    fallback_interval: float,
+    full_sync_interval: float,
+    status_file: str | None,
+    db_dir: str | None,
+    keys: str | None,
+    output: str | None,
+    config: str | None,
+) -> None:
     """Synchronize, snapshot, checkpoint WAL, and decrypt WeChat databases."""
     if refresh:
         click.echo("Refreshing Moments timeline...")
@@ -589,8 +616,59 @@ def sync(ctx: click.Context, force: bool, refresh: bool, db_dir: str | None, key
         sys.exit(1)
 
     manager = SyncManager(cfg)
+    status_path = Path(status_file).expanduser() if status_file else None
+
+    if watch:
+        stop_event = threading.Event()
+        prev_handlers = {}
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, lambda _s, _f: stop_event.set())
+            except (ValueError, OSError):
+                pass
+
+        def _on_cycle(cycle_summary: Any, reason: str) -> None:
+            click.echo(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
+                f"synced={cycle_summary.synced} up_to_date={cycle_summary.up_to_date} "
+                f"skipped={cycle_summary.skipped} failed={cycle_summary.failed}"
+            )
+
+        click.echo(
+            f"Starting continuous incremental sync watcher (core_only={core_only}, "
+            f"debounce={debounce_ms}ms, fallback={fallback_interval:.1f}s)..."
+        )
+        try:
+            run_sync_watch(
+                manager,
+                core_only=core_only,
+                initial_force=force,
+                debounce_ms=debounce_ms,
+                fallback_interval=fallback_interval,
+                full_sync_interval=full_sync_interval,
+                status_file=status_path,
+                stop_event=stop_event,
+                on_cycle=_on_cycle,
+            )
+        finally:
+            for sig, prev in prev_handlers.items():
+                if prev is None:
+                    continue
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError, TypeError):
+                    pass
+        return
+
     click.echo(f"Starting database sync for {cfg.wxid}...")
-    summary = manager.sync_all(force=force)
+    summary = (
+        manager.sync_all(force=force, categories=list(CORE_QUERY_CATEGORIES))
+        if core_only
+        else manager.sync_all(force=force)
+    )
+    if status_path is not None:
+        write_sync_status_file(status_path, summary, cli_exit=1 if summary.failed > 0 else 0)
 
     click.echo("\nSync Summary:")
     click.echo(f"  Total:      {summary.total}")
