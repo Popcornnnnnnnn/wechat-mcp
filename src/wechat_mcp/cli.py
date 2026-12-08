@@ -48,7 +48,12 @@ from wechat_mcp.crypto.sync import (
     write_sync_status_file,
 )
 from wechat_mcp.db.moments_refresh import refresh_moments
-from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
+from wechat_mcp.private_files import (
+    cross_process_file_lock,
+    invoking_user_owner,
+    open_private_input,
+    private_output,
+)
 from wechat_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -168,31 +173,32 @@ def _redact_key_cli_error(exc: Exception) -> str:
 
 
 def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
-    """Validate and atomically merge key entries into *target_output* with 0600 permissions."""
+    """Validate and atomically merge key entries into *target_output* under cross-process flock."""
     if target_output.is_symlink():
         raise click.ClickException(
             f"Refusing to overwrite symlink keys file: {target_output}"
         )
-    existing: dict[str, Any] = {}
-    if target_output.exists():
-        if not target_output.is_file():
-            raise click.ClickException(
-                f"Refusing to overwrite non-file keys path: {target_output}"
-            )
-        try:
-            loaded = json.loads(target_output.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise click.ClickException(
-                f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
-            ) from exc
-        if not isinstance(loaded, dict):
-            raise click.ClickException(
-                f"Refusing to overwrite non-object JSON keys file: {target_output}"
-            )
-        existing = loaded
-    existing.update(updates)
-    with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
-        json.dump(existing, out_f, indent=2)
+    with cross_process_file_lock(target_output):
+        existing: dict[str, Any] = {}
+        if target_output.exists():
+            if not target_output.is_file():
+                raise click.ClickException(
+                    f"Refusing to overwrite non-file keys path: {target_output}"
+                )
+            try:
+                loaded = json.loads(target_output.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise click.ClickException(
+                    f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise click.ClickException(
+                    f"Refusing to overwrite non-object JSON keys file: {target_output}"
+                )
+            existing = loaded
+        existing.update(updates)
+        with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
+            json.dump(existing, out_f, indent=2)
 
 
 @main.command()
@@ -215,6 +221,25 @@ def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
     show_default=True,
     help="External BYOK key source format",
 )
+@click.option(
+    "--save-passphrase",
+    is_flag=True,
+    default=False,
+    help="Save captured/imported 32-byte account passphrase for automatic salt-rotation self-heal",
+)
+@click.option(
+    "--passphrase-store",
+    type=click.Choice(["auto", "keychain", "file"]),
+    default="auto",
+    show_default=True,
+    help="Passphrase storage backend when --save-passphrase is set",
+)
+@click.option(
+    "--clear-passphrase",
+    is_flag=True,
+    default=False,
+    help="Remove any saved account passphrase from Keychain and local private file",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.pass_context
@@ -233,6 +258,9 @@ def keys(
     discover_external: bool,
     import_path: str | None,
     import_format: str,
+    save_passphrase: bool,
+    passphrase_store: str,
+    clear_passphrase: bool,
     as_json: bool,
     config: str | None,
 ) -> None:
@@ -250,6 +278,10 @@ def keys(
         bool(discover_external),
         bool(import_path is not None),
     ])
+    if clear_passphrase and (save_passphrase or active_modes > 0):
+        raise click.UsageError(
+            "--clear-passphrase cannot be combined with key extraction modes or --save-passphrase."
+        )
     if active_modes > 1:
         raise click.UsageError(
             "Specify at most one key mode (--discover-external, --import, "
@@ -301,6 +333,53 @@ def keys(
             else (cfg.wechat_base_dir if cfg is not None else target_db_dir)
         )
     target_output = Path(output).expanduser().resolve() if output else (cfg.keys_file if cfg else Path("keys.json"))
+
+    if clear_passphrase:
+        clear_keys_target = (
+            Path(output).expanduser().resolve()
+            if output
+            else (cfg.keys_file if cfg else None)
+        )
+        try:
+            cleared = passphrase_keys.clear_saved_passphrase(
+                wxid=cfg.wxid if cfg else None,
+                keys_file=clear_keys_target,
+            )
+        except Exception as exc:
+            err_msg = f"Failed to clear saved passphrase: {_redact_key_cli_error(exc)}"
+            if as_json:
+                click.echo(json.dumps({"schema": "wechat.core.keys-passphrase.v1", "error": err_msg}))
+                sys.exit(1)
+            raise click.ClickException(err_msg) from exc
+        clear_payload = {"schema": "wechat.core.keys-passphrase.v1", "action": "cleared", **cleared}
+        if as_json:
+            click.echo(json.dumps(clear_payload, ensure_ascii=False, indent=2))
+        elif cleared["keychain_cleared"] or cleared["file_cleared"]:
+            click.secho("Cleared saved account passphrase.", fg="green")
+        else:
+            click.echo("No saved account passphrase found.")
+        return
+
+    saved_passphrase_store: Optional[str] = None
+    passphrase_save_warning: Optional[str] = None
+
+    def _on_captured_passphrase(pp_bytes: bytes) -> None:
+        nonlocal saved_passphrase_store, passphrase_save_warning
+        if not save_passphrase:
+            return
+        try:
+            saved_passphrase_store = passphrase_keys.save_saved_passphrase(
+                pp_bytes,
+                wxid=cfg.wxid if cfg else None,
+                keys_file=target_output,
+                store=passphrase_store,
+            )
+        except Exception as exc:
+            passphrase_save_warning = (
+                f"Keys saved, but could not save passphrase ({type(exc).__name__}): "
+                f"{_redact_key_cli_error(exc)}"
+            )
+            logger.warning("%s", passphrase_save_warning)
 
     def _merge_v2_image_keys() -> Optional[dict]:
         derived = derive_v2_image_keys(target_base_dir, wxid=cfg.wxid if cfg else None)
@@ -407,6 +486,7 @@ def keys(
             if verified:
                 _merge_keys_file(target_output, verified)
                 _merge_v2_image_keys()
+                _on_captured_passphrase(pp_bytes)
         except click.ClickException:
             raise
         except Exception as exc:
@@ -425,6 +505,11 @@ def keys(
             "derived_count": len(verified),
             "verified_dbs": sorted(verified.keys()),
         }
+        if save_passphrase:
+            payload["passphrase_saved"] = saved_passphrase_store is not None
+            payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         if passphrase_hex is not None:
             payload["warning"] = pp_hex_warning
         _emit_key_op_result(
@@ -432,6 +517,14 @@ def keys(
             success_msg=f"Derived and verified {len(verified)} database key(s) -> {target_output}",
             empty_msg=f"No database keys verified against {resolved_db} for the provided passphrase.",
         )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     if import_path is not None:
@@ -443,11 +536,17 @@ def keys(
                 resolved_db,
                 output_keys_file=target_output,
                 source_format=fmt,
+                on_passphrase=_on_captured_passphrase if save_passphrase else None,
             )
         except Exception as exc:
             click.secho(f"Error importing keys: {_redact_key_cli_error(exc)}", fg="red", err=True)
             sys.exit(1)
         payload = {"schema": "wechat.core.keys-import.v1", "output": str(target_output), **res}
+        if save_passphrase:
+            payload["passphrase_saved"] = saved_passphrase_store is not None
+            payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         _emit_key_op_result(
             payload,
             success_msg=(
@@ -459,6 +558,14 @@ def keys(
                 f"(skipped={res.get('skipped_count', 0)})."
             ),
         )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     if shadow_bootstrap:
@@ -476,6 +583,8 @@ def keys(
                 "timeout_seconds": timeout,
                 "pid": pid,
             }
+            if save_passphrase:
+                capture_kwargs["on_passphrase"] = _on_captured_passphrase
             if wechat_app:
                 capture_kwargs["source_app"] = Path(wechat_app).expanduser()
             res = bootstrap.run_shadow_passphrase_capture(account_dir, **capture_kwargs)
@@ -489,6 +598,11 @@ def keys(
             )
             sys.exit(1)
         payload = {"schema": "wechat.core.keys-shadow.v1", "output": str(target_output), **res}
+        if save_passphrase:
+            payload["passphrase_saved"] = saved_passphrase_store is not None
+            payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         _emit_key_op_result(
             payload,
             success_msg=(
@@ -497,6 +611,14 @@ def keys(
             ),
             empty_msg="Shadow bootstrap completed but no matching database keys were verified.",
         )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     target_pid = pid or find_wechat_pid()
@@ -516,11 +638,15 @@ def keys(
     try:
         if method in ("lldb", "auto"):
             try:
+                lldb_kwargs: dict[str, Any] = {}
+                if save_passphrase:
+                    lldb_kwargs["on_passphrase"] = _on_captured_passphrase
                 discovered_keys = run_lldb_extraction(
                     db_dir=target_db_dir or Path("."),
                     output_keys_file=target_output,
                     pid=target_pid,
                     timeout_seconds=timeout,
+                    **lldb_kwargs,
                 )
             except Exception as e:
                 if method == "auto":
@@ -540,7 +666,7 @@ def keys(
         derived_img = _merge_v2_image_keys()
 
         if as_json:
-            extract_payload = {
+            extract_payload: dict[str, Any] = {
                 "schema": "wechat.core.keys-extract.v1",
                 "method": method,
                 "output": str(target_output),
@@ -548,6 +674,11 @@ def keys(
                 "extracted_dbs": sorted(discovered_keys.keys()),
                 "image_keys_verified_samples": int(derived_img["verified_samples"]) if derived_img else 0,
             }
+            if save_passphrase:
+                extract_payload["passphrase_saved"] = saved_passphrase_store is not None
+                extract_payload["passphrase_store"] = saved_passphrase_store
+                if passphrase_save_warning:
+                    extract_payload["passphrase_warning"] = passphrase_save_warning
             click.echo(json.dumps(extract_payload, ensure_ascii=False, indent=2))
             return
 
@@ -564,6 +695,18 @@ def keys(
             click.secho(
                 f"Derived verified V2 image keys ({derived_img['verified_samples']} sample(s)) stored in {target_output}",
                 fg="green",
+            )
+        if saved_passphrase_store is not None:
+            click.secho(
+                f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                fg="green",
+            )
+        elif passphrase_save_warning:
+            click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
+        elif save_passphrase:
+            click.secho(
+                "Note: Passphrase was not observed during this extraction (already unlocked in WeChat memory); restart WeChat or run `--shadow-bootstrap --save-passphrase` if salt rotation happens later.",
+                fg="yellow",
             )
     except Exception as e:
         err_msg = _redact_key_cli_error(e)
@@ -4444,6 +4587,139 @@ def export_jsonl_cmd(
         days=days, since=since, until=until, limit=limit, output=output,
         redact=redact, include_hidden=include_hidden, as_json=as_json,
     )
+
+
+@main.group("daemon")
+def daemon_group() -> None:
+    """Manage background macOS LaunchAgent continuous sync (`sync --watch`)."""
+
+
+@daemon_group.command("install")
+@click.option("--label", default="io.github.popcornnnnnnnn.wechat-mcp.sync", show_default=True, help="launchd job label")
+@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory for LaunchAgent plist (default: ~/Library/LaunchAgents)")
+@click.option("--core-only", is_flag=True, default=False, help="Sync only core query databases (session, contact, message shards)")
+@click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts")
+@click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds)")
+@click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds)")
+@click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
+@click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--print-only", is_flag=True, default=False, help="Print generated LaunchAgent plist XML without writing or loading")
+@click.option("--no-load", is_flag=True, default=False, help="Write plist file without calling launchctl bootstrap")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def daemon_install(
+    ctx: click.Context,
+    label: str,
+    plist_dir: str | None,
+    core_only: bool,
+    debounce_ms: int,
+    fallback_interval: float,
+    full_sync_interval: float,
+    status_file: str | None,
+    config_file: str | None,
+    print_only: bool,
+    no_load: bool,
+    as_json: bool,
+) -> None:
+    """Install (and start) a macOS LaunchAgent running `wechat-mcp sync --watch`."""
+    from wechat_mcp.daemon import install_launchagent
+
+    resolved_cfg = _resolve_config_path(ctx, config_file)
+    try:
+        res = install_launchagent(
+            label=label,
+            plist_dir=Path(plist_dir) if plist_dir else None,
+            core_only=core_only,
+            debounce_ms=debounce_ms,
+            fallback_interval=fallback_interval,
+            full_sync_interval=full_sync_interval,
+            status_file=Path(status_file) if status_file else None,
+            config_file=Path(resolved_cfg) if resolved_cfg else None,
+            print_only=print_only,
+            load=not no_load,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(_redact_key_cli_error(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if print_only:
+        click.echo(res["plist_xml"], nl=False)
+        return
+    click.secho(f"Installed LaunchAgent {res['label']} -> {res['plist_path']}", fg="green")
+    click.echo(f"  loaded={res['loaded']}  status_file={res['status_file']}")
+
+
+@daemon_group.command("uninstall")
+@click.option("--label", default="io.github.popcornnnnnnnn.wechat-mcp.sync", show_default=True, help="launchd job label")
+@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
+@click.option("--no-unload", is_flag=True, default=False, help="Remove plist file without calling launchctl bootout")
+@click.option("--keep-plist", is_flag=True, default=False, help="Unload launchd job but keep plist file on disk")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+def daemon_uninstall(
+    label: str,
+    plist_dir: str | None,
+    no_unload: bool,
+    keep_plist: bool,
+    as_json: bool,
+) -> None:
+    """Stop and remove the macOS sync LaunchAgent."""
+    from wechat_mcp.daemon import uninstall_launchagent
+
+    try:
+        res = uninstall_launchagent(
+            label=label,
+            plist_dir=Path(plist_dir) if plist_dir else None,
+            unload=not no_unload,
+            keep_plist=keep_plist,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(_redact_key_cli_error(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"Daemon {res['label']}: unloaded={res['unloaded']} removed={res['removed']} ({res['plist_path']})"
+    )
+
+
+@daemon_group.command("status")
+@click.option("--label", default="io.github.popcornnnnnnnn.wechat-mcp.sync", show_default=True, help="launchd job label")
+@click.option("--plist-dir", type=click.Path(file_okay=False), default=None, help="Directory containing LaunchAgent plist")
+@click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Aggregate sync status file path")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+def daemon_status(
+    label: str,
+    plist_dir: str | None,
+    status_file: str | None,
+    as_json: bool,
+) -> None:
+    """Inspect LaunchAgent status and last aggregate sync counts."""
+    from wechat_mcp.daemon import get_launchagent_status
+
+    try:
+        res = get_launchagent_status(
+            label=label,
+            plist_dir=Path(plist_dir) if plist_dir else None,
+            status_file=Path(status_file) if status_file else None,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise click.ClickException(_redact_key_cli_error(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    state_label = "running" if res["pid"] is not None else ("loaded" if res["loaded"] else "stopped")
+    click.echo(f"LaunchAgent {res['label']}: {state_label} (pid={res['pid']}, plist_exists={res['plist_exists']})")
+    last_sync = res.get("last_sync")
+    if isinstance(last_sync, dict):
+        click.echo(
+            f"  Last sync: {last_sync.get('timestamp')} {last_sync.get('state')} "
+            f"(total={last_sync.get('total')}, synced={last_sync.get('synced')}, "
+            f"up_to_date={last_sync.get('up_to_date')}, failed={last_sync.get('failed')})"
+        )
 
 
 if __name__ == "__main__":

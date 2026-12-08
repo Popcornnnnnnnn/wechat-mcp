@@ -56,13 +56,14 @@ Ask **only** the questions still undecided after Phase 1:
 
 ### 3. Data & Key Acquisition Path *(only if live history is chosen and not yet ready)*
 Pick options based on Phase 1 diagnostics (never recommend disabling SIP as the first step):
-- **Keys already present, snapshots missing** -> Run `wechat-mcp sync`.
+- **Keys already present, snapshots missing** -> Run `wechat-mcp sync` (or `wechat-mcp daemon install` for continuous background incremental sync).
+- **Database salt rotated / Page 1 HMAC mismatch in `wechat-mcp doctor`** -> Re-extract keys (`wechat-mcp keys` or `wechat-mcp keys --shadow-bootstrap`), optionally adding `--save-passphrase` if the user opts in to automatic future salt-rotation self-heal (`keys --clear-passphrase` removes it anytime).
 - **External BYOK keys detected (`external_byok_sources`)** -> Run `wechat-mcp keys --discover-external` / `wechat-mcp keys --import <file>` (no SIP change needed).
 - **SIP enabled (standard macOS)** -> Offer:
-  1. **Zero-SIP Shadow Bootstrap (Recommended for live DBs)** — `wechat-mcp keys --shadow-bootstrap` (creates a temporary local APFS shadow WeChat instance to derive keys cleanly without disabling SIP).
+  1. **Zero-SIP Shadow Bootstrap (Recommended for live DBs)** — `wechat-mcp keys --shadow-bootstrap` (creates a temporary local APFS shadow WeChat instance to derive keys cleanly without disabling SIP; add `--save-passphrase` optionally for auto-heal).
   2. **Zero-SIP Forward-ZIP Archive (No Full Disk Access / No Decrypt Needed)** — `wechat-mcp import-zip <export.zip>` imports exported WeChat 4.1.13+ merged ZIP transcripts immediately into local FTS5 SQLite.
   3. **Advanced: Relax SIP Debug Restrictions + LLDB** — Direct live attach (`DevToolsSecurity` + Recovery Mode SIP debug relax), then `wechat-mcp keys`.
-- **SIP debugging relaxed + LLDB ready** -> Run `wechat-mcp keys` then `wechat-mcp sync`.
+- **SIP debugging relaxed + LLDB ready** -> Run `wechat-mcp keys` (optionally `--save-passphrase`) then `wechat-mcp sync` (and optionally `wechat-mcp daemon install`).
 
 ### 4. MCP Client & Tool Profile
 - Show detected clients from `setup --json` (`claude-desktop`, `cursor`, `antigravity`, `claude-code`, `codex`) and highlight the user's active host client.

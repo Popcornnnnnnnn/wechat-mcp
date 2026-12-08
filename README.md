@@ -89,20 +89,22 @@ flowchart LR
 ## Quick Start
 
 ```bash
-wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, keys, WeChat 4.2+ & bridge health
+wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, Page 1 HMAC keys, WeChat 4.2+ & bridge health
 wechat-mcp setup --interactive                           # guided onboarding wizard + --verify + optional iLink bridge
 wechat-mcp setup --verify                                # read-only readiness & query smoke verification
 wechat-mcp setup --outbound --outbound-mode ilink        # configure safe localhost bridge (WeChat 4.2+ iLink Bot)
 wechat-mcp setup --client claude-desktop --demo --write  # optional: try synthetic sandbox in 30s (zero SIP/data)
 wechat-mcp setup --client claude-desktop --write         # connect Claude Desktop / Cursor / Codex / Antigravity
 wechat-mcp info                                          # discover active account & storage paths
-wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher + V2 image keys
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher + V2 image keys (add --save-passphrase to opt in to auto-heal)
 wechat-mcp keys --shadow-bootstrap                       # capture keys via no-SIP APFS shadow WeChat
 wechat-mcp keys --discover-external                      # probe external BYOK key/passphrase files
 wechat-mcp keys --import ./keys.json                     # verify & merge BYOK keys/passphrase
 wechat-mcp keys --image-keys-only                        # derive V2 DAT image keys offline (no SIP change)
 wechat-mcp sync                                          # checkpoint WAL & decrypt all shards
 wechat-mcp sync --watch --core-only                      # continuous kqueue incremental sync for core DBs
+wechat-mcp daemon install                                # install KeepAlive macOS LaunchAgent running sync --watch
+wechat-mcp daemon status                                 # check LaunchAgent PID & last aggregate sync counts
 wechat-mcp timeline --limit 50 --redact                  # cross-session chronological timeline
 wechat-mcp import-zip ./wechat-export.zip --json         # import merge-forward ZIP into SQLite + FTS5
 wechat-mcp report daily --days 7 --redact -o digest.html # zero-dep interactive HTML daily digest
@@ -136,7 +138,7 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 48 MCP tools, Resources & Prompts, SSE push, and REST endpoints
 - [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including `WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`, `WECHAT_EXCLUDED_*`, `WECHAT_LIVE_SQLCIPHER`, Whisper/STT, and outbound guardrails), client snippets, and FAQ
-- Continuous incremental sync: `wechat-mcp sync --watch` (supports `--core-only`, `--debounce-ms`, `--fallback-interval`, `--full-sync-interval`, `--status-file`; MCP pre-query auto-sync defaults on and can be tuned via `WECHAT_MCP_AUTO_SYNC_INTERVAL` or disabled via `WECHAT_MCP_AUTO_SYNC=0`)
+- Continuous incremental sync: `wechat-mcp sync --watch` (supports `--core-only`, `--debounce-ms`, `--fallback-interval`, `--full-sync-interval`, `--status-file`), managed background `LaunchAgent` (`wechat-mcp daemon install|status|uninstall`), optional Keychain/0600 passphrase salt-rotation auto-heal (`keys --save-passphrase` / `--clear-passphrase`), per-DB Page 1 HMAC checks in `wechat-mcp doctor`, and MCP pre-query auto-sync (`WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`)
 - Agent Skill: `npx skills add Popcornnnnnnnn/wechat-mcp` ([SKILL.md](skills/wechat-mcp/SKILL.md))
 - [Auto-Reply & Outbound Guardrails](docs/REPLY.md) — rule pipeline, `SendSafetyPolicy` limits, circuit breaker, and `send-queue` approval CLI
 - Licensed under [GPL-3.0-or-later](LICENSE)

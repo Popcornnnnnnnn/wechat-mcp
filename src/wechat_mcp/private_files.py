@@ -23,6 +23,13 @@ from pathlib import Path
 import pwd
 import stat
 import tempfile
+import time
+from typing import Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 
 def invoking_user_owner() -> tuple[int, int] | None:
@@ -194,6 +201,62 @@ def _fsync_dir_best_effort(directory: Path) -> None:
         pass
     finally:
         os.close(dir_fd)
+
+
+@contextmanager
+def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterator[None]:
+    """Serialize read/modify/replace operations on *path* across sibling processes with bounded flock(2)."""
+    if fcntl is None:
+        yield
+        return
+    _make_private_directory(path.parent, invoking_user_owner())
+    # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
+    lock_path = path.parent / f".{path.name}.lock"
+    if lock_path.is_symlink():
+        raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, open_flags, 0o600)
+    acquired = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
+        owner = invoking_user_owner()
+        if owner is not None and os.geteuid() == 0:
+            try:
+                os.fchown(fd, *owner)
+            except OSError:
+                pass
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+        nonblock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB
+        while True:
+            try:
+                fcntl.flock(fd, nonblock_flags)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Timed out acquiring file lock for {path.name}")
+                time.sleep(0.05)
+            except OSError as exc:
+                if exc.errno in (getattr(os, "EAGAIN", 11), getattr(os, "EACCES", 13)):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out acquiring file lock for {path.name}")
+                    time.sleep(0.05)
+                else:
+                    raise
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 @contextmanager

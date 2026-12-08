@@ -29,7 +29,12 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from wechat_mcp.crypto.decrypt import PAGE_SZ, SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
+from wechat_mcp.private_files import (
+    cross_process_file_lock,
+    invoking_user_owner,
+    open_private_input,
+    private_output,
+)
 
 logger = logging.getLogger("wechat_mcp.crypto.lldb_keys")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -80,7 +85,7 @@ def _read_page1_safe(db_path: Path) -> Optional[bytes]:
 
 
 def _resolve_contained_db(db_dir: Path, rel_path: str) -> Optional[Path]:
-    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path:
+    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path or "\x00" in rel_path:
         return None
     rel_p = Path(rel_path)
     if rel_p.is_absolute() or ".." in rel_p.parts:
@@ -364,6 +369,8 @@ def run_lldb_extraction(
     output_keys_file: Path,
     pid: Optional[int] = None,
     timeout_seconds: int = 180,
+    *,
+    on_passphrase: Optional[Callable[[bytes], None]] = None,
 ) -> Dict[str, str]:
     """Launch LLDB process attached to WeChat, extract keys via breakpoints, and save JSON."""
     target_pid = pid if pid is not None else find_wechat_pid()
@@ -379,7 +386,25 @@ def run_lldb_extraction(
         work_path = Path(work_dir)
         os.chmod(work_path, 0o700)
         staged_keys = work_path / "keys.json"
-        _capture_lldb_keys(target_pid, db_dir, target_dbs, staged_keys, timeout_seconds)
+        staged_passphrase = (work_path / "passphrase.key") if on_passphrase is not None else None
+        # Keep the 5-arg call when unused so legacy test mocks on _capture_lldb_keys remain compatible.
+        if staged_passphrase is not None:
+            _capture_lldb_keys(
+                target_pid,
+                db_dir,
+                target_dbs,
+                staged_keys,
+                timeout_seconds,
+                staged_passphrase=staged_passphrase,
+            )
+        else:
+            _capture_lldb_keys(
+                target_pid,
+                db_dir,
+                target_dbs,
+                staged_keys,
+                timeout_seconds,
+            )
         if staged_keys.is_symlink():
             return {}
         try:
@@ -392,22 +417,42 @@ def run_lldb_extraction(
         if not validated_new:
             return {}
 
-        merged: Dict[str, Any] = {}
-        if output_keys_file.exists() or output_keys_file.is_symlink():
-            try:
-                with open_private_input(output_keys_file, require_owner=True) as existing_fh:
-                    existing_data = json.load(existing_fh)
-            except FileNotFoundError:
-                existing_data = {}
-            except (OSError, ValueError) as exc:
-                raise ValueError("Refusing to overwrite unreadable or invalid keys file") from exc
-            if not isinstance(existing_data, dict):
-                raise ValueError("Refusing to overwrite non-object JSON keys file")
-            merged.update(existing_data)
+        with cross_process_file_lock(output_keys_file):
+            merged: Dict[str, Any] = {}
+            if output_keys_file.exists() or output_keys_file.is_symlink():
+                try:
+                    with open_private_input(output_keys_file, require_owner=True) as existing_fh:
+                        existing_data = json.load(existing_fh)
+                except FileNotFoundError:
+                    existing_data = {}
+                except (OSError, ValueError) as exc:
+                    raise ValueError("Refusing to overwrite unreadable or invalid keys file") from exc
+                if not isinstance(existing_data, dict):
+                    raise ValueError("Refusing to overwrite non-object JSON keys file")
+                merged.update(existing_data)
 
-        merged.update(validated_new)
-        with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
-            json.dump(merged, output, indent=2)
+            merged.update(validated_new)
+            with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
+                json.dump(merged, output, indent=2)
+
+        if (
+            on_passphrase is not None
+            and staged_passphrase is not None
+            and not staged_passphrase.is_symlink()
+            and staged_passphrase.is_file()
+        ):
+            try:
+                pp_hex = staged_passphrase.read_text(encoding="utf-8").strip()
+                if _HEX64_RE.fullmatch(pp_hex):
+                    on_passphrase(bytes.fromhex(pp_hex))
+            except Exception as exc:
+                logger.warning(
+                    "Extracted keys saved, but passphrase callback failed (%s)",
+                    type(exc).__name__,
+                )
+            finally:
+                staged_passphrase.unlink(missing_ok=True)
+
         return {rel: info["enc_key"] for rel, info in validated_new.items()}
 
 
@@ -417,6 +462,8 @@ def _capture_lldb_keys(
     target_dbs: Dict[str, bytes],
     staged_keys: Path,
     timeout_seconds: int,
+    *,
+    staged_passphrase: Optional[Path] = None,
 ) -> None:
     wait_seconds = max(1.0, float(timeout_seconds))
     outer_timeout = max(int(timeout_seconds) + 15, int(float(timeout_seconds) * 1.2) + 5)
@@ -482,6 +529,8 @@ seen_keys = set()
 seen_pairs = set()
 complete = False
 output_path = Path({json.dumps(str(staged_keys))})
+passphrase_output_raw = {json.dumps(str(staged_passphrase)) if staged_passphrase is not None else "None"}
+passphrase_output_path = Path(passphrase_output_raw) if passphrase_output_raw else None
 
 def _persist_discovered():
     tmp_name = None
@@ -492,6 +541,22 @@ def _persist_discovered():
             json.dump(discovered, out_f, indent=2)
             out_f.flush()
         Path(tmp_name).replace(output_path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
+
+def _persist_passphrase(pw_bytes):
+    if passphrase_output_path is None:
+        return
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=passphrase_output_path.parent, delete=False, encoding="utf-8") as out_f:
+            tmp_name = out_f.name
+            os.fchmod(out_f.fileno(), 0o600)
+            out_f.write(pw_bytes.hex())
+            out_f.flush()
+        Path(tmp_name).replace(passphrase_output_path)
         tmp_name = None
     finally:
         if tmp_name is not None:
@@ -606,6 +671,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
                 if probe_pair not in seen_pairs:
                     derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, probe_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
                     if verify_page1(probe_p1, derived):
+                        _persist_passphrase(pw_bytes)
                         discovered[probe_rel] = {{"enc_key": derived.hex()}}
                         _persist_discovered()
                         _derive_all_from_passphrase(pw_bytes)
@@ -616,6 +682,7 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
         derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
         for rel in rels:
             if verify_page1(db_pages[rel], derived):
+                _persist_passphrase(pw_bytes)
                 discovered[rel] = {{"enc_key": derived.hex()}}
                 _persist_discovered()
                 _derive_all_from_passphrase(pw_bytes)

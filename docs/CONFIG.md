@@ -123,6 +123,10 @@ Copy [config.example.json](../config.example.json) to `~/.config/wechat-mcp/conf
 | `WECHAT_EXCLUDED_TAGS` | Empty | Comma-separated contact tags hidden by `PrivacyPolicy` |
 | `WECHAT_MCP_CORE_ONLY` | `0` (`false`) | Expose only the 38 `wechat_core_*` MCP tools (omit the 10 legacy aliases) across `mcp`, `serve`, and default `create_mcp_server()` |
 | `WECHAT_LIVE_SQLCIPHER` | `0` (`false`) | Opt-in toggle (`1`/`true`) for staged read-only `LiveSQLCipherPool` queries (`live_sqlcipher_enabled`) |
+| `WECHAT_MCP_AUTO_SYNC` | `1` (`true`) | Automatically run core incremental sync (`sync_core_if_stale`) before MCP queries |
+| `WECHAT_MCP_AUTO_SYNC_INTERVAL` | `1.0` | Throttle interval (seconds) between MCP pre-query `sync_core_if_stale` checks |
+| `WECHAT_PASSPHRASE_FILE` | `<keys_dir>/passphrase.key` | Optional `0600` fallback file for saved SQLCipher 4 account passphrase when macOS Keychain is unavailable or disabled |
+| `WECHAT_MCP_DISABLE_KEYCHAIN` | `0` (`false`) | Disable macOS Keychain lookups/writes for saved account passphrase (uses `WECHAT_PASSPHRASE_FILE` / `passphrase.key` instead) |
 
 ## REST authentication and private files
 
@@ -224,6 +228,17 @@ args = ["mcp", "--transport", "stdio"]
 - **OCR backend (`--ocr auto|vision|tesseract`):** On macOS, `auto` selects native Apple Vision OCR (`/usr/bin/swift`) for `zh-Hans`, `zh-Hant`, and `en-US`, falling back to `tesseract` (`chi_sim`/`eng`) if available.
 - **Whisper model auto-discovery:** When `WECHAT_WHISPER_MODEL` / `whisper_model_path` is unset, `wechat-mcp index --voice` scans `~/.local/share/wechat-mcp/models`, `~/.cache/whisper`, `~/.local/share/whisper`, and `~/Library/Application Support/whisper` for `ggml-*.bin` (requires `whisper-cli` on `PATH`), or delegates to `WECHAT_TRANSCRIBE_CMD` / `transcribe_cmd`.
 - **Chat history FTS5 indexing (`--chats`):** Opt in via `wechat-mcp index --chats [--session ID] [--limit N]` to cursor-index decrypted chat tables incrementally for `find --kind chat` and `wechat_core_search_all(..., include_index=True)`.
+
+## Continuous Sync Daemon & Salt-Rotation Auto-Heal
+
+- **Foreground incremental watch (`wechat-mcp sync --watch`):** Watches `db_storage` and its WeChat 4.x subdirectories with `kqueue`, debounces WAL bursts (`--debounce-ms`), runs periodic fallback sweeps (`--fallback-interval`, `--full-sync-interval`), and writes aggregate-only counts to `--status-file`. Pass `--core-only` to watch only `session.db`, `contact.db`, and `message_*.db`.
+- **Background macOS LaunchAgent (`wechat-mcp daemon`):** Install and manage a `KeepAlive` background watcher cleanly:
+  ```bash
+  wechat-mcp daemon install [--core-only] [--debounce-ms 300] [--fallback-interval 15]
+  wechat-mcp daemon status [--json]
+  wechat-mcp daemon uninstall [--keep-plist]
+  ```
+- **Optional account passphrase auto-heal (`keys --save-passphrase`):** When extracting or importing keys via `wechat-mcp keys --save-passphrase` (supported across LLDB, `--shadow-bootstrap`, `--passphrase-file`, `--passphrase-hex`, and `wcdb-key-tool`/`greenbubbles` `--import`), `wechat-mcp` can store the 32-byte account passphrase in macOS Keychain (`wechat-mcp-passphrase`, via stdin pipe) or an owner-only `0600` file (`--passphrase-store file`). If WeChat later rotates a shard's SQLCipher salt (for example during `VACUUM`), `SyncManager` automatically derives and verifies the new shard key, updates `keys.json` (`0600`), and decrypts immediately without re-attaching LLDB. *Security note:* opting in allows background Keychain reads via `/usr/bin/security` (or from `0600` `passphrase.key`) without interactive prompts; remove anytime with `wechat-mcp keys --clear-passphrase`, and verify every shard's Page 1 HMAC health anytime with `wechat-mcp doctor`.
 
 ## Troubleshooting & FAQ
 

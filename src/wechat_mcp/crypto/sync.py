@@ -48,15 +48,22 @@ from wechat_mcp.crypto.decrypt import (
     PAGE_SZ,
     RESERVE_SZ,
     SALT_SZ,
+    SQLITE_HDR,
     _decrypt_page_raw,
     _verify_page_hmac_raw,
     decrypt_database,
     derive_mac_key,
     verify_page1_hmac,
 )
+from wechat_mcp.crypto.passphrase_keys import (
+    derive_db_key_from_passphrase,
+    load_saved_passphrase,
+)
 from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.private_files import (
     _make_private_directory,
+    cross_process_file_lock,
+    invoking_user_owner,
     open_private_input,
     private_output,
     restrict_existing_database,
@@ -118,6 +125,7 @@ _SQLCIPHER_LIB_PATHS = (
 
 _TARGET_LOCKS_GUARD = threading.Lock()
 _TARGET_LOCKS: "weakref.WeakValueDictionary[Path, threading.Lock]" = weakref.WeakValueDictionary()
+_KEY_MISMATCH_CALLBACK = threading.local()
 
 
 def _get_target_lock(dst_path: Path) -> threading.Lock:
@@ -659,54 +667,7 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     return False
 
 
-@contextlib.contextmanager
-def _cross_process_lock(dst_path: Path, timeout_seconds: float = 15.0) -> Iterator[None]:
-    """Serialize sync writes to *dst_path* across sibling processes with bounded flock(2)."""
-    if fcntl is None:
-        yield
-        return
-    _make_private_directory(dst_path.parent, None)
-    # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
-    lock_path = dst_path.parent / f".{dst_path.name}.lock"
-    if lock_path.is_symlink():
-        raise OSError(f"Refusing symlink lock file: {lock_path.name}")
-    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, open_flags, 0o600)
-    acquired = False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
-        nonblock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB
-        while True:
-            try:
-                fcntl.flock(fd, nonblock_flags)
-                acquired = True
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
-                time.sleep(0.05)
-            except OSError as exc:
-                if exc.errno in (getattr(os, "EAGAIN", 11), getattr(os, "EACCES", 13)):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
-                    time.sleep(0.05)
-                else:
-                    raise
-        yield
-    finally:
-        if acquired:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+_cross_process_lock = cross_process_file_lock
 
 
 def _syncstate_path(dst_path: Path) -> Path:
@@ -920,6 +881,7 @@ def sync_database_file(
     sqlcipher_bin: Optional[Path] = None,
     force: bool = False,
     max_retries: int = 3,
+    on_key_mismatch: Optional[Callable[[str, bytes], Optional[bytes]]] = None,
 ) -> SyncResult:
     """Perform snapshot copy, WAL checkpoint, and atomic decryption with retry."""
     t0 = time.monotonic()
@@ -977,6 +939,7 @@ def sync_database_file(
 
                 last_error: Optional[Exception] = None
                 attempts = max(1, max_retries)
+                healed_once = False
 
                 for attempt in range(1, attempts + 1):
                     tmp_dir = _make_private_staging_dir(dst_path)
@@ -1020,7 +983,34 @@ def sync_database_file(
                         snap_salt = _read_regular_prefix(snap_db, SALT_SZ)
 
                         # Decryption publishes a private file atomically.
-                        if decrypt_database(snap_db, dst_path, key_bytes):
+                        decrypted_ok = decrypt_database(snap_db, dst_path, key_bytes)
+                        snap_page1: Optional[bytes] = None
+                        mismatch_cb = (
+                            on_key_mismatch
+                            if on_key_mismatch is not None
+                            else getattr(_KEY_MISMATCH_CALLBACK, "fn", None)
+                        )
+                        if not decrypted_ok:
+                            snap_page1 = _read_regular_prefix(snap_db, PAGE_SZ)
+                            if (
+                                not healed_once
+                                and mismatch_cb is not None
+                                and snap_page1 is not None
+                                and len(snap_page1) == PAGE_SZ
+                                and not snap_page1.startswith(SQLITE_HDR)
+                                and not verify_page1_hmac(snap_page1, key_bytes)
+                            ):
+                                healed_once = True
+                                healed_key = mismatch_cb(entry.rel_path, snap_page1)
+                                if (
+                                    isinstance(healed_key, bytes)
+                                    and len(healed_key) == KEY_SZ
+                                    and verify_page1_hmac(snap_page1, healed_key)
+                                ):
+                                    key_bytes = healed_key
+                                    decrypted_ok = decrypt_database(snap_db, dst_path, key_bytes)
+
+                        if decrypted_ok:
                             if stable_src and snap_salt is not None and len(snap_salt) == SALT_SZ:
                                 _write_syncstate(dst_path, st_before, snap_salt, PAGE_SZ, RESERVE_SZ)
                             else:
@@ -1030,7 +1020,6 @@ def sync_database_file(
                                 SyncStatus.SYNCED,
                                 (time.monotonic() - t0) * 1000,
                             )
-                        snap_page1 = _read_regular_prefix(snap_db, PAGE_SZ)
                         if (
                             snap_page1 is not None
                             and len(snap_page1) == PAGE_SZ
@@ -1166,6 +1155,67 @@ class SyncManager:
         self._cached_keys_fp: Optional[Tuple[int, int, int, int]] = None
         self._failed_backoff: Dict[str, Tuple[Optional[Tuple[int, int, int, int]], float]] = {}
         self._lock = threading.RLock()
+        self._heal_lock = threading.Lock()
+
+    def _try_heal_mismatched_key(self, rel_path: str, page1: bytes) -> Optional[bytes]:
+        """Derive and persist a rotated per-DB key from the saved passphrase on HMAC mismatch."""
+        if len(page1) < PAGE_SZ or page1.startswith(SQLITE_HDR):
+            return None
+        with self._heal_lock:
+            keys_file = self.config.keys_file
+            if keys_file.is_symlink():
+                return None
+
+            try:
+                with _cross_process_lock(keys_file):
+                    existing: Dict[str, Any] = {}
+                    if keys_file.is_symlink():
+                        return None
+                    if keys_file.exists():
+                        with open_private_input(keys_file, require_owner=True) as fh:
+                            loaded = json.load(fh)
+                        if not isinstance(loaded, dict):
+                            return None
+                        existing = loaded
+
+                    # Check whether a sibling worker/process already refreshed this key.
+                    cur_entry = existing.get(rel_path)
+                    cur_val = cur_entry.get("enc_key") if isinstance(cur_entry, dict) else cur_entry
+                    if isinstance(cur_val, str) and _HEX_KEY_RE.fullmatch(cur_val):
+                        cur_bytes = bytes.fromhex(cur_val)
+                        if verify_page1_hmac(page1, cur_bytes):
+                            self._cached_keys = None
+                            self._cached_keys_fp = None
+                            self._failed_backoff.pop(rel_path, None)
+                            return cur_bytes
+
+                    pp_bytes = load_saved_passphrase(
+                        wxid=getattr(self.config, "wxid", None),
+                        keys_file=keys_file,
+                    )
+                    if pp_bytes is None:
+                        return None
+
+                    new_key = derive_db_key_from_passphrase(pp_bytes, page1[:SALT_SZ])
+                    if not verify_page1_hmac(page1, new_key):
+                        return None
+
+                    if isinstance(cur_entry, dict):
+                        updated_entry = dict(cur_entry)
+                        updated_entry["enc_key"] = new_key.hex()
+                        existing[rel_path] = updated_entry
+                    else:
+                        existing[rel_path] = {"enc_key": new_key.hex()}
+                    with private_output(keys_file, "w", owner=invoking_user_owner()) as out_f:
+                        json.dump(existing, out_f, indent=2)
+                    self._cached_keys = None
+                    self._cached_keys_fp = None
+                    self._failed_backoff.pop(rel_path, None)
+                    logger.info("Auto-healed rotated database key for %s using saved passphrase", rel_path)
+                    return new_key
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to auto-heal rotated key for %s (%s)", rel_path, type(exc).__name__)
+                return None
 
     def _keys_file_fp(self) -> Optional[Tuple[int, int, int, int]]:
         st = _stat_regular_nofollow(self.config.keys_file)
@@ -1269,6 +1319,27 @@ class SyncManager:
             ),
         )
 
+    def _sync_entry_with_heal(
+        self,
+        entry: DatabaseEntry,
+        dst_path: Path,
+        key: Union[str, bytes],
+        *,
+        force: bool,
+    ) -> SyncResult:
+        prev_cb = getattr(_KEY_MISMATCH_CALLBACK, "fn", None)
+        _KEY_MISMATCH_CALLBACK.fn = self._try_heal_mismatched_key
+        try:
+            return sync_database_file(
+                entry,
+                dst_path,
+                key,
+                self.config.sqlcipher_bin,
+                force=force,
+            )
+        finally:
+            _KEY_MISMATCH_CALLBACK.fn = prev_cb
+
     def _run_entry_tasks(
         self,
         filtered_entries: List[DatabaseEntry],
@@ -1316,11 +1387,10 @@ class SyncManager:
 
         if len(to_sync) == 1:
             idx, entry, dst_path, key = to_sync[0]
-            ordered_results[idx] = sync_database_file(
+            ordered_results[idx] = self._sync_entry_with_heal(
                 entry,
                 dst_path,
                 key,
-                self.config.sqlcipher_bin,
                 force=force,
             )
         elif len(to_sync) > 1:
@@ -1328,11 +1398,10 @@ class SyncManager:
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_map = {
                     pool.submit(
-                        sync_database_file,
+                        self._sync_entry_with_heal,
                         entry,
                         dst_path,
                         key,
-                        self.config.sqlcipher_bin,
                         force=force,
                     ): idx
                     for idx, entry, dst_path, key in to_sync

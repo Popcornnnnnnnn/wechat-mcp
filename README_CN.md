@@ -88,20 +88,22 @@ flowchart LR
 ## 快速开始
 
 ```bash
-wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、密钥与 4.2+/桥接健康
+wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、逐库 Page 1 HMAC、4.2+ 与桥接健康
 wechat-mcp setup --interactive                           # 交互式冷启动向导（密钥/沙盒/客户端 + 可选 iLink 桥接）
 wechat-mcp setup --verify                                # 只读数据可读性冒烟校验
 wechat-mcp setup --outbound --outbound-mode ilink        # 配置本地回环外发桥与白名单（WeChat 4.2+ 推荐 iLink Bot）
 wechat-mcp setup --client claude-desktop --demo --write  # 可选：30 秒免 SIP / 免真实数据试用内置沙盒
 wechat-mcp setup --client claude-desktop --write         # 自动写入 Claude Desktop / Cursor / Antigravity 配置
 wechat-mcp info                                          # 识别当前微信账号与存储路径
-wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库与 V2 图片密钥
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库与 V2 图片密钥（可选加 --save-passphrase 开启自动自愈）
 wechat-mcp keys --shadow-bootstrap                       # 免关 SIP：通过 APFS 影子副本捕获密钥
 wechat-mcp keys --discover-external                      # 探测外部 BYOK 密钥/口令文件
 wechat-mcp keys --import ./keys.json                     # 校验并合并外部 BYOK 密钥或口令
 wechat-mcp keys --image-keys-only                        # 无需挂载微信进程，离线推导 V2 图片密钥
 wechat-mcp sync                                          # 同步 WAL 并解密全部分片
 wechat-mcp sync --watch --core-only                      # 通过 kqueue 持续增量同步核心库
+wechat-mcp daemon install                                # 安装 KeepAlive macOS LaunchAgent 后台持续增量同步
+wechat-mcp daemon status                                 # 查看后台守护进程状态与最近汇总计数
 wechat-mcp timeline --limit 50 --redact                  # 跨会话统一时间线检索与脱敏
 wechat-mcp import-zip ./wechat-export.zip --json         # 导入合并转发 ZIP 到私有 SQLite + FTS5
 wechat-mcp report daily --days 7 --redact -o digest.html # 生成零依赖交互式 HTML 日报
@@ -135,7 +137,7 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 
 - [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 48 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
 - [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 `WECHAT_MCP_AUTO_SYNC`、`WECHAT_MCP_AUTO_SYNC_INTERVAL`、`WECHAT_EXCLUDED_*`、`WECHAT_LIVE_SQLCIPHER`、Whisper/STT 与外发护栏）、客户端配置与 FAQ
-- 持续增量同步：`wechat-mcp sync --watch`（支持 `--core-only`、`--debounce-ms`、`--fallback-interval`、`--full-sync-interval`、`--status-file`；MCP 查询前默认开启核心库增量自同步，可通过 `WECHAT_MCP_AUTO_SYNC_INTERVAL` 调节节流或 `WECHAT_MCP_AUTO_SYNC=0` 关闭）
+- 持续增量同步：`wechat-mcp sync --watch`（支持 `--core-only`、`--debounce-ms`、`--fallback-interval`、`--full-sync-interval`、`--status-file`）、内置 macOS LaunchAgent 守护进程（`wechat-mcp daemon install|status|uninstall`）、可选 Keychain/0600 口令盐轮换自愈（`keys --save-passphrase` / `--clear-passphrase`）、`doctor` 逐库 Page 1 HMAC 体检，以及 MCP 查询前默认增量自同步（`WECHAT_MCP_AUTO_SYNC`、`WECHAT_MCP_AUTO_SYNC_INTERVAL`）
 - Agent Skill 安装：`npx skills add Popcornnnnnnnn/wechat-mcp`（[SKILL.md](skills/wechat-mcp/SKILL.md)）
 - [自动回复与外发安全护栏](docs/REPLY.md) — 规则管线、`SendSafetyPolicy` 限流配额、熔断器与 `send-queue` 审批 CLI
 - 基于 [GPL-3.0-or-later](LICENSE) 开源协议发布
