@@ -62,6 +62,7 @@ from wechat_mcp.crypto.passphrase_keys import (
 from wechat_mcp.mcp.errors import redact_sensitive
 from wechat_mcp.private_files import (
     _make_private_directory,
+    cross_process_file_lock,
     invoking_user_owner,
     open_private_input,
     private_output,
@@ -666,54 +667,7 @@ def is_stale(src: Union[DatabaseEntry, Path], dst_path: Path) -> bool:
     return False
 
 
-@contextlib.contextmanager
-def _cross_process_lock(dst_path: Path, timeout_seconds: float = 15.0) -> Iterator[None]:
-    """Serialize sync writes to *dst_path* across sibling processes with bounded flock(2)."""
-    if fcntl is None:
-        yield
-        return
-    _make_private_directory(dst_path.parent, None)
-    # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
-    lock_path = dst_path.parent / f".{dst_path.name}.lock"
-    if lock_path.is_symlink():
-        raise OSError(f"Refusing symlink lock file: {lock_path.name}")
-    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_path, open_flags, 0o600)
-    acquired = False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
-        nonblock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB
-        while True:
-            try:
-                fcntl.flock(fd, nonblock_flags)
-                acquired = True
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
-                time.sleep(0.05)
-            except OSError as exc:
-                if exc.errno in (getattr(os, "EAGAIN", 11), getattr(os, "EACCES", 13)):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring sync lock for {dst_path.name}")
-                    time.sleep(0.05)
-                else:
-                    raise
-        yield
-    finally:
-        if acquired:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
+_cross_process_lock = cross_process_file_lock
 
 
 def _syncstate_path(dst_path: Path) -> Path:
@@ -1213,13 +1167,7 @@ class SyncManager:
                 return None
 
             try:
-                lock_ctx = _cross_process_lock(keys_file)
-            except OSError as exc:
-                logger.warning("Cannot lock keys file for passphrase auto-heal (%s)", type(exc).__name__)
-                return None
-
-            try:
-                with lock_ctx:
+                with _cross_process_lock(keys_file):
                     existing: Dict[str, Any] = {}
                     if keys_file.is_symlink():
                         return None
@@ -1252,7 +1200,12 @@ class SyncManager:
                     if not verify_page1_hmac(page1, new_key):
                         return None
 
-                    existing[rel_path] = {"enc_key": new_key.hex()}
+                    if isinstance(cur_entry, dict):
+                        updated_entry = dict(cur_entry)
+                        updated_entry["enc_key"] = new_key.hex()
+                        existing[rel_path] = updated_entry
+                    else:
+                        existing[rel_path] = {"enc_key": new_key.hex()}
                     with private_output(keys_file, "w", owner=invoking_user_owner()) as out_f:
                         json.dump(existing, out_f, indent=2)
                     self._cached_keys = None
@@ -1261,7 +1214,7 @@ class SyncManager:
                     logger.info("Auto-healed rotated database key for %s using saved passphrase", rel_path)
                     return new_key
             except (OSError, ValueError) as exc:
-                logger.warning("Failed to persist auto-healed key for %s (%s)", rel_path, type(exc).__name__)
+                logger.warning("Failed to auto-heal rotated key for %s (%s)", rel_path, type(exc).__name__)
                 return None
 
     def _keys_file_fp(self) -> Optional[Tuple[int, int, int, int]]:

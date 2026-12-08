@@ -96,7 +96,7 @@ wechat-mcp setup --outbound --outbound-mode ilink        # configure safe localh
 wechat-mcp setup --client claude-desktop --demo --write  # optional: try synthetic sandbox in 30s (zero SIP/data)
 wechat-mcp setup --client claude-desktop --write         # connect Claude Desktop / Cursor / Codex / Antigravity
 wechat-mcp info                                          # discover active account & storage paths
-wechat-mcp keys --save-passphrase --output ~/.config/wechat-mcp/keys.json  # extract keys + save auto-heal passphrase
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # extract SQLCipher + V2 image keys (add --save-passphrase to opt in to auto-heal)
 wechat-mcp keys --shadow-bootstrap                       # capture keys via no-SIP APFS shadow WeChat
 wechat-mcp keys --discover-external                      # probe external BYOK key/passphrase files
 wechat-mcp keys --import ./keys.json                     # verify & merge BYOK keys/passphrase

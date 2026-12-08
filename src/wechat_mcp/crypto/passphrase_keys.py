@@ -37,6 +37,7 @@ from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, veri
 from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics
 from wechat_mcp.private_files import (
     _make_private_directory,
+    cross_process_file_lock,
     invoking_user_owner,
     open_private_input,
     private_output,
@@ -194,12 +195,19 @@ def _merge_and_write_keys_json(
     keys_file: Path,
     verified_keys: Dict[str, Dict[str, str]],
 ) -> None:
-    """Safely merge verified keys into *keys_file* using owner-only 0600 atomic writes."""
-    existing = _load_existing_keys_json(keys_file)
-    for rel_path, info in verified_keys.items():
-        existing[rel_path] = {"enc_key": info["enc_key"]}
-    with private_output(keys_file, "w", owner=invoking_user_owner()) as out_f:
-        json.dump(existing, out_f, indent=2)
+    """Safely merge verified keys into *keys_file* using cross-process lock + owner-only 0600 atomic writes."""
+    with cross_process_file_lock(keys_file):
+        existing = _load_existing_keys_json(keys_file)
+        for rel_path, info in verified_keys.items():
+            cur_entry = existing.get(rel_path)
+            if isinstance(cur_entry, dict):
+                updated_entry = dict(cur_entry)
+                updated_entry["enc_key"] = info["enc_key"]
+                existing[rel_path] = updated_entry
+            else:
+                existing[rel_path] = {"enc_key": info["enc_key"]}
+        with private_output(keys_file, "w", owner=invoking_user_owner()) as out_f:
+            json.dump(existing, out_f, indent=2)
 
 
 def _validate_wechat_bundle(app_path: Path) -> Tuple[str, str, Path]:
@@ -1083,14 +1091,14 @@ def run_until(timeout_s, kill_on_exit=False):
                     captured_count += 1
 
         raw_passphrase = capture_result.get("passphrase")
+        captured_passphrase: Optional[bytes] = None
         if raw_passphrase is not None:
             try:
                 pp_bytes = parse_passphrase_bytes(raw_passphrase)
                 derived_all = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
                 if derived_all:
                     passphrase_captured = True
-                    if on_passphrase is not None:
-                        on_passphrase(pp_bytes)
+                    captured_passphrase = pp_bytes
                 for rel_path, info in derived_all.items():
                     if rel_path not in verified_keys:
                         verified_keys[rel_path] = info
@@ -1100,6 +1108,12 @@ def run_until(timeout_s, kill_on_exit=False):
 
         if target_output is not None and verified_keys:
             _merge_and_write_keys_json(target_output, verified_keys)
+
+        if captured_passphrase is not None and on_passphrase is not None:
+            try:
+                on_passphrase(captured_passphrase)
+            except Exception as exc:
+                logger.warning("Passphrase callback failed after shadow capture (%s)", type(exc).__name__)
 
         return {
             "passphrase_captured": passphrase_captured,
@@ -1451,14 +1465,16 @@ def import_external_keys(
     derived_count = 0
     skipped_count = 0
 
+    matched_passphrase: Optional[bytes] = None
+
     if detected_format == "greenbubbles":
         pp_str = _extract_greenbubbles_passphrase(payload)
         pp_bytes = parse_passphrase_bytes(pp_str)
         verified_keys = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
         derived_count = len(verified_keys)
         skipped_count = max(0, len(db_pages) - derived_count)
-        if verified_keys and on_passphrase is not None:
-            on_passphrase(pp_bytes)
+        if verified_keys:
+            matched_passphrase = pp_bytes
 
     elif detected_format == "wcdb-key-tool":
         primary_cands, secondary_cands = _extract_wcdb_tool_passphrases(payload)
@@ -1477,7 +1493,6 @@ def import_external_keys(
                 pass
         if not parsed_candidates:
             raise ValueError(f"No valid 32-byte passphrase found in wcdb-key-tool file: {src}")
-        matched_passphrase: Optional[bytes] = None
         for pp_bytes in parsed_candidates:
             derived = derive_all_db_keys_from_passphrase(pp_bytes, target_db_dir)
             if derived:
@@ -1485,8 +1500,6 @@ def import_external_keys(
             verified_keys.update(derived)
         derived_count = len(verified_keys)
         skipped_count = max(0, len(db_pages) - derived_count)
-        if matched_passphrase is not None and on_passphrase is not None:
-            on_passphrase(matched_passphrase)
 
     elif detected_format == "wxkey":
         if not isinstance(payload, dict):
@@ -1516,6 +1529,12 @@ def import_external_keys(
 
     if target_output is not None and verified_keys:
         _merge_and_write_keys_json(target_output, verified_keys)
+
+    if matched_passphrase is not None and on_passphrase is not None:
+        try:
+            on_passphrase(matched_passphrase)
+        except Exception as exc:
+            logger.warning("Passphrase callback failed after external import (%s)", type(exc).__name__)
 
     return {
         "source_format": detected_format,
@@ -1642,7 +1661,7 @@ def save_passphrase_keychain(passphrase: Union[bytes, str], *, wxid: Optional[st
             input=stdin_script,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
             env=env,
             check=False,
         )
@@ -1667,7 +1686,7 @@ def has_passphrase_keychain(*, wxid: Optional[str] = None) -> bool:
             cmd,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
             env=env,
             check=False,
         )
@@ -1692,7 +1711,7 @@ def load_passphrase_keychain(*, wxid: Optional[str] = None) -> Optional[bytes]:
             cmd,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
             env=env,
             check=False,
         )
@@ -1722,12 +1741,46 @@ def delete_passphrase_keychain(*, wxid: Optional[str] = None) -> bool:
             cmd,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=5,
             env=env,
             check=False,
         )
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _has_valid_passphrase_file(path: Path) -> bool:
+    """Strictly read-only check that *path* is an owner-valid non-symlink passphrase file with valid content."""
+    if path.is_symlink():
+        return False
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return False
+            euid = os.geteuid()
+            allowed_uids = {euid}
+            if euid == 0:
+                sudo_owner = invoking_user_owner()
+                if sudo_owner is not None:
+                    allowed_uids.add(sudo_owner[0])
+            if info.st_uid not in allowed_uids:
+                return False
+            raw = fh.read(257)
+        if len(raw) > 256:
+            return False
+        if len(raw) == KEY_SZ:
+            parse_passphrase_bytes(raw)
+            return True
+        parse_passphrase_bytes(raw.decode("utf-8"))
+        return True
+    except (OSError, UnicodeDecodeError, ValueError):
         return False
 
 
@@ -1763,6 +1816,8 @@ def save_saved_passphrase(
     explicit_file_env = bool(os.environ.get("WECHAT_PASSPHRASE_FILE", "").strip())
 
     if store == "keychain":
+        if not _keychain_allowed(keys_file):
+            raise RuntimeError("macOS Keychain passphrase store is disabled or unavailable in this environment")
         if not save_passphrase_keychain(pp_hex, wxid=wxid):
             raise RuntimeError("Failed to save passphrase to macOS Keychain")
         return "keychain"
@@ -1801,7 +1856,9 @@ def load_saved_passphrase(
             if pp_default is not None:
                 return pp_default
 
-    return _load_passphrase_file(file_path)
+    if not explicit_file_env:
+        return _load_passphrase_file(file_path)
+    return None
 
 
 def has_saved_passphrase(
@@ -1809,13 +1866,10 @@ def has_saved_passphrase(
     wxid: Optional[str] = None,
     keys_file: Optional[Path] = None,
 ) -> bool:
-    """Check whether a saved passphrase exists using metadata-only probes (zero secret reads)."""
+    """Check whether a valid saved passphrase exists without mutating permissions or caching secrets."""
     file_path = _default_passphrase_file(keys_file)
-    try:
-        if not file_path.is_symlink() and file_path.is_file():
-            return True
-    except OSError:
-        pass
+    if _has_valid_passphrase_file(file_path):
+        return True
 
     if _keychain_allowed(keys_file):
         if has_passphrase_keychain(wxid=wxid):
@@ -1830,21 +1884,22 @@ def clear_saved_passphrase(
     wxid: Optional[str] = None,
     keys_file: Optional[Path] = None,
 ) -> Dict[str, bool]:
-    """Remove saved passphrase from Keychain and local private file (refuses symlinks)."""
-    keychain_cleared = False
-    if _keychain_allowed(keys_file):
-        if delete_passphrase_keychain(wxid=wxid):
-            keychain_cleared = True
-        if wxid and wxid.strip() and delete_passphrase_keychain(wxid=None):
-            keychain_cleared = True
-
-    file_cleared = False
+    """Remove saved passphrase from Keychain and local private file (validating file path first)."""
     file_path = _default_passphrase_file(keys_file)
     if file_path.is_symlink():
         raise ValueError(f"Refusing to delete symlink passphrase file: {file_path}")
-    if file_path.exists():
-        if not file_path.is_file():
-            raise ValueError(f"Passphrase path is not a regular file: {file_path}")
+    file_exists = file_path.exists()
+    if file_exists and not file_path.is_file():
+        raise ValueError(f"Passphrase path is not a regular file: {file_path}")
+
+    keychain_cleared = False
+    if _keychain_allowed(keys_file):
+        target_wxid = wxid.strip() if (wxid and wxid.strip()) else None
+        if delete_passphrase_keychain(wxid=target_wxid):
+            keychain_cleared = True
+
+    file_cleared = False
+    if file_exists:
         file_path.unlink()
         file_cleared = True
 

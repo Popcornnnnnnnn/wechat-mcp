@@ -95,7 +95,7 @@ wechat-mcp setup --outbound --outbound-mode ilink        # 配置本地回环外
 wechat-mcp setup --client claude-desktop --demo --write  # 可选：30 秒免 SIP / 免真实数据试用内置沙盒
 wechat-mcp setup --client claude-desktop --write         # 自动写入 Claude Desktop / Cursor / Antigravity 配置
 wechat-mcp info                                          # 识别当前微信账号与存储路径
-wechat-mcp keys --save-passphrase --output ~/.config/wechat-mcp/keys.json  # 提取密钥并可选保存自动自愈口令
+wechat-mcp keys --output ~/.config/wechat-mcp/keys.json  # 提取数据库与 V2 图片密钥（可选加 --save-passphrase 开启自动自愈）
 wechat-mcp keys --shadow-bootstrap                       # 免关 SIP：通过 APFS 影子副本捕获密钥
 wechat-mcp keys --discover-external                      # 探测外部 BYOK 密钥/口令文件
 wechat-mcp keys --import ./keys.json                     # 校验并合并外部 BYOK 密钥或口令

@@ -48,7 +48,12 @@ from wechat_mcp.crypto.sync import (
     write_sync_status_file,
 )
 from wechat_mcp.db.moments_refresh import refresh_moments
-from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
+from wechat_mcp.private_files import (
+    cross_process_file_lock,
+    invoking_user_owner,
+    open_private_input,
+    private_output,
+)
 from wechat_mcp.update import maybe_notify_update, run_upgrade
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -168,31 +173,32 @@ def _redact_key_cli_error(exc: Exception) -> str:
 
 
 def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
-    """Validate and atomically merge key entries into *target_output* with 0600 permissions."""
+    """Validate and atomically merge key entries into *target_output* under cross-process flock."""
     if target_output.is_symlink():
         raise click.ClickException(
             f"Refusing to overwrite symlink keys file: {target_output}"
         )
-    existing: dict[str, Any] = {}
-    if target_output.exists():
-        if not target_output.is_file():
-            raise click.ClickException(
-                f"Refusing to overwrite non-file keys path: {target_output}"
-            )
-        try:
-            loaded = json.loads(target_output.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise click.ClickException(
-                f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
-            ) from exc
-        if not isinstance(loaded, dict):
-            raise click.ClickException(
-                f"Refusing to overwrite non-object JSON keys file: {target_output}"
-            )
-        existing = loaded
-    existing.update(updates)
-    with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
-        json.dump(existing, out_f, indent=2)
+    with cross_process_file_lock(target_output):
+        existing: dict[str, Any] = {}
+        if target_output.exists():
+            if not target_output.is_file():
+                raise click.ClickException(
+                    f"Refusing to overwrite non-file keys path: {target_output}"
+                )
+            try:
+                loaded = json.loads(target_output.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise click.ClickException(
+                    f"Refusing to overwrite unreadable or invalid keys file: {target_output}"
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise click.ClickException(
+                    f"Refusing to overwrite non-object JSON keys file: {target_output}"
+                )
+            existing = loaded
+        existing.update(updates)
+        with private_output(target_output, "w", owner=invoking_user_owner()) as out_f:
+            json.dump(existing, out_f, indent=2)
 
 
 @main.command()
@@ -355,17 +361,25 @@ def keys(
         return
 
     saved_passphrase_store: Optional[str] = None
+    passphrase_save_warning: Optional[str] = None
 
     def _on_captured_passphrase(pp_bytes: bytes) -> None:
-        nonlocal saved_passphrase_store
+        nonlocal saved_passphrase_store, passphrase_save_warning
         if not save_passphrase:
             return
-        saved_passphrase_store = passphrase_keys.save_saved_passphrase(
-            pp_bytes,
-            wxid=cfg.wxid if cfg else None,
-            keys_file=target_output,
-            store=passphrase_store,
-        )
+        try:
+            saved_passphrase_store = passphrase_keys.save_saved_passphrase(
+                pp_bytes,
+                wxid=cfg.wxid if cfg else None,
+                keys_file=target_output,
+                store=passphrase_store,
+            )
+        except Exception as exc:
+            passphrase_save_warning = (
+                f"Keys saved, but could not save passphrase ({type(exc).__name__}): "
+                f"{_redact_key_cli_error(exc)}"
+            )
+            logger.warning("%s", passphrase_save_warning)
 
     def _merge_v2_image_keys() -> Optional[dict]:
         derived = derive_v2_image_keys(target_base_dir, wxid=cfg.wxid if cfg else None)
@@ -494,6 +508,8 @@ def keys(
         if save_passphrase:
             payload["passphrase_saved"] = saved_passphrase_store is not None
             payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         if passphrase_hex is not None:
             payload["warning"] = pp_hex_warning
         _emit_key_op_result(
@@ -501,11 +517,14 @@ def keys(
             success_msg=f"Derived and verified {len(verified)} database key(s) -> {target_output}",
             empty_msg=f"No database keys verified against {resolved_db} for the provided passphrase.",
         )
-        if not as_json and saved_passphrase_store is not None:
-            click.secho(
-                f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
-                fg="green",
-            )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     if import_path is not None:
@@ -526,6 +545,8 @@ def keys(
         if save_passphrase:
             payload["passphrase_saved"] = saved_passphrase_store is not None
             payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         _emit_key_op_result(
             payload,
             success_msg=(
@@ -537,11 +558,14 @@ def keys(
                 f"(skipped={res.get('skipped_count', 0)})."
             ),
         )
-        if not as_json and saved_passphrase_store is not None:
-            click.secho(
-                f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
-                fg="green",
-            )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     if shadow_bootstrap:
@@ -577,6 +601,8 @@ def keys(
         if save_passphrase:
             payload["passphrase_saved"] = saved_passphrase_store is not None
             payload["passphrase_store"] = saved_passphrase_store
+            if passphrase_save_warning:
+                payload["passphrase_warning"] = passphrase_save_warning
         _emit_key_op_result(
             payload,
             success_msg=(
@@ -585,11 +611,14 @@ def keys(
             ),
             empty_msg="Shadow bootstrap completed but no matching database keys were verified.",
         )
-        if not as_json and saved_passphrase_store is not None:
-            click.secho(
-                f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
-                fg="green",
-            )
+        if not as_json:
+            if saved_passphrase_store is not None:
+                click.secho(
+                    f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
+                    fg="green",
+                )
+            elif passphrase_save_warning:
+                click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
     target_pid = pid or find_wechat_pid()
@@ -648,6 +677,8 @@ def keys(
             if save_passphrase:
                 extract_payload["passphrase_saved"] = saved_passphrase_store is not None
                 extract_payload["passphrase_store"] = saved_passphrase_store
+                if passphrase_save_warning:
+                    extract_payload["passphrase_warning"] = passphrase_save_warning
             click.echo(json.dumps(extract_payload, ensure_ascii=False, indent=2))
             return
 
@@ -670,6 +701,8 @@ def keys(
                 f"Saved account passphrase ({saved_passphrase_store}) for automatic salt-rotation self-heal.",
                 fg="green",
             )
+        elif passphrase_save_warning:
+            click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         elif save_passphrase:
             click.secho(
                 "Note: Passphrase was not observed during this extraction (already unlocked in WeChat memory); restart WeChat or run `--shadow-bootstrap --save-passphrase` if salt rotation happens later.",

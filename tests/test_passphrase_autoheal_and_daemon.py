@@ -30,6 +30,7 @@ import pytest
 from tests.conftest import create_empty_sqlite_db_with_reserve
 from wechat_mcp.cli import main
 from wechat_mcp.config import Config
+from wechat_mcp import daemon as daemon_mod
 from wechat_mcp.crypto import lldb_keys, passphrase_keys
 from wechat_mcp.crypto.decrypt import PAGE_SZ, derive_mac_key, encrypt_page
 from wechat_mcp.crypto.sync import SyncManager, SyncStatus
@@ -138,7 +139,7 @@ def test_sync_manager_auto_heals_rotated_salt_end_to_end(
         "INSERT INTO MSG VALUES (1, 'before rotation');",
     )
     keys_file.write_text(
-        json.dumps({"message/message_0.db": {"enc_key": key_v1.hex()}}),
+        json.dumps({"message/message_0.db": {"enc_key": key_v1.hex(), "source": "lldb"}}),
         encoding="utf-8",
     )
     keys_file.chmod(0o600)
@@ -180,6 +181,7 @@ def test_sync_manager_auto_heals_rotated_salt_end_to_end(
 
     updated_keys = json.loads(keys_file.read_text(encoding="utf-8"))
     assert updated_keys["message/message_0.db"]["enc_key"] == key_v2.hex()
+    assert updated_keys["message/message_0.db"]["source"] == "lldb"
     assert (keys_file.stat().st_mode & 0o777) == 0o600
 
     conn = sqlite3.connect(dec_dir / "message" / "message_0.db")
@@ -390,3 +392,96 @@ def test_daemon_install_status_uninstall_and_security_guards(
         != 0
     )
     assert decoy.read_text(encoding="utf-8") == "keep"
+
+
+def test_review_regressions_guards_and_sudo_launchctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify P1/P2 review fixes: keychain guard, non-fatal passphrase save, file validation, symlink order, sudo launchctl."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("WECHAT_MCP_DISABLE_KEYCHAIN", "1")
+    keys_out = home / ".config" / "wechat-mcp" / "keys.json"
+    pp = bytes(range(10, 42))
+
+    # P1-3: store='keychain' must fail closed when _keychain_allowed is False (never hit real keychain)
+    with pytest.raises(RuntimeError, match="Keychain"):
+        passphrase_keys.save_saved_passphrase(pp, wxid="wxid_test_guard", keys_file=keys_out, store="keychain")
+
+    # P1-1 / P1-5: Keychain failure during --save-passphrase must NOT discard extracted keys
+    db_dir = tmp_path / "acct" / "db_storage"
+    _write_encrypted_shard(
+        db_dir / "session" / "session.db",
+        pp,
+        b"Z" * 16,
+        "CREATE TABLE SessionTable(id INT);",
+    )
+    pp_file = tmp_path / "good_pp.key"
+    pp_file.write_text(f"{pp.hex()}\n", encoding="utf-8")
+    pp_file.chmod(0o600)
+    runner = CliRunner()
+    res_warn = runner.invoke(
+        main,
+        [
+            "keys",
+            "--passphrase-file",
+            str(pp_file),
+            "--db-dir",
+            str(db_dir),
+            "--output",
+            str(keys_out),
+            "--save-passphrase",
+            "--passphrase-store",
+            "keychain",
+            "--json",
+        ],
+    )
+    assert res_warn.exit_code == 0, res_warn.output
+    data_warn = json.loads(res_warn.output)
+    assert data_warn["verified_dbs"] == ["session/session.db"]
+    assert data_warn["passphrase_saved"] is False
+    assert "passphrase_warning" in data_warn
+    assert keys_out.is_file()
+
+    # P2-1: has_saved_passphrase must validate content read-only without mutating permissions
+    bad_pp = keys_out.parent / "passphrase.key"
+    bad_pp.write_text("not-a-valid-passphrase", encoding="utf-8")
+    bad_pp.chmod(0o644)
+    assert passphrase_keys.has_saved_passphrase(wxid="wxid_test_guard", keys_file=keys_out) is False
+    assert (bad_pp.stat().st_mode & 0o777) == 0o644
+    bad_pp.unlink()
+
+    # P2-2: clear_saved_passphrase validates symlink BEFORE attempting Keychain deletion
+    decoy = tmp_path / "secret.txt"
+    decoy.write_text("preserve", encoding="utf-8")
+    bad_pp.symlink_to(decoy)
+    kc_called: list[str] = []
+    monkeypatch.setattr("wechat_mcp.crypto.passphrase_keys._keychain_allowed", lambda _kf=None: True)
+    monkeypatch.setattr(
+        "wechat_mcp.crypto.passphrase_keys.delete_passphrase_keychain",
+        lambda *, wxid=None: kc_called.append(str(wxid)) or True,
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        passphrase_keys.clear_saved_passphrase(wxid="wxid_test_guard", keys_file=keys_out)
+    assert kc_called == []
+
+    # P1-4: daemon._run_launchctl targets invoking user's domain via launchctl asuser + sudo under root
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr("wechat_mcp.daemon.invoking_user_owner", lambda: (501, 20))
+    monkeypatch.setattr(
+        "wechat_mcp.daemon.subprocess.run",
+        lambda cmd, **_kw: seen_cmds.append(list(cmd)) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    daemon_mod._run_launchctl(["list", daemon_mod.DEFAULT_DAEMON_LABEL])
+    assert seen_cmds[0][:10] == [
+        "/bin/launchctl",
+        "asuser",
+        "501",
+        "/usr/bin/sudo",
+        "-n",
+        "-u",
+        "#501",
+        "-g",
+        "#20",
+        "-H",
+    ]

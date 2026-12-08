@@ -398,14 +398,6 @@ def _check_keys_file(
         (cfg is not None and cfg.image_aes_key)
         or os.environ.get("WECHAT_IMAGE_AES_KEY")
     )
-    try:
-        passphrase_saved = has_saved_passphrase(
-            wxid=cfg.wxid if cfg is not None else None,
-            keys_file=keys_path,
-        )
-    except Exception:
-        passphrase_saved = False
-
     if not keys_path.is_file():
         if has_env_or_cfg_img:
             derived_img, img_source = None, "configured"
@@ -431,7 +423,7 @@ def _check_keys_file(
                 "checked_db_count": 0,
                 "verified_db_count": 0,
                 "mismatched_dbs": [],
-                "passphrase_saved": passphrase_saved,
+                "passphrase_saved": False,
                 "image_keys_available": image_keys_available,
                 "image_key_source": img_source,
             },
@@ -461,7 +453,7 @@ def _check_keys_file(
             "fail",
             "keys.json could not be parsed as JSON",
             hint="Regenerate keys.json with `wechat-mcp keys`.",
-            details={"exists": True, "parse_ok": False, "passphrase_saved": passphrase_saved},
+            details={"exists": True, "parse_ok": False, "passphrase_saved": False},
         )
 
     db_key_count = sum(1 for k in raw if not str(k).startswith("_"))
@@ -494,11 +486,19 @@ def _check_keys_file(
                 "checked_db_count": 0,
                 "verified_db_count": 0,
                 "mismatched_dbs": [],
-                "passphrase_saved": passphrase_saved,
+                "passphrase_saved": False,
                 "image_keys_available": image_keys_available,
                 "image_key_source": img_source,
             },
         )
+
+    try:
+        passphrase_saved = has_saved_passphrase(
+            wxid=cfg.wxid if cfg is not None else None,
+            keys_file=keys_path,
+        )
+    except Exception:
+        passphrase_saved = False
 
     db_dir: Optional[Path] = None
     if cfg is not None and cfg.db_dir is not None and not cfg.db_dir.is_symlink() and cfg.db_dir.is_dir():

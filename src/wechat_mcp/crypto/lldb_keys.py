@@ -29,7 +29,12 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 from wechat_mcp.crypto.decrypt import PAGE_SZ, SQLITE_HDR, verify_page1_hmac
 from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.private_files import invoking_user_owner, open_private_input, private_output
+from wechat_mcp.private_files import (
+    cross_process_file_lock,
+    invoking_user_owner,
+    open_private_input,
+    private_output,
+)
 
 logger = logging.getLogger("wechat_mcp.crypto.lldb_keys")
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -80,7 +85,7 @@ def _read_page1_safe(db_path: Path) -> Optional[bytes]:
 
 
 def _resolve_contained_db(db_dir: Path, rel_path: str) -> Optional[Path]:
-    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path:
+    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path or "\x00" in rel_path:
         return None
     rel_p = Path(rel_path)
     if rel_p.is_absolute() or ".." in rel_p.parts:
@@ -382,6 +387,7 @@ def run_lldb_extraction(
         os.chmod(work_path, 0o700)
         staged_keys = work_path / "keys.json"
         staged_passphrase = (work_path / "passphrase.key") if on_passphrase is not None else None
+        # Keep the 5-arg call when unused so legacy test mocks on _capture_lldb_keys remain compatible.
         if staged_passphrase is not None:
             _capture_lldb_keys(
                 target_pid,
@@ -411,22 +417,23 @@ def run_lldb_extraction(
         if not validated_new:
             return {}
 
-        merged: Dict[str, Any] = {}
-        if output_keys_file.exists() or output_keys_file.is_symlink():
-            try:
-                with open_private_input(output_keys_file, require_owner=True) as existing_fh:
-                    existing_data = json.load(existing_fh)
-            except FileNotFoundError:
-                existing_data = {}
-            except (OSError, ValueError) as exc:
-                raise ValueError("Refusing to overwrite unreadable or invalid keys file") from exc
-            if not isinstance(existing_data, dict):
-                raise ValueError("Refusing to overwrite non-object JSON keys file")
-            merged.update(existing_data)
+        with cross_process_file_lock(output_keys_file):
+            merged: Dict[str, Any] = {}
+            if output_keys_file.exists() or output_keys_file.is_symlink():
+                try:
+                    with open_private_input(output_keys_file, require_owner=True) as existing_fh:
+                        existing_data = json.load(existing_fh)
+                except FileNotFoundError:
+                    existing_data = {}
+                except (OSError, ValueError) as exc:
+                    raise ValueError("Refusing to overwrite unreadable or invalid keys file") from exc
+                if not isinstance(existing_data, dict):
+                    raise ValueError("Refusing to overwrite non-object JSON keys file")
+                merged.update(existing_data)
 
-        merged.update(validated_new)
-        with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
-            json.dump(merged, output, indent=2)
+            merged.update(validated_new)
+            with private_output(output_keys_file, "w", owner=invoking_user_owner()) as output:
+                json.dump(merged, output, indent=2)
 
         if (
             on_passphrase is not None
@@ -438,8 +445,11 @@ def run_lldb_extraction(
                 pp_hex = staged_passphrase.read_text(encoding="utf-8").strip()
                 if _HEX64_RE.fullmatch(pp_hex):
                     on_passphrase(bytes.fromhex(pp_hex))
-            except OSError:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Extracted keys saved, but passphrase callback failed (%s)",
+                    type(exc).__name__,
+                )
             finally:
                 staged_passphrase.unlink(missing_ok=True)
 

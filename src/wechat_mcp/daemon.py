@@ -49,8 +49,7 @@ def _resolve_plist_dir(plist_dir: Optional[Path] = None) -> Path:
         if plist_dir is not None
         else (get_user_home() / "Library" / "LaunchAgents")
     )
-    _reject_path_symlinks(base, check_leaf=True)
-    return base
+    return _reject_path_symlinks(base, check_leaf=True)
 
 
 def _resolve_status_file(status_file: Optional[Path] = None) -> Path:
@@ -147,8 +146,30 @@ def render_launchagent_plist(**kwargs: Any) -> bytes:
 
 
 def _run_launchctl(args: List[str]) -> subprocess.CompletedProcess[str]:
+    owner = invoking_user_owner()
+    if owner is not None and owner[0] != 0:
+        uid, gid = owner
+        env = {
+            "HOME": str(get_user_home()),
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        }
+        cmd = [
+            "/bin/launchctl",
+            "asuser",
+            str(uid),
+            "/usr/bin/sudo",
+            "-n",
+            "-u",
+            f"#{uid}",
+            "-g",
+            f"#{gid}",
+            "-H",
+            "/bin/launchctl",
+            *args,
+        ]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, env=env, check=False)
     return subprocess.run(
-        ["launchctl", *args],
+        ["/bin/launchctl", *args],
         capture_output=True,
         text=True,
         timeout=15,
@@ -247,6 +268,7 @@ def install_launchagent(
         uid = _target_uid()
         domain = f"gui/{uid}"
         _run_launchctl(["bootout", domain, str(plist_path)])
+        _run_launchctl(["enable", f"{domain}/{valid_label}"])
         boot_res = _run_launchctl(["bootstrap", domain, str(plist_path)])
         if boot_res.returncode != 0:
             err_detail = (boot_res.stderr or boot_res.stdout or "").strip()

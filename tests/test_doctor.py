@@ -400,3 +400,19 @@ def test_doctor_verifies_per_db_page1_hmac_pass_and_mismatch(
     assert "wechat-mcp keys" in (kf_bad.get("hint") or "")
     assert k_msg.hex() not in json.dumps(rep_bad)
     assert passphrase.hex() not in json.dumps(rep_bad)
+
+    # Embedded NUL byte in keys.json rel_path must not crash run_doctor (P2-11)
+    keys_file.write_text(
+        json.dumps(
+            {
+                "session/session.db": {"enc_key": k_sess.hex()},
+                "bad\x00path.db": {"enc_key": k_msg.hex()},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_nul = run_doctor(wechat_app_path=tmp_path / "NoApp.app")
+    kf_nul = {c["id"]: c for c in rep_nul["checks"]}["keys_file"]
+    assert kf_nul["status"] == "ok"
+    assert kf_nul["details"]["checked_db_count"] == 1
+    assert kf_nul["details"]["verified_db_count"] == 1
