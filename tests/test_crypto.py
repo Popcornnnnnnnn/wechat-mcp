@@ -16,6 +16,7 @@
 """Comprehensive unit test suite for wechat-mcp crypto, config, and sync engine."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import sqlite3
@@ -38,8 +39,9 @@ from wechat_mcp.crypto.decrypt import (
     verify_page1_hmac,
     verify_page_hmac,
 )
+from wechat_mcp.crypto import vm_scan
 from wechat_mcp.crypto.lldb_keys import get_key_registers, grab_key_from_frame, run_lldb_extraction, verify_keys_file
-from wechat_mcp.crypto.vm_scan import scan_process_keys
+from wechat_mcp.crypto.vm_scan import _recover_codec_key_candidates, scan_process_keys
 from wechat_mcp.private_files import invoking_user_owner
 from wechat_mcp.crypto.sync import (
     DatabaseCatalog,
@@ -451,3 +453,135 @@ def test_sudo_key_default_owner(monkeypatch):
         lookup.return_value.pw_gid = 20
         assert invoking_user_owner() == (501, 20)
         lookup.assert_called_once_with(501)
+
+
+def test_recover_codec_key_candidates_unmasked_and_xor_masked():
+    raw_key = bytes(range(32))
+    salt = bytes(range(16, 32))
+    keyspec = f"x'{raw_key.hex()}{salt.hex()}'".encode("ascii")
+
+    # 1. Unmasked raw key + matching keyspec
+    cands_unmasked = _recover_codec_key_candidates(raw_key, keyspec, salt)
+    assert cands_unmasked == [raw_key]
+
+    # 2. WCDB 2.x 32-byte repeating XOR mask applied to both key and keyspec
+    mask32 = bytes((i * 73 + 19) & 0xFF for i in range(32))
+    masked_key = bytes(raw_key[i] ^ mask32[i] for i in range(32))
+    masked_keyspec = bytes(keyspec[i] ^ mask32[i % 32] for i in range(len(keyspec)))
+    assert masked_key != raw_key
+    assert not masked_keyspec.startswith(b"x'")
+
+    cands_masked = _recover_codec_key_candidates(masked_key, masked_keyspec, salt)
+    assert cands_masked == [masked_key, raw_key]
+
+    # 3. Mismatched salt rejects masked key recovery cleanly
+    wrong_salt = bytes(reversed(salt))
+    assert _recover_codec_key_candidates(masked_key, masked_keyspec, wrong_salt) == [masked_key]
+
+
+def test_vm_scan_codec_contexts_handles_submaps_and_xor_mask(synthetic_key: bytes):
+    fake_libc = MagicMock()
+    fake_libc.mach_task_self.return_value = 11
+
+    def fake_task_for_pid(_self_task, _pid, task_ptr):
+        ctypes.cast(task_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 77
+        return 0
+
+    fake_libc.task_for_pid.side_effect = fake_task_for_pid
+    fake_libc.mach_vm_deallocate.return_value = 0
+
+    salt = bytes(range(0xA0, 0xB0))
+    mask32 = bytes((i * 37 + 11) & 0xFF for i in range(32))
+    raw_keyspec = f"x'{synthetic_key.hex()}{salt.hex()}'".encode("ascii")
+    masked_key = bytes(synthetic_key[i] ^ mask32[i] for i in range(32))
+    masked_keyspec = bytes(raw_keyspec[i] ^ mask32[i % 32] for i in range(len(raw_keyspec)))
+
+    codec_buf = bytearray(256)
+    pos = 16
+    codec_buf[pos : pos + 32] = vm_scan._CODEC_CTX_SIG
+    struct.pack_into("<Q", codec_buf, pos + 60, 0x300000000)  # kdf_salt_ptr
+    struct.pack_into("<Q", codec_buf, pos + 92, 0x400000000)  # read cipher_ctx_ptr
+
+    cipher_ctx_buf = bytearray(48)
+    struct.pack_into("<Q", cipher_ctx_buf, 8, 0x500000000)   # key_ptr
+    struct.pack_into("<Q", cipher_ctx_buf, 32, 0x600000000)  # keyspec_ptr
+
+    mem_map = {
+        0x200000000: ctypes.create_string_buffer(bytes(codec_buf)),
+        0x300000000: ctypes.create_string_buffer(salt),
+        0x400000000: ctypes.create_string_buffer(bytes(cipher_ctx_buf)),
+        0x500000000: ctypes.create_string_buffer(masked_key),
+        0x600000000: ctypes.create_string_buffer(masked_keyspec),
+    }
+
+    recurse_calls = []
+
+    def fake_recurse(_task, addr_p, size_p, depth_p, info_p, cnt_p):
+        addr = ctypes.cast(addr_p, ctypes.POINTER(ctypes.c_uint64))
+        size = ctypes.cast(size_p, ctypes.POINTER(ctypes.c_uint64))
+        depth = ctypes.cast(depth_p, ctypes.POINTER(ctypes.c_uint32))
+        info = ctypes.cast(info_p, ctypes.POINTER(vm_scan._VMRegionSubmapInfo64))
+        cnt = ctypes.cast(cnt_p, ctypes.POINTER(ctypes.c_uint32))
+        recurse_calls.append((addr[0], depth[0], cnt[0]))
+        if addr[0] == 0 and depth[0] == 0:
+            addr[0] = 0x200000000
+            size[0] = 0x10000
+            info.contents.is_submap = 1
+            return 0
+        if addr[0] == 0x200000000 and depth[0] == 1:
+            size[0] = len(codec_buf)
+            info.contents.is_submap = 0
+            info.contents.protection = vm_scan.VM_PROT_READ | vm_scan.VM_PROT_WRITE
+            return 0
+        return 1
+
+    def fake_vm_read(_task, addr, length, data_ptr_p, data_cnt_p):
+        buf = mem_map.get(addr)
+        if buf is None:
+            return 1
+        dp = ctypes.cast(data_ptr_p, ctypes.POINTER(ctypes.c_size_t))
+        dc = ctypes.cast(data_cnt_p, ctypes.POINTER(ctypes.c_uint32))
+        dp[0] = ctypes.addressof(buf)
+        dc[0] = min(length, len(buf) - 1)  # create_string_buffer adds trailing NUL
+        return 0
+
+    fake_libc.mach_vm_region_recurse.side_effect = fake_recurse
+    fake_libc.mach_vm_read.side_effect = fake_vm_read
+
+    with (
+        patch("wechat_mcp.crypto.vm_scan.sys.platform", "darwin"),
+        patch("wechat_mcp.crypto.vm_scan.ctypes.CDLL", return_value=fake_libc),
+    ):
+        with vm_scan.MachVMScanner(1234) as scanner:
+            found = scanner.scan_codec_contexts({salt})
+
+    assert (synthetic_key.hex(), salt.hex()) in found
+    assert (masked_key.hex(), salt.hex()) in found
+    assert recurse_calls[0][1] == 0 and recurse_calls[1][1] == 1
+    assert fake_libc.mach_vm_deallocate.call_count == 5
+
+
+def test_scan_process_keys_falls_back_to_codec_contexts_without_logging_key(
+    tmp_path: Path, synthetic_key: bytes, caplog
+):
+    encrypted = tmp_path / "message" / "message_0.db"
+    encrypted.parent.mkdir(parents=True)
+    salt = os.urandom(16)
+    generate_synthetic_encrypted_db(
+        synthetic_key,
+        sql_script="CREATE TABLE Msg (body TEXT)",
+        output_path=encrypted,
+        salt=salt,
+    )
+    with patch("wechat_mcp.crypto.vm_scan.MachVMScanner") as scanner:
+        scanner.return_value.scan_for_raw_keys.return_value = []
+        scanner.return_value.scan_codec_contexts.return_value = [
+            (synthetic_key.hex(), salt.hex())
+        ]
+        with caplog.at_level("INFO"):
+            assert scan_process_keys(1234, tmp_path) == {
+                "message/message_0.db": synthetic_key.hex()
+            }
+        scanner.return_value.scan_codec_contexts.assert_called_once_with({salt})
+    assert "matched the key for message/message_0.db" in caplog.text
+    assert synthetic_key.hex() not in caplog.text

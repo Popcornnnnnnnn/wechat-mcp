@@ -22,11 +22,12 @@ import logging
 import os
 import re
 import stat
+import struct
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from wechat_mcp.crypto.decrypt import PAGE_SZ, SALT_SZ, verify_page1_hmac
+from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, verify_page1_hmac
 from wechat_mcp.crypto.lldb_keys import find_wechat_pid
 
 logger = logging.getLogger("wechat_mcp.crypto.vm_scan")
@@ -36,8 +37,80 @@ VM_PROT_WRITE = 0x02
 VM_REGION_BASIC_INFO_64 = 9
 CHUNK_SIZE = 2 * 1024 * 1024  # 2MB chunks
 _OVERLAP_BYTES = 99
+_CODEC_OVERLAP_BYTES = 128
 _UINT64_MAX = (1 << 64) - 1
+_MIN_USER_PTR = 0x10000
+_MAX_USER_PTR = 0x0000FFFFFFFFFFFF
 HEX_PATTERN = re.compile(rb"x'([0-9a-fA-F]{64})([0-9a-fA-F]{32})'")
+# SQLCipher 4 / WCDB codec_ctx invariant header fields before key/cipher_ctx pointers:
+# kdf_salt_sz=16, key_sz=32, iv_sz=16, hmac_salt_sz=16, page_sz=4096, keyspec_sz=99, reserve_sz=80, hmac_sz=64.
+_CODEC_CTX_SIG = struct.pack("<8I", 16, 32, 16, 16, 4096, 99, 80, 64)
+
+
+class _VMRegionSubmapInfo64(ctypes.Structure):
+    """Darwin vm_region_submap_info_64 layout matching VM_REGION_SUBMAP_INFO_COUNT_64."""
+
+    _pack_ = 4
+    _fields_ = [
+        ("protection", ctypes.c_int32),
+        ("max_protection", ctypes.c_int32),
+        ("inheritance", ctypes.c_uint32),
+        ("offset", ctypes.c_uint64),
+        ("user_tag", ctypes.c_uint32),
+        ("pages_resident", ctypes.c_uint32),
+        ("pages_shared_now_private", ctypes.c_uint32),
+        ("pages_swapped_out", ctypes.c_uint32),
+        ("pages_dirtied", ctypes.c_uint32),
+        ("ref_count", ctypes.c_uint32),
+        ("shadow_depth", ctypes.c_uint16),
+        ("external_pager", ctypes.c_uint8),
+        ("share_mode", ctypes.c_uint8),
+        ("is_submap", ctypes.c_uint32),
+        ("behavior", ctypes.c_int32),
+        ("object_id", ctypes.c_uint32),
+        ("user_wired_count", ctypes.c_uint16),
+    ]
+
+
+def _recover_codec_key_candidates(
+    raw_key: bytes,
+    raw_keyspec: Optional[bytes],
+    salt_bytes: bytes,
+) -> List[bytes]:
+    """Recover unmasked and WCDB 32-byte XOR-masked SQLCipher key candidates."""
+    candidates: List[bytes] = []
+    seen: Set[bytes] = set()
+
+    def _add(cand: bytes) -> None:
+        if len(cand) == KEY_SZ and cand not in seen:
+            seen.add(cand)
+            candidates.append(cand)
+
+    _add(raw_key)
+
+    if raw_keyspec is not None and len(raw_keyspec) >= 99 and len(salt_bytes) == SALT_SZ:
+        ks_slice = raw_keyspec[:99]
+        salt_low = salt_bytes.hex().lower().encode("ascii")
+        # keyspec[66:98] holds the 32 ASCII hex bytes of kdf_salt across all residues mod 32.
+        for salt_ascii in (salt_low, salt_low.upper()):
+            mask = bytearray(KEY_SZ)
+            for i in range(KEY_SZ):
+                mask[(66 + i) % KEY_SZ] = ks_slice[66 + i] ^ salt_ascii[i]
+            mask_bytes = bytes(mask)
+            unmasked_ks = bytes(ks_slice[i] ^ mask_bytes[i % KEY_SZ] for i in range(99))
+            if (
+                unmasked_ks.startswith(b"x'")
+                and unmasked_ks.endswith(b"'")
+                and unmasked_ks[66:98].lower() == salt_low
+            ):
+                if len(raw_key) == KEY_SZ:
+                    _add(bytes(raw_key[i] ^ mask_bytes[i] for i in range(KEY_SZ)))
+                try:
+                    _add(bytes.fromhex(unmasked_ks[2:66].decode("ascii")))
+                except ValueError:
+                    pass
+
+    return candidates
 
 
 class MachVMScanner:
@@ -96,6 +169,45 @@ class MachVMScanner:
             ctypes.c_uint64,
         ]
         self._libc.mach_vm_deallocate.restype = ctypes.c_int
+
+        if hasattr(self._libc, "mach_vm_region_recurse"):
+            self._libc.mach_vm_region_recurse.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            self._libc.mach_vm_region_recurse.restype = ctypes.c_int
+
+    def _read_memory(self, address: int, length: int) -> Optional[bytes]:
+        """Safely read *length* bytes from target task VM and deallocate the mapped buffer."""
+        if not self.task or length <= 0:
+            return None
+        if address < _MIN_USER_PTR or address > _MAX_USER_PTR or length > _MAX_USER_PTR - address:
+            return None
+        data_ptr = ctypes.c_size_t(0)
+        data_cnt = ctypes.c_uint32(0)
+        kr = self._libc.mach_vm_read(
+            self.task,
+            address,
+            length,
+            ctypes.byref(data_ptr),
+            ctypes.byref(data_cnt),
+        )
+        if kr != 0 or not data_ptr.value:
+            return None
+        try:
+            if data_cnt.value <= 0:
+                return b""
+            return ctypes.string_at(data_ptr.value, min(length, data_cnt.value))
+        finally:
+            self._libc.mach_vm_deallocate(
+                self._libc.mach_task_self(),
+                data_ptr.value,
+                data_cnt.value,
+            )
 
     def _get_task(self) -> int:
         task = ctypes.c_uint32(0)
@@ -222,6 +334,109 @@ class MachVMScanner:
 
         return results
 
+    def scan_codec_contexts(
+        self,
+        target_salts: Optional[Iterable[bytes]] = None,
+    ) -> List[Tuple[str, str]]:
+        """Scan RW Mach VM submaps for SQLCipher codec_ctx structs and recover key/salt pairs."""
+        if not self.task:
+            raise RuntimeError("MachVMScanner is closed")
+        if not hasattr(self._libc, "mach_vm_region_recurse"):
+            return []
+
+        salt_set: Optional[Set[bytes]] = set(target_salts) if target_salts is not None else None
+        if salt_set is not None and not salt_set:
+            return []
+
+        results: List[Tuple[str, str]] = []
+        seen_pairs: Set[Tuple[str, str]] = set()
+
+        address = ctypes.c_uint64(0)
+        size = ctypes.c_uint64(0)
+        depth = ctypes.c_uint32(0)
+        submap_info = _VMRegionSubmapInfo64()
+        info_cnt_init = ctypes.sizeof(submap_info) // 4
+        info_cnt = ctypes.c_uint32(info_cnt_init)
+
+        while True:
+            info_cnt.value = info_cnt_init
+            kr = self._libc.mach_vm_region_recurse(
+                self.task,
+                ctypes.byref(address),
+                ctypes.byref(size),
+                ctypes.byref(depth),
+                ctypes.byref(submap_info),
+                ctypes.byref(info_cnt),
+            )
+            if kr != 0:
+                break
+            if submap_info.is_submap:
+                depth.value += 1
+                continue
+
+            region_addr = address.value
+            region_size = size.value
+            if region_size == 0 or region_addr > _UINT64_MAX - region_size:
+                break
+
+            if (submap_info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (
+                VM_PROT_READ | VM_PROT_WRITE
+            ):
+                curr = region_addr
+                end = region_addr + region_size
+                tail = b""
+
+                while curr < end:
+                    chunk_sz = min(CHUNK_SIZE, end - curr)
+                    raw_buf = self._read_memory(curr, chunk_sz)
+                    if raw_buf:
+                        search_buf = tail + raw_buf
+                        start = 0
+                        while True:
+                            pos = search_buf.find(_CODEC_CTX_SIG, start)
+                            if pos < 0:
+                                break
+                            if pos + 112 <= len(search_buf):
+                                salt_ptr = struct.unpack_from("<Q", search_buf, pos + 60)[0]
+                                salt_bytes = self._read_memory(salt_ptr, SALT_SZ)
+                                if (
+                                    salt_bytes
+                                    and len(salt_bytes) == SALT_SZ
+                                    and (salt_set is None or salt_bytes in salt_set)
+                                ):
+                                    salt_hex = salt_bytes.hex().lower()
+                                    for ctx_off in (92, 100):
+                                        ctx_ptr = struct.unpack_from("<Q", search_buf, pos + ctx_off)[0]
+                                        cipher_ctx = self._read_memory(ctx_ptr, 48)
+                                        if not cipher_ctx or len(cipher_ctx) < 40:
+                                            continue
+                                        key_ptr = struct.unpack_from("<Q", cipher_ctx, 8)[0]
+                                        ks_ptr = struct.unpack_from("<Q", cipher_ctx, 32)[0]
+                                        raw_key = self._read_memory(key_ptr, KEY_SZ)
+                                        if not raw_key or len(raw_key) != KEY_SZ:
+                                            continue
+                                        raw_keyspec = self._read_memory(ks_ptr, 99)
+                                        for cand in _recover_codec_key_candidates(
+                                            raw_key, raw_keyspec, salt_bytes
+                                        ):
+                                            pair = (cand.hex().lower(), salt_hex)
+                                            if pair not in seen_pairs:
+                                                seen_pairs.add(pair)
+                                                results.append(pair)
+                            start = pos + 1
+                        tail = search_buf[-_CODEC_OVERLAP_BYTES:]
+                    else:
+                        tail = b""
+
+                    curr += chunk_sz
+
+            next_addr = region_addr + region_size
+            if next_addr <= region_addr:
+                break
+            address.value = next_addr
+
+        return results
+
 
 def _read_page1_no_follow(abs_p: Path) -> Optional[bytes]:
     if abs_p.is_symlink():
@@ -264,51 +479,65 @@ def scan_process_keys(
     scanner = MachVMScanner(target_pid)
     try:
         raw_keys = scanner.scan_for_raw_keys()
+
+        # Read salt from page 1 of each DB
+        db_salts: Dict[str, Tuple[bytes, bytes]] = {}  # rel_path -> (salt_bytes, page1)
+        db_root = db_path.resolve()
+        for root, dirs, files in os.walk(db_path, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not (Path(root) / d).is_symlink())
+            for f in sorted(files):
+                if not f.endswith(".db"):
+                    continue
+                if f.endswith(
+                    ("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")
+                ):
+                    continue
+                abs_p = Path(root) / f
+                if abs_p.is_symlink():
+                    continue
+                try:
+                    if not abs_p.resolve().is_relative_to(db_root):
+                        continue
+                    rel_p = abs_p.relative_to(db_path).as_posix()
+                    page1 = _read_page1_no_follow(abs_p)
+                    if page1 is not None:
+                        db_salts[rel_p] = (page1[:SALT_SZ], page1)
+                except OSError:
+                    continue
+
+        matched_keys: Dict[str, str] = {}
+
+        def _match_pairs(pairs: Iterable[Tuple[str, str]]) -> None:
+            for key_hex, salt_hex in pairs:
+                try:
+                    salt_bytes = bytes.fromhex(salt_hex)
+                    key_bytes = bytes.fromhex(key_hex)
+                except ValueError:
+                    continue
+
+                for rel_path, (db_salt, page1) in db_salts.items():
+                    if rel_path in matched_keys:
+                        continue
+                    if db_salt == salt_bytes and verify_page1_hmac(page1, key_bytes):
+                        matched_keys[rel_path] = key_hex
+                        logger.info("Mach VM matched the key for %s", rel_path)
+
+        if raw_keys:
+            _match_pairs(raw_keys)
+
+        remaining_salts = {
+            db_salt
+            for rel_path, (db_salt, _) in db_salts.items()
+            if rel_path not in matched_keys
+        }
+        if remaining_salts:
+            scan_codec = getattr(scanner, "scan_codec_contexts", None)
+            codec_keys = scan_codec(remaining_salts) if callable(scan_codec) else []
+            if isinstance(codec_keys, list) and codec_keys:
+                _match_pairs(codec_keys)
     finally:
         close_fn = getattr(scanner, "close", None)
         if callable(close_fn):
             close_fn()
-
-    if not raw_keys:
-        return {}
-
-    matched_keys: Dict[str, str] = {}
-    db_root = db_path.resolve()
-
-    # Read salt from page 1 of each DB
-    db_salts: Dict[str, Tuple[bytes, bytes]] = {}  # rel_path -> (salt_bytes, page1)
-    for root, dirs, files in os.walk(db_path, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if not (Path(root) / d).is_symlink())
-        for f in sorted(files):
-            if not f.endswith(".db"):
-                continue
-            if f.endswith(("-wal", "-shm", "-first.material", "-incremental.material", "-last.material", ".kvdb")):
-                continue
-            abs_p = Path(root) / f
-            if abs_p.is_symlink():
-                continue
-            try:
-                if not abs_p.resolve().is_relative_to(db_root):
-                    continue
-                rel_p = abs_p.relative_to(db_path).as_posix()
-                page1 = _read_page1_no_follow(abs_p)
-                if page1 is not None:
-                    db_salts[rel_p] = (page1[:SALT_SZ], page1)
-            except OSError:
-                continue
-
-    for key_hex, salt_hex in raw_keys:
-        try:
-            salt_bytes = bytes.fromhex(salt_hex)
-            key_bytes = bytes.fromhex(key_hex)
-        except ValueError:
-            continue
-
-        for rel_path, (db_salt, page1) in db_salts.items():
-            if rel_path in matched_keys:
-                continue
-            if db_salt == salt_bytes and verify_page1_hmac(page1, key_bytes):
-                matched_keys[rel_path] = key_hex
-                logger.info("Mach VM matched the key for %s", rel_path)
 
     return matched_keys
