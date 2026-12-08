@@ -126,7 +126,7 @@ By default (`SendSafetyPolicy`), both `wechat-mcp send` / `wechat_core_send_text
   - Normalized duplicate/broadcast dedupe within `300s` (`WECHAT_SEND_DEDUPE_WINDOW_SECONDS`, max `2` other distinct targets via `WECHAT_SEND_MAX_IDENTICAL_TARGETS`)
 - **Quiet hours & jitter**: Optional `WECHAT_SEND_QUIET_HOURS="HH:MM-HH:MM"` (supports overnight spans such as `"23:30-07:30"`, with `filehelper` exempt when `WECHAT_SEND_QUIET_HOURS_EXEMPT_SELF=1`). `ReplyEngine` also applies bounded human-like spacing (`WECHAT_REPLY_JITTER_MIN_SECONDS=2.0` to `WECHAT_REPLY_JITTER_MAX_SECONDS=6.0`) between deliveries and defers remaining `pending` rows cleanly without failing them if a rate/quota/quiet-hours/pause gate hits.
 - **Circuit breaker**: `2` consecutive delivery failures (`WECHAT_SEND_CIRCUIT_BREAKER_THRESHOLD=2`) automatically pause the queue (`paused=1`, `paused_reason="circuit_breaker: ..."`). Inspect and clear with `wechat-mcp send-queue resume` or `wechat_core_queue_control(paused=False)`.
-- **Optional human approval queue (`WECHAT_SEND_APPROVAL_MODE`)**: `"off"` (default), `"non_allowlist"`, or `"all"`. Pending approvals are managed via CLI:
+- **Optional human approval queue (`WECHAT_SEND_APPROVAL_MODE`) & bridge control**: `"off"` (default), `"non_allowlist"`, or `"all"`. Note: for **macOS WeChat 4.2+** (`NSWindowSharingNone`), prefer `BRIDGE_TRANSPORT=ilink` (`wechat-mcp setup --outbound --outbound-mode ilink`) instead of GUI `wxsend`. Local and loopback bridge approvals/iLink senders are managed via CLI:
   ```bash
   wechat-mcp send-queue status
   wechat-mcp send-queue list
@@ -134,5 +134,15 @@ By default (`SendSafetyPolicy`), both `wechat-mcp send` / `wechat_core_send_text
   wechat-mcp send-queue reject <idempotency_key> --reason "..."
   wechat-mcp send-queue pause --reason "maintenance"
   wechat-mcp send-queue resume
+
+  # Loopback bridge & official iLink Bot approval UX:
+  wechat-mcp send-queue bridge-status
+  wechat-mcp send-queue bridge-approvals
+  wechat-mcp send-queue bridge-approve <approval_id>   # reconciles local OutboundLedger too
+  wechat-mcp send-queue bridge-reject <approval_id> --reason "..."
+  wechat-mcp send-queue ilink-senders --status pending
+  wechat-mcp send-queue ilink-approve <sender_id> --name "Display Name"
+  wechat-mcp send-queue ilink-reject <sender_id>
+  wechat-mcp send-queue review                         # interactive loop across all pending queues
   ```
 - Rules in `ReplyEngine` remain deterministic — no LLM, no unbounded chatter, and replies are deduped by `reply:<session>:<msg_id>`.

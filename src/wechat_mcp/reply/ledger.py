@@ -1261,3 +1261,106 @@ class OutboundLedger:
         if confirm and rec["state"] == DeliveryState.SENT.value:
             result["state_confirmed_from_local_proof"] = True
         return result
+
+    def reconcile_bridge_approval(
+        self,
+        approval_id: str,
+        *,
+        delivery_state: str,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Reconcile any awaiting_approval row referencing `bridge_approval_required:<approval_id>`."""
+        clean_id = (approval_id or "").strip()
+        if not clean_id:
+            raise ValueError("approval_id is required")
+        valid_states = (
+            DeliveryState.SENT.value,
+            DeliveryState.STAGED.value,
+            DeliveryState.REJECTED.value,
+        )
+        if delivery_state not in valid_states:
+            raise ValueError(
+                f"Unsupported delivery_state {delivery_state!r}; expected one of {valid_states}"
+            )
+
+        now_ts = time.time()
+        marker = f"bridge_approval_required:{clean_id}"
+        updated_keys: List[str] = []
+        with contextlib.closing(self._immediate_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM outbound_ledger WHERE state = ?;",
+                    (DeliveryState.AWAITING_APPROVAL.value,),
+                ).fetchall()
+                for raw_row in rows:
+                    rec = dict(raw_row)
+                    meta = _parse_metadata_dict(rec.get("metadata"))
+                    last_err = str(rec.get("last_error") or "")
+                    if last_err != marker and meta.get("bridge_approval_id") != clean_id:
+                        continue
+                    meta["bridge_reconciled"] = True
+                    meta["bridge_approval_id"] = clean_id
+                    meta["bridge_reconciled_at"] = now_ts
+                    meta_json = json.dumps(meta, ensure_ascii=False)
+                    if delivery_state == DeliveryState.SENT.value:
+                        conn.execute(
+                            "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                            "last_error = NULL, metadata = ?, sent_at = ?, updated_at = ? "
+                            "WHERE idempotency_key = ?;",
+                            (
+                                DeliveryState.SENT.value,
+                                meta_json,
+                                now_ts,
+                                now_ts,
+                                rec["idempotency_key"],
+                            ),
+                        )
+                    elif delivery_state == DeliveryState.STAGED.value:
+                        conn.execute(
+                            "UPDATE outbound_ledger SET state = ?, attempts = attempts + 1, "
+                            "last_error = NULL, metadata = ?, updated_at = ? "
+                            "WHERE idempotency_key = ?;",
+                            (
+                                DeliveryState.STAGED.value,
+                                meta_json,
+                                now_ts,
+                                rec["idempotency_key"],
+                            ),
+                        )
+                    else:
+                        err_msg = (reason or "").strip() or "rejected on bridge"
+                        conn.execute(
+                            "UPDATE outbound_ledger SET state = ?, last_error = ?, metadata = ?, updated_at = ? "
+                            "WHERE idempotency_key = ?;",
+                            (
+                                DeliveryState.REJECTED.value,
+                                err_msg,
+                                meta_json,
+                                now_ts,
+                                rec["idempotency_key"],
+                            ),
+                        )
+                    updated_keys.append(str(rec["idempotency_key"]))
+
+                if updated_keys:
+                    if delivery_state == DeliveryState.SENT.value:
+                        conn.execute(
+                            "UPDATE queue_state SET consecutive_failures = 0, last_sent_at = ? "
+                            "WHERE id = 1;",
+                            (now_ts,),
+                        )
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except sqlite3.Error:
+                    pass
+                raise
+
+        return {
+            "matched_count": len(updated_keys),
+            "updated_keys": updated_keys,
+            "state": delivery_state,
+            "approval_id": clean_id,
+        }

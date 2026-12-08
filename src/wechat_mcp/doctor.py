@@ -29,6 +29,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from wechat_mcp import __version__
+from wechat_mcp.bridge_client import derive_bridge_base_url, fetch_bridge_status
 from wechat_mcp.config import (
     Config,
     WeChatConfigError,
@@ -49,10 +50,10 @@ from wechat_mcp.crypto.passphrase_keys import discover_external_key_sources
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
 from wechat_mcp.db.opus_audio import find_libopus
 from wechat_mcp.importers.forward_zip import ImportedArchiveReader
-from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.privacy import PrivacyPolicy
+from wechat_mcp.privacy import PrivacyPolicy, redact_sensitive
 from wechat_mcp.send import SendAdapterConfig, resolve_outbound_ledger_path
 from wechat_mcp.send_policy import SendSafetyPolicy
+from wechat_mcp.setup_wizard import classify_wechat_series
 
 _DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
 
@@ -751,7 +752,12 @@ def _read_existing_outbound_state(ledger_path: Path) -> Optional[Dict[str, Any]]
             conn.close()
 
 
-def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
+def _check_outbound_send(
+    cfg: Optional[Config],
+    *,
+    wechat_version: Optional[str] = None,
+    outbound_mode: Optional[str] = None,
+) -> Dict[str, Any]:
     try:
         send_cfg = SendAdapterConfig.from_env_and_config(cfg)
         policy = SendSafetyPolicy.from_env_and_config(cfg)
@@ -767,6 +773,7 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
     configured = bool(send_cfg.api_url)
     ledger_path = resolve_outbound_ledger_path(config=cfg)
     ledger_state = _read_existing_outbound_state(ledger_path)
+    wechat_series = classify_wechat_series(wechat_version)
 
     quotas = {
         "min_target_interval_seconds": policy.min_target_interval_seconds,
@@ -790,7 +797,10 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
         "approval_mode": policy.approval_mode,
         "quiet_hours": policy.quiet_hours,
         "ledger_exists": ledger_state is not None,
+        "wechat_series": wechat_series,
     }
+    if outbound_mode:
+        details["outbound_mode"] = outbound_mode
     if ledger_state is not None and ledger_state.get("unreadable"):
         details["ledger_unreadable"] = True
         details["ledger_error"] = ledger_state.get("error")
@@ -809,6 +819,20 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
         details["consecutive_failures"] = ledger_state["consecutive_failures"]
         details["awaiting_approval"] = ledger_state["awaiting_approval"]
 
+    bridge_status: Optional[Dict[str, Any]] = None
+    if configured and send_cfg.api_url:
+        try:
+            derive_bridge_base_url(send_cfg.api_url, require_loopback=True)
+        except ValueError:
+            bridge_status = None
+        else:
+            bridge_status = fetch_bridge_status(
+                send_cfg.api_url,
+                token=send_cfg.token,
+                timeout=1.0,
+            )
+            details["bridge"] = bridge_status
+
     if ledger_state is not None and ledger_state["paused"]:
         reason = ledger_state["paused_reason"] or "manual pause"
         return _make_check(
@@ -819,6 +843,37 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
             hint="Inspect queue with `wechat-mcp send-queue status` and run `wechat-mcp send-queue resume` after fixing the adapter.",
             details=details,
         )
+
+    if bridge_status and bridge_status.get("reachable"):
+        transport = bridge_status.get("transport")
+        if transport == "wxsend" and wechat_series == "4.2+":
+            return _make_check(
+                "outbound_send",
+                "Outbound Send Adapter",
+                "warn",
+                "Loopback bridge uses GUI `wxsend` while WeChat 4.2+ enables NSWindowSharingNone and risks forced re-login",
+                hint="Switch `wechat-send-bridge` to official iLink Bot (`BRIDGE_TRANSPORT=ilink`) and configure `wechat-mcp setup --outbound --outbound-mode ilink`.",
+                details=details,
+            )
+        if transport == "ilink" and not bridge_status.get("ilink_authenticated"):
+            return _make_check(
+                "outbound_send",
+                "Outbound Send Adapter",
+                "warn",
+                "Loopback iLink bridge is running but not QR-authenticated yet",
+                hint="Authorize iLink Bot by running `ILINK_TOKEN_FILE=./ilink-token.json python3 src/ilink.py qr-login --open` in `wechat-send-bridge`.",
+                details=details,
+            )
+        if bridge_status.get("paused"):
+            b_reason = bridge_status.get("paused_reason") or "paused"
+            return _make_check(
+                "outbound_send",
+                "Outbound Send Adapter",
+                "warn",
+                f"Loopback bridge guard is paused ({b_reason})",
+                hint="Inspect with `wechat-mcp send-queue bridge-status` or the bridge localhost dashboard.",
+                details=details,
+            )
 
     if configured and not policy.require_allowlist and not policy.allowed_targets:
         return _make_check(
@@ -831,6 +886,14 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
         )
 
     if configured:
+        bridge_note = ""
+        if bridge_status is not None:
+            if bridge_status.get("reachable"):
+                bridge_note = (
+                    f", bridge={bridge_status.get('transport')}/{bridge_status.get('send_mode')}"
+                )
+            else:
+                bridge_note = ", bridge=unreachable"
         return _make_check(
             "outbound_send",
             "Outbound Send Adapter",
@@ -838,7 +901,8 @@ def _check_outbound_send(cfg: Optional[Config]) -> Dict[str, Any]:
             (
                 f"Configured ({send_cfg.send_scope}, "
                 f"allowlist={'required' if policy.require_allowlist else 'optional'}, "
-                f"token={'yes' if send_cfg.token else 'no'})"
+                f"token={'yes' if send_cfg.token else 'no'}"
+                f"{bridge_note})"
             ),
             details=details,
         )
@@ -1129,8 +1193,12 @@ def run_doctor(
             if accounts:
                 wechat_base_dir = accounts[0].account_dir
 
+    wechat_app_chk = _check_wechat_app(wechat_app_path)
+    wechat_version = (wechat_app_chk.get("details") or {}).get("version")
+    raw_mode = json_cfg.get("send_outbound_mode")
+    outbound_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) and raw_mode.strip() else None
     checks = pre_checks + [
-        _check_wechat_app(wechat_app_path),
+        wechat_app_chk,
         _check_full_disk_access(home, cfg),
         _check_sip_and_lldb(),
         _check_keys_file(keys_path, cfg, wechat_base_dir),
@@ -1138,7 +1206,7 @@ def run_doctor(
         _check_media_decoders(cfg),
         _check_multimodal_index(dec_dir),
         _check_imported_archive(cfg, json_cfg=json_cfg, home=home),
-        _check_outbound_send(cfg),
+        _check_outbound_send(cfg, wechat_version=wechat_version, outbound_mode=outbound_mode),
         _check_external_key_sources(home),
         _check_privacy_policy(cfg),
         _check_agent_skill(home),

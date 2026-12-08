@@ -86,7 +86,10 @@ flowchart LR
 ## 快速开始
 
 ```bash
-wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、密钥与解码器状态
+wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、密钥与 4.2+/桥接健康
+wechat-mcp setup --interactive                           # 交互式冷启动向导（密钥/沙盒/客户端 + 可选 iLink 桥接）
+wechat-mcp setup --verify                                # 只读数据可读性冒烟校验
+wechat-mcp setup --outbound --outbound-mode ilink        # 配置本地回环外发桥与白名单（WeChat 4.2+ 推荐 iLink Bot）
 wechat-mcp setup --client claude-desktop --demo --write  # 可选：30 秒免 SIP / 免真实数据试用内置沙盒
 wechat-mcp setup --client claude-desktop --write         # 自动写入 Claude Desktop / Cursor / Antigravity 配置
 wechat-mcp info                                          # 识别当前微信账号与存储路径
