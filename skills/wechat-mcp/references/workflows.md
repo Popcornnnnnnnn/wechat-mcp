@@ -16,7 +16,7 @@ uv tool install wechat-mcp
 npx skills add Popcornnnnnnnn/wechat-mcp
 ```
 
-## Cold-Start Checklist (Active CLI in v0.2.3/v0.3.0)
+## Cold-Start Checklist (Active CLI in v0.4.0)
 
 1. **Diagnose environment:**
    ```bash
@@ -63,7 +63,7 @@ After acquiring keys, materialize decrypted SQLite snapshots:
 wechat-mcp sync
 ```
 
-## Active Query Commands (v0.2.3/v0.3.0 CLI)
+## Active Query Commands (v0.4.0 CLI)
 
 ### Person Dossier (`dossier`)
 

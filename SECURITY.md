@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest `0.3.x` release line:
+Security fixes are released on the latest `0.4.x` release line:
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes |
-| `< 0.3.0` | No (upgrade to latest `0.3.x`) |
+| `0.4.x` | Yes |
+| `< 0.4.0` | No (upgrade to latest `0.4.x`) |
 
 ## Sensitive Local Artifacts
 
