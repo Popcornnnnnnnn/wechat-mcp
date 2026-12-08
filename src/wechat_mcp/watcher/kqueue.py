@@ -69,6 +69,15 @@ class VnodeWatch:
     - Directory scanning for candidate WeChat DB & WAL files.
     """
 
+    DB_SUBDIRS = (
+        "message",
+        "session",
+        "contact",
+        "favorite",
+        "sns",
+        "general",
+    )
+
     DB_PATTERNS = (
         "message_[0-9]*.db",
         "message_[0-9]*.db-wal",
@@ -105,6 +114,8 @@ class VnodeWatch:
         self.max_watches = max(1, int(max_watches))
         self.watches: Dict[Path, VnodeFlags] = {}
         self.handles: Dict[Path, int] = {}  # Path -> OS file descriptor
+        self._watched_dirs: Set[Path] = set()
+        self._cap_warned = False
         self.subscribers: List[Callable[[WatcherEvent], None]] = []
         self._last_event_time: Dict[Path, float] = {}
         self._event_seq = 0
@@ -224,7 +235,7 @@ class VnodeWatch:
 
             if flags & (VnodeFlags.NOTE_DELETE | VnodeFlags.NOTE_RENAME):
                 self._disarm_os_watch(p)
-                if p != self.base_dir:
+                if p != self.base_dir and p not in self._watched_dirs:
                     self.watches.pop(p, None)
                     self._last_event_time.pop(p, None)
                 else:
@@ -245,7 +256,7 @@ class VnodeWatch:
         return event
 
     def rescan(self) -> None:
-        """Scan base directory for candidate DB/WAL files and arm watches."""
+        """Scan base directory (plus WeChat 4.x DB subdirs) for candidate DB/WAL files and arm watches."""
         with self._lock:
             if self._closed or not self.base_dir or self.base_dir.is_symlink() or not self.base_dir.is_dir():
                 return
@@ -258,30 +269,71 @@ class VnodeWatch:
                     self._disarm_os_watch(watched_p)
                     self.watches.pop(watched_p, None)
                     self._last_event_time.pop(watched_p, None)
+                    self._watched_dirs.discard(watched_p)
 
-            candidates: Set[Path] = {self.base_dir}
-            for pattern in self.DB_PATTERNS:
+            watch_flags = (
+                VnodeFlags.NOTE_WRITE
+                | VnodeFlags.NOTE_EXTEND
+                | VnodeFlags.NOTE_RENAME
+                | VnodeFlags.NOTE_DELETE
+                | VnodeFlags.NOTE_TRUNCATE
+                | VnodeFlags.NOTE_ATTRIB
+            )
+
+            dir_candidates: List[Path] = [self.base_dir]
+            for sub in self.DB_SUBDIRS:
+                sub_dir = self.base_dir / sub
                 try:
-                    for match in self.base_dir.glob(pattern):
-                        if not match.is_symlink():
-                            candidates.add(match)
-                except Exception:
-                    pass
+                    if not sub_dir.is_symlink() and sub_dir.is_dir():
+                        dir_candidates.append(sub_dir.resolve())
+                except OSError:
+                    continue
 
-            for p in candidates:
+            ordered_files: List[Path] = []
+            seen_files: Set[Path] = set()
+            for scan_dir in dir_candidates:
+                dir_matches: List[Path] = []
+                for pattern in self.DB_PATTERNS:
+                    try:
+                        for match in scan_dir.glob(pattern):
+                            if not match.is_symlink() and match not in seen_files:
+                                seen_files.add(match)
+                                dir_matches.append(match)
+                    except Exception:
+                        pass
+                ordered_files.extend(sorted(dir_matches))
+
+            # Arm core directories and files first so auxiliary dirs never crowd out message/session WALs
+            for p in dir_candidates + ordered_files:
                 if p.is_symlink():
                     continue
                 resolved = p.resolve()
-                if resolved not in self.handles:
-                    self.watch_file(
-                        resolved,
-                        VnodeFlags.NOTE_WRITE
-                        | VnodeFlags.NOTE_EXTEND
-                        | VnodeFlags.NOTE_RENAME
-                        | VnodeFlags.NOTE_DELETE
-                        | VnodeFlags.NOTE_TRUNCATE
-                        | VnodeFlags.NOTE_ATTRIB,
-                    )
+                if resolved in self.handles:
+                    continue
+                active_count = max(len(self.watches), len(self.handles))
+                if resolved not in self.watches and active_count >= self.max_watches:
+                    if not self._cap_warned:
+                        logger.warning(
+                            "Watch limit reached (%d/%d); additional files will rely on fallback polling",
+                            active_count,
+                            self.max_watches,
+                        )
+                        self._cap_warned = True
+                    break
+                try:
+                    self.watch_file(resolved, watch_flags)
+                except OSError as exc:
+                    if exc.errno in (errno.EMFILE, getattr(errno, "ENFILE", errno.EMFILE)):
+                        if not self._cap_warned:
+                            logger.warning("OS file-descriptor watch limit reached; relying on fallback polling")
+                            self._cap_warned = True
+                        break
+                    raise
+            else:
+                self._cap_warned = False
+
+            dir_set = set(dir_candidates)
+            self._watched_dirs = {d for d in dir_set if d in self.watches}
 
     def wait(self, timeout: float = 30.0) -> bool:
         """
@@ -311,7 +363,7 @@ class VnodeWatch:
                 if path is None:
                     continue
 
-                if path != self.path:
+                if path != self.base_dir and path not in self._watched_dirs:
                     changed = True
                 else:
                     dir_changed = True
@@ -332,7 +384,7 @@ class VnodeWatch:
 
                 if e.fflags & (getattr(select, "KQ_NOTE_RENAME", 0) | getattr(select, "KQ_NOTE_DELETE", 0)):
                     self._disarm_os_watch(path)
-                    if path != self.base_dir:
+                    if path != self.base_dir and path not in self._watched_dirs:
                         self.watches.pop(path, None)
                         self._last_event_time.pop(path, None)
 
@@ -345,7 +397,10 @@ class VnodeWatch:
             if self._closed or self._queue is None:
                 return changed
             before = set(self.handles)
-            self.rescan()
+            try:
+                self.rescan()
+            except OSError as exc:
+                logger.warning("Watcher rescan error (%s)", type(exc).__name__)
             if dir_changed:
                 changed |= bool(set(self.handles) - before)
 
@@ -456,6 +511,7 @@ class VnodeWatch:
                     pass
             self.handles.clear()
             self.watches.clear()
+            self._watched_dirs.clear()
             self._last_event_time.clear()
             self.subscribers.clear()
 

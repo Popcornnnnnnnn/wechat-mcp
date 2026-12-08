@@ -102,6 +102,7 @@ wechat-mcp keys --discover-external                      # probe external BYOK k
 wechat-mcp keys --import ./keys.json                     # verify & merge BYOK keys/passphrase
 wechat-mcp keys --image-keys-only                        # derive V2 DAT image keys offline (no SIP change)
 wechat-mcp sync                                          # checkpoint WAL & decrypt all shards
+wechat-mcp sync --watch --core-only                      # continuous kqueue incremental sync for core DBs
 wechat-mcp timeline --limit 50 --redact                  # cross-session chronological timeline
 wechat-mcp import-zip ./wechat-export.zip --json         # import merge-forward ZIP into SQLite + FTS5
 wechat-mcp report daily --days 7 --redact -o digest.html # zero-dep interactive HTML daily digest
@@ -134,7 +135,8 @@ Minimal stdio MCP client entry (see [docs/CONFIG.md](docs/CONFIG.md) for full `e
 ## Documentation & License
 
 - [FastMCP & REST Tool Reference](docs/TOOLS.md) — all 48 MCP tools, Resources & Prompts, SSE push, and REST endpoints
-- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including `WECHAT_EXCLUDED_*`, `WECHAT_LIVE_SQLCIPHER`, Whisper/STT, and outbound guardrails), client snippets, and FAQ
+- [Configuration, Clients & Troubleshooting](docs/CONFIG.md) — `config.example.json`, env vars (including `WECHAT_MCP_AUTO_SYNC`, `WECHAT_MCP_AUTO_SYNC_INTERVAL`, `WECHAT_EXCLUDED_*`, `WECHAT_LIVE_SQLCIPHER`, Whisper/STT, and outbound guardrails), client snippets, and FAQ
+- Continuous incremental sync: `wechat-mcp sync --watch` (supports `--core-only`, `--debounce-ms`, `--fallback-interval`, `--full-sync-interval`, `--status-file`; MCP pre-query auto-sync defaults on and can be tuned via `WECHAT_MCP_AUTO_SYNC_INTERVAL` or disabled via `WECHAT_MCP_AUTO_SYNC=0`)
 - Agent Skill: `npx skills add Popcornnnnnnnn/wechat-mcp` ([SKILL.md](skills/wechat-mcp/SKILL.md))
 - [Auto-Reply & Outbound Guardrails](docs/REPLY.md) — rule pipeline, `SendSafetyPolicy` limits, circuit breaker, and `send-queue` approval CLI
 - Licensed under [GPL-3.0-or-later](LICENSE)

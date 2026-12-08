@@ -101,6 +101,7 @@ wechat-mcp keys --discover-external                      # 探测外部 BYOK 密
 wechat-mcp keys --import ./keys.json                     # 校验并合并外部 BYOK 密钥或口令
 wechat-mcp keys --image-keys-only                        # 无需挂载微信进程，离线推导 V2 图片密钥
 wechat-mcp sync                                          # 同步 WAL 并解密全部分片
+wechat-mcp sync --watch --core-only                      # 通过 kqueue 持续增量同步核心库
 wechat-mcp timeline --limit 50 --redact                  # 跨会话统一时间线检索与脱敏
 wechat-mcp import-zip ./wechat-export.zip --json         # 导入合并转发 ZIP 到私有 SQLite + FTS5
 wechat-mcp report daily --days 7 --redact -o digest.html # 生成零依赖交互式 HTML 日报
@@ -133,7 +134,8 @@ MCP 客户端最简配置（完整环境变量与客户端示例见 [docs/CONFIG
 ## 文档索引与协议
 
 - [FastMCP 与 REST 接口全览](docs/TOOLS.md) — 48 个 MCP 工具参数、Resources 与 Prompts、SSE 推送与 REST 接口
-- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 `WECHAT_EXCLUDED_*`、`WECHAT_LIVE_SQLCIPHER`、Whisper/STT 与外发护栏）、客户端配置与 FAQ
+- [配置、客户端接入与排查](docs/CONFIG.md) — `config.example.json`、环境变量（含 `WECHAT_MCP_AUTO_SYNC`、`WECHAT_MCP_AUTO_SYNC_INTERVAL`、`WECHAT_EXCLUDED_*`、`WECHAT_LIVE_SQLCIPHER`、Whisper/STT 与外发护栏）、客户端配置与 FAQ
+- 持续增量同步：`wechat-mcp sync --watch`（支持 `--core-only`、`--debounce-ms`、`--fallback-interval`、`--full-sync-interval`、`--status-file`；MCP 查询前默认开启核心库增量自同步，可通过 `WECHAT_MCP_AUTO_SYNC_INTERVAL` 调节节流或 `WECHAT_MCP_AUTO_SYNC=0` 关闭）
 - Agent Skill 安装：`npx skills add Popcornnnnnnnn/wechat-mcp`（[SKILL.md](skills/wechat-mcp/SKILL.md)）
 - [自动回复与外发安全护栏](docs/REPLY.md) — 规则管线、`SendSafetyPolicy` 限流配额、熔断器与 `send-queue` 审批 CLI
 - 基于 [GPL-3.0-or-later](LICENSE) 开源协议发布

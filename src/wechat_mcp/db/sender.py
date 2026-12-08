@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger("wechat_mcp.db.sender")
 
@@ -41,6 +42,26 @@ class SenderResolver:
         self._name2id_cache: Dict[str, Dict[int, str]] = {}
         self._contact_cache: Dict[str, Dict[str, str]] = {}
         self._loaded = False
+        self._source_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
+
+    def _compute_source_state(self) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        targets: List[Path] = [self.contact_db]
+        if self.msg_dir.exists():
+            shards = []
+            for p in self.msg_dir.glob("message_*.db"):
+                m = re.fullmatch(r"message_([0-9]+)\.db", p.name)
+                if m and not p.is_symlink():
+                    shards.append((int(m.group(1)), p))
+            shards.sort(key=lambda x: x[0])
+            targets.extend(p for _, p in shards)
+        fps: List[Tuple[Path, int, int, int, int]] = []
+        for p in targets:
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                fps.append((p, 0, 0, -1, -1))
+        return tuple(fps)
 
     def reload(self) -> None:
         """Invalidate and reload caches."""
@@ -49,7 +70,16 @@ class SenderResolver:
             self._contact_cache.clear()
             self._load_contacts()
             self._load_all_name2id()
+            self._source_state = self._compute_source_state()
             self._loaded = True
+
+    def reload_if_changed(self) -> bool:
+        """Reload contact/Name2Id caches only when disk files changed."""
+        with self._lock:
+            if not self._loaded or self._compute_source_state() != self._source_state:
+                self.reload()
+                return True
+            return False
 
     def _ensure_loaded(self) -> None:
         if not self._loaded:

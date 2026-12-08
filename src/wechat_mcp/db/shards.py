@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -55,6 +56,7 @@ class ShardManager:
         self._lock = threading.RLock()
         self._connection: Optional[sqlite3.Connection] = None
         self._shards: List[Path] = []
+        self._shard_state: Tuple[Tuple[Path, int, int, int, int], ...] = ()
         self._attached_schemas: List[str] = []
         self._table_shards: Dict[str, List[str]] = {}
         self._created_views: Set[str] = set()
@@ -134,6 +136,7 @@ class ShardManager:
             raise FileNotFoundError(f"No message shards found in {self.message_dir}")
 
         self._shards = shards
+        self._shard_state = self._shard_fingerprints(shards)
         self._overflow_shards = []
         self._created_views = set()
         self._overflow_tables = None
@@ -195,11 +198,27 @@ class ShardManager:
 
         return conn
 
+    @staticmethod
+    def _shard_fingerprints(shards: List[Path]) -> Tuple[Tuple[Path, int, int, int, int], ...]:
+        fps: List[Tuple[Path, int, int, int, int]] = []
+        for p in shards:
+            try:
+                st = os.stat(p)
+                fps.append((p, int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                fps.append((p, 0, 0, -1, -1))
+        return tuple(fps)
+
     def get_connection(self) -> sqlite3.Connection:
         """Get or initialize thread-safe pooled connection."""
         with self._lock:
             current_shards = self.discover_shards()
-            if self._connection is None or current_shards != self._shards:
+            current_state = self._shard_fingerprints(current_shards)
+            if (
+                self._connection is None
+                or current_shards != self._shards
+                or current_state != self._shard_state
+            ):
                 self._close_internal()
                 self._connection = self._init_connection()
             return self._connection
@@ -365,6 +384,7 @@ class ShardManager:
             self._connection = None
 
         self._shards = []
+        self._shard_state = ()
         self._attached_schemas = []
         self._table_shards = {}
         self._created_views = set()
