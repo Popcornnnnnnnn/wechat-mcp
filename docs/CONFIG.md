@@ -158,7 +158,7 @@ check their ownership and permissions before reusing them.
 }
 ```
 
-> **Quick onboarding (`wechat-mcp setup`):** Run `wechat-mcp setup --client <client> --write` (supported for `claude-desktop`, `cursor`, and `antigravity`, creating a `.bak` backup) or `--print` (all 5 clients including `claude-code` and `codex`). Add `--demo` to connect an isolated synthetic sandbox first.
+> **Quick onboarding (`wechat-mcp setup`):** Run `wechat-mcp setup --interactive` for a guided walkthrough, `wechat-mcp setup --verify` for a read-only query smoke check, `wechat-mcp setup --outbound --outbound-mode ilink` to configure a localhost send bridge safely (`0600` + allowlist enabled), or `wechat-mcp setup --client <client> --write` / `--print` (creating a `.bak` backup). Add `--demo` to connect an isolated synthetic sandbox first.
 
 ### Cursor (`~/.cursor/mcp.json`) & Antigravity (`~/.gemini/config/mcp_config.json`)
 ```json

@@ -17,52 +17,14 @@
 from __future__ import annotations
 
 import logging
-import re
 import time
 from typing import Any, Dict, Optional, Union
+
+from wechat_mcp.privacy import redact_data, redact_sensitive
 
 logger = logging.getLogger("wechat_mcp.mcp.errors")
 
 ERROR_SCHEMA = "wechat.core.error.v1"
-
-# Patterns for sensitive data redaction
-_WXID_PATTERN = re.compile(r"wxid_[a-zA-Z0-9_-]{6,}")
-_PATH_PATTERN = re.compile(r"/Users/[^/\s'\"]+")
-_HOME_PATH_PATTERN = re.compile(r"/home/[^/\s'\"]+")
-_WIN_PATH_PATTERN = re.compile(r"[A-Za-z]:\\Users\\[^\\\s'\"]+")
-_BEARER_PATTERN = re.compile(r"(?i)\bBearer\s+\S+")
-_QUERY_TOKEN_PATTERN = re.compile(r"(?i)([?&](?:token|key|access_token|auth)=)[^&\s'\"]+")
-
-
-def redact_sensitive(text: str) -> str:
-    """Redact personal WeChat IDs, private paths, and authentication tokens."""
-    if not text:
-        return ""
-    text = _WXID_PATTERN.sub("[REDACTED_WXID]", text)
-    text = _PATH_PATTERN.sub("/Users/[USER]", text)
-    text = _HOME_PATH_PATTERN.sub("/home/[USER]", text)
-    text = _WIN_PATH_PATTERN.sub(r"C:\\Users\\[USER]", text)
-    text = _BEARER_PATTERN.sub("Bearer [REDACTED_TOKEN]", text)
-    text = _QUERY_TOKEN_PATTERN.sub(r"\1[REDACTED]", text)
-    return text
-
-
-def redact_data(data: Any) -> Any:
-    """Recursively redact sensitive strings within collections and values."""
-    if isinstance(data, str):
-        return redact_sensitive(data)
-    elif isinstance(data, dict):
-        return {
-            (redact_sensitive(k) if isinstance(k, str) else k): redact_data(v)
-            for k, v in data.items()
-        }
-    elif isinstance(data, list):
-        return [redact_data(item) for item in data]
-    elif isinstance(data, tuple):
-        return tuple(redact_data(item) for item in data)
-    elif isinstance(data, set):
-        return {redact_data(item) for item in data}
-    return data
 
 
 def _infer_recovery_hint(

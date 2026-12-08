@@ -180,11 +180,19 @@ export WECHAT_EXCLUDED_TAGS="personal,medical"
 ## MCP Client & Server Setup (Active CLI)
 
 ```bash
+# Guided onboarding wizard, verification & safe localhost iLink outbound config
+wechat-mcp setup --interactive
+wechat-mcp setup --verify
+wechat-mcp setup --outbound --outbound-mode ilink
+
 # Print config snippet without modifying client files
 wechat-mcp setup --client codex --core-only --print
 
 # Safely merge into Claude Desktop config (writes .bak backup)
 wechat-mcp setup --client claude-desktop --core-only --write
+
+# Manage local + loopback bridge approvals and quarantined iLink senders
+wechat-mcp send-queue review
 
 # Run stdio MCP server (38 core tools with --core-only, 48 total by default)
 wechat-mcp mcp --transport stdio --core-only

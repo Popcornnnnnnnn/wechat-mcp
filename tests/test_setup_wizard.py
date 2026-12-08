@@ -170,3 +170,265 @@ def test_setup_cli_print_write_and_overview(tmp_path: Path, monkeypatch: pytest.
     with pytest.raises(ValueError):
         write_client_config("cursor", config_path=bad_servers, command="/opt/homebrew/bin/wechat-mcp")
     assert not (tmp_path / "bad_servers.json.bak").exists()
+
+
+def test_version_classification_recommendation_and_zero_sip_steps() -> None:
+    from wechat_mcp.setup_wizard import (
+        classify_wechat_series,
+        parse_wechat_version,
+        recommend_onboarding_path,
+    )
+
+    assert parse_wechat_version("4.2.1.12") == (4, 2, 1)
+    assert parse_wechat_version("4.1.12") == (4, 1, 12)
+    assert parse_wechat_version("") is None
+    assert classify_wechat_series("4.2.1.12") == "4.2+"
+    assert classify_wechat_series("4.1.12") == "4.1"
+    assert classify_wechat_series("4.0.6") == "4.0"
+    assert classify_wechat_series(None) == "unknown"
+
+    # SIP enabled + WeChat 4.2+ + BYOK detected -> byok_import + ilink_bot
+    rec_byok = recommend_onboarding_path(
+        {
+            "checks": [
+                {"id": "wechat_app", "status": "ok", "details": {"version": "4.2.1.12"}},
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "sip_and_lldb", "status": "warn"},
+                {"id": "keys_file", "status": "fail"},
+                {"id": "decrypted_snapshots", "status": "fail"},
+                {"id": "external_byok_sources", "status": "ok", "details": {"available_count": 1}},
+            ]
+        }
+    )
+    assert rec_byok["key_strategy"] == "byok_import"
+    assert rec_byok["outbound_strategy"] == "ilink_bot"
+    assert "NSWindowSharingNone" in rec_byok["outbound_reason"]
+
+    # SIP enabled + FDA ok + no BYOK -> shadow_bootstrap
+    rec_shadow = recommend_onboarding_path(
+        {
+            "checks": [
+                {"id": "wechat_app", "status": "ok", "details": {"version": "4.1.12"}},
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "sip_and_lldb", "status": "warn"},
+                {"id": "keys_file", "status": "fail"},
+                {"id": "decrypted_snapshots", "status": "fail"},
+            ]
+        }
+    )
+    assert rec_shadow["key_strategy"] == "shadow_bootstrap"
+    assert rec_shadow["outbound_strategy"] == "ilink_or_wxsend_stage"
+
+    # Zero-SIP onboarding steps mention --shadow-bootstrap and import-zip instead of requiring SIP disable
+    steps_sip = build_onboarding_steps(
+        {
+            "checks": [
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "sip_and_lldb", "status": "warn"},
+                {"id": "keys_file", "status": "fail"},
+                {"id": "decrypted_snapshots", "status": "fail"},
+            ]
+        }
+    )
+    assert any("--shadow-bootstrap" in s and "import-zip" in s for s in steps_sip)
+
+
+def test_verify_setup_query_demo_archive_and_cold_start_zero_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wechat_mcp.demo import create_demo_workspace
+    from wechat_mcp.importers.forward_zip import import_forward_zip
+    from wechat_mcp.setup_wizard import verify_setup_query
+
+    blank_home = tmp_path / "blank_home"
+    blank_home.mkdir()
+    monkeypatch.setenv("HOME", str(blank_home))
+    for k in (
+        "WECHAT_CONFIG_FILE",
+        "WECHAT_DB_DIR",
+        "WECHAT_DECRYPTED_DIR",
+        "WECHAT_RUNTIME_DIR",
+        "WECHAT_IMPORTED_ARCHIVE_PATH",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # Read-only demo verify without existing demo workspace fails cleanly & creates nothing
+    res_missing = verify_setup_query(demo=True, demo_dir=str(tmp_path / "missing_demo"))
+    assert res_missing["ok"] is False
+    assert res_missing["source"] == "demo"
+    assert list(blank_home.iterdir()) == []
+
+    # Non-demo cold-start verify also fails cleanly and writes zero files to blank HOME
+    res_nondemo = verify_setup_query()
+    assert res_nondemo["ok"] is False
+    assert res_nondemo["source"] == "none"
+    assert list(blank_home.iterdir()) == []
+
+    # Malformed / non-numeric doctor reports degrade gracefully without raising
+    from wechat_mcp.setup_wizard import recommend_onboarding_path
+
+    rec_empty = recommend_onboarding_path({})
+    assert rec_empty["outbound_strategy"] == "ilink_bot"
+    rec_bad = recommend_onboarding_path(
+        {
+            "checks": [
+                "not-a-dict",
+                {"id": "external_byok_sources", "status": "info", "details": {"available_count": "NaN"}},
+            ]
+        }
+    )
+    assert rec_bad["key_strategy"] in ("forward_zip", "shadow_bootstrap")
+
+    # Populated demo workspace verifies read-only cleanly
+    demo_dir = tmp_path / "demo_ws"
+    create_demo_workspace(demo_dir)
+    runner = CliRunner()
+    cli_ok = runner.invoke(
+        main,
+        ["setup", "--demo", "--demo-dir", str(demo_dir), "--verify", "--json"],
+    )
+    assert cli_ok.exit_code == 0, cli_ok.output
+    payload_ok = json.loads(cli_ok.output)
+    assert payload_ok["schema"] == "wechat.core.setup-verify.v1"
+    assert payload_ok["verify"]["ok"] is True
+    assert payload_ok["verify"]["source"] == "demo"
+    assert payload_ok["verify"]["sessions_found"] > 0
+
+    # Forward-ZIP archive fallback works cleanly
+    import zipfile
+
+    zip_path = tmp_path / "chat.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr(
+            "Alice/chat.txt",
+            "Alice 2026-03-01 10:00:00\nhello setup verify\n",
+        )
+    arch_db = blank_home / ".local/share/wechat-mcp/runtime/imported/imported.sqlite"
+    import_forward_zip(zip_path, archive_db_path=arch_db)
+    res_arch = verify_setup_query()
+    assert res_arch["ok"] is True
+    assert res_arch["source"] == "imported_archive"
+    assert res_arch["sessions_found"] >= 1
+
+
+def test_write_outbound_config_cli_and_interactive_wizard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from wechat_mcp.setup_wizard import write_outbound_config
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    cfg_file = fake_home / ".config/wechat-mcp/config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text(json.dumps({"send_allowed_targets": ["filehelper", "wxid_alice"]}), encoding="utf-8")
+
+    # Non-loopback http:// rejected cleanly
+    with pytest.raises(ValueError, match="https://"):
+        write_outbound_config(api_url="http://example.com/send", config_path=cfg_file)
+
+    runner = CliRunner()
+    res_out = runner.invoke(
+        main,
+        [
+            "setup",
+            "--config",
+            str(cfg_file),
+            "--outbound",
+            "--outbound-url",
+            "http://127.0.0.1:36060/send",
+            "--outbound-mode",
+            "ilink",
+            "--approval-mode",
+            "non_allowlist",
+            "--json",
+        ],
+    )
+    assert res_out.exit_code == 0, res_out.output
+    saved = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert saved["send_api_url"] == "http://127.0.0.1:36060/send"
+    assert saved["send_outbound_mode"] == "ilink"
+    assert saved["send_require_allowlist"] is True
+    assert saved["send_approval_mode"] == "non_allowlist"
+    assert saved["send_allowed_targets"] == ["filehelper", "wxid_alice"]
+    assert (os.stat(cfg_file).st_mode & 0o777) == 0o600
+    assert (cfg_file.parent / "config.json.bak").is_file()
+
+    # P0 CWE-59 regression: refuse existing symlink, symlink parent, dangling symlink, binary & corrupt JSON
+    victim = tmp_path / "victim.json"
+    victim.write_text('{"keep": true}\n', encoding="utf-8")
+    link_cfg = tmp_path / "link_cfg.json"
+    link_cfg.symlink_to(victim)
+    with pytest.raises(ValueError, match="symlink"):
+        write_outbound_config(api_url="http://127.0.0.1:36060/send", config_path=link_cfg)
+    assert json.loads(victim.read_text(encoding="utf-8")) == {"keep": True}
+
+    dangling = tmp_path / "dangling_link.json"
+    dangling.symlink_to(tmp_path / "should_not_create" / "target.json")
+    with pytest.raises(ValueError, match="symlink"):
+        write_outbound_config(api_url="http://127.0.0.1:36060/send", config_path=dangling)
+    assert not (tmp_path / "should_not_create").exists()
+
+    symlink_parent = tmp_path / "dir_link"
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    symlink_parent.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="symlink"):
+        write_outbound_config(
+            api_url="http://127.0.0.1:36060/send",
+            config_path=symlink_parent / "config.json",
+        )
+    assert not (real_dir / "config.json").exists()
+
+    bin_cfg = tmp_path / "bin_cfg.json"
+    bin_cfg.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError):
+        write_outbound_config(api_url="http://127.0.0.1:36060/send", config_path=bin_cfg)
+    assert not (tmp_path / "bin_cfg.json.bak").exists()
+
+    list_cfg = tmp_path / "list_cfg.json"
+    list_cfg.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        write_outbound_config(api_url="http://127.0.0.1:36060/send", config_path=list_cfg)
+    assert not (tmp_path / "list_cfg.json.bak").exists()
+
+    # Interactive wizard validates invalid bridge URL before saving, and works without mutating keys/snapshots
+    client_cfg = tmp_path / "cursor_mcp.json"
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.run_doctor",
+        lambda config_file=None: {
+            "schema": "wechat.core.doctor.v1",
+            "overall": "warn",
+            "checks": [
+                {"id": "wechat_app", "status": "ok", "details": {"version": "4.2.1.12"}},
+                {"id": "full_disk_access", "status": "ok"},
+                {"id": "sip_and_lldb", "status": "warn"},
+                {"id": "keys_file", "status": "fail"},
+                {"id": "decrypted_snapshots", "status": "fail"},
+            ],
+        },
+    )
+    wizard_input = "\n".join(
+        [
+            "cursor",  # choose MCP client
+            "y",  # core-only
+            "y",  # write config
+            "y",  # configure outbound bridge
+            "ilink",  # outbound mode
+            "http://example.com/send",  # invalid remote http -> retry loop
+            "http://127.0.0.1:36060/send",  # valid bridge URL
+            "non_allowlist",  # approval mode
+        ]
+    ) + "\n"
+    res_wizard = runner.invoke(
+        main,
+        ["setup", "--interactive", "--config", str(cfg_file), "--config-path", str(client_cfg)],
+        input=wizard_input,
+    )
+    assert res_wizard.exit_code == 0, res_wizard.output
+    assert "Invalid URL:" in res_wizard.output
+    assert "ilink_bot" in res_wizard.output
+    assert "--core-only" in json.loads(client_cfg.read_text(encoding="utf-8"))["mcpServers"]["wechat"]["args"]
+

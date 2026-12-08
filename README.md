@@ -87,7 +87,10 @@ flowchart LR
 ## Quick Start
 
 ```bash
-wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, keys & decoders
+wechat-mcp doctor                                        # check Full Disk Access, SIP/LLDB, keys, WeChat 4.2+ & bridge health
+wechat-mcp setup --interactive                           # guided onboarding wizard + --verify + optional iLink bridge
+wechat-mcp setup --verify                                # read-only readiness & query smoke verification
+wechat-mcp setup --outbound --outbound-mode ilink        # configure safe localhost bridge (WeChat 4.2+ iLink Bot)
 wechat-mcp setup --client claude-desktop --demo --write  # optional: try synthetic sandbox in 30s (zero SIP/data)
 wechat-mcp setup --client claude-desktop --write         # connect Claude Desktop / Cursor / Codex / Antigravity
 wechat-mcp info                                          # discover active account & storage paths

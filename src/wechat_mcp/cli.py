@@ -1028,6 +1028,673 @@ def send_queue_resume(
     click.echo(json.dumps(payload, ensure_ascii=False, indent=2 if as_json else None))
 
 
+def _resolve_bridge_api_context(
+    ctx: click.Context,
+    config: str | None,
+    api_url: str | None,
+):
+    from wechat_mcp.bridge_client import derive_bridge_base_url
+    from wechat_mcp.privacy import redact_sensitive
+    from wechat_mcp.send import SendAdapterConfig
+
+    config_file = _resolve_config_path(ctx, config)
+    cfg, _ = _load_cli_config_strict(config_file)
+    try:
+        adapter = SendAdapterConfig.from_env_and_config(config=cfg, api_url=api_url)
+    except (ValueError, WeChatConfigError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    if not adapter.api_url:
+        raise click.ClickException(
+            "No outbound send bridge URL configured. Pass --api-url, set WECHAT_SEND_API, or run `wechat-mcp setup --outbound`."
+        )
+    try:
+        base_url = derive_bridge_base_url(adapter.api_url, require_loopback=True)
+    except ValueError as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    return cfg, adapter, base_url
+
+
+def _redact_bridge_payload(payload: Any) -> Any:
+    """Redact wxids, private paths, credentials, and PII inside bridge JSON/text payloads."""
+    from wechat_mcp.privacy import redact_data, redact_text
+
+    scrubbed = redact_data(payload)
+
+    def _walk_text_fields(node: Any) -> Any:
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if k in ("body", "last_preview") and isinstance(v, str) and v:
+                    out[k] = redact_text(v)[0]
+                else:
+                    out[k] = _walk_text_fields(v)
+            return out
+        if isinstance(node, list):
+            return [_walk_text_fields(item) for item in node]
+        return node
+
+    return _walk_text_fields(scrubbed)
+
+
+def _parse_bridge_approval_state(bridge_res: dict[str, Any]) -> Optional[str]:
+    """Return explicit 'sent' or 'staged' from bridge response, or None when unrecognized."""
+    raw = str(bridge_res.get("state") or "").strip().lower()
+    if raw in ("sent", "staged"):
+        return raw
+    return None
+
+
+@send_queue.command("bridge-status")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_bridge_status(
+    ctx: click.Context, config: str | None, api_url: str | None, as_json: bool
+) -> None:
+    """Inspect live loopback wechat-send-bridge /status and iLink readiness."""
+    from wechat_mcp.bridge_client import fetch_bridge_status
+
+    _, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    st = fetch_bridge_status(adapter.api_url, token=adapter.token, timeout=2.0)
+    if as_json:
+        click.echo(json.dumps(_redact_bridge_payload(st), ensure_ascii=False, indent=2))
+        return
+    if not st.get("reachable"):
+        click.secho(
+            f"Bridge unreachable ({st.get('base_url') or 'invalid'}): {st.get('error')}",
+            fg="yellow",
+        )
+        return
+    click.echo(
+        f"Bridge {st['base_url']} — transport={st['transport']} send_mode={st['send_mode']} "
+        f"paused={st['paused']} pending_approvals={st['pending_approvals']} "
+        f"ilink_auth={st['ilink_authenticated']} ilink_pending={st['ilink_pending']}"
+    )
+
+
+@send_queue.command("bridge-approvals")
+@click.option(
+    "--status",
+    type=click.Choice(["pending", "approved", "rejected", "all"]),
+    default="pending",
+    show_default=True,
+    help="Filter bridge approvals by status",
+)
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_bridge_approvals(
+    ctx: click.Context, status: str, config: str | None, api_url: str | None, as_json: bool
+) -> None:
+    """List manual approvals held in wechat-send-bridge."""
+    from wechat_mcp.bridge_client import BridgeClientError, list_bridge_approvals
+    from wechat_mcp.privacy import redact_sensitive
+
+    _, adapter, base_url = _resolve_bridge_api_context(ctx, config, api_url)
+    try:
+        rows = list_bridge_approvals(adapter.api_url, status=status, token=adapter.token)
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    payload = _redact_bridge_payload(
+        {"base_url": base_url, "status": status, "approvals": rows, "total": len(rows)}
+    )
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        click.echo(f"No {status} approvals on {base_url}.")
+        return
+    for item in payload["approvals"]:
+        click.echo(
+            f"- {item.get('id')} [{item.get('status')}] target={item.get('target') or ''} "
+            f"reason={item.get('reason') or ''}"
+        )
+
+
+@send_queue.command("bridge-approve")
+@click.argument("approval_id")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_bridge_approve(
+    ctx: click.Context,
+    approval_id: str,
+    ledger: str | None,
+    config: str | None,
+    api_url: str | None,
+    as_json: bool,
+) -> None:
+    """Approve an item on the bridge and reconcile any matching local OutboundLedger row."""
+    import sqlite3
+
+    from wechat_mcp.bridge_client import BridgeClientError, resolve_bridge_approval
+    from wechat_mcp.privacy import redact_sensitive
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send import resolve_outbound_ledger_path
+
+    cfg, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
+    ledger_path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
+    try:
+        bridge_res = resolve_bridge_approval(
+            adapter.api_url,
+            approval_id,
+            approve=True,
+            token=adapter.token,
+        )
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+
+    delivery_state = _parse_bridge_approval_state(bridge_res)
+    if delivery_state is None:
+        err_msg = (
+            f"Bridge /approve returned unrecognized delivery state {bridge_res.get('state')!r}; "
+            "local ledger left untouched."
+        )
+        partial_payload = _redact_bridge_payload(
+            {
+                "status": "partial",
+                "approval_id": approval_id,
+                "bridge": bridge_res,
+                "ledger_reconciled": {
+                    "matched_count": 0,
+                    "updated_keys": [],
+                    "reconciled": False,
+                    "error": err_msg,
+                },
+            }
+        )
+        if as_json:
+            click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
+        else:
+            click.secho(err_msg, fg="red", err=True)
+        sys.exit(1)
+
+    if ledger_path.is_file():
+        try:
+            reconciled = OutboundLedger(ledger_path).reconcile_bridge_approval(
+                approval_id, delivery_state=delivery_state
+            )
+        except sqlite3.Error as exc:
+            err_msg = redact_sensitive(str(exc) or type(exc).__name__)
+            partial_payload = _redact_bridge_payload(
+                {
+                    "status": "partial",
+                    "approval_id": approval_id,
+                    "bridge": bridge_res,
+                    "ledger_reconciled": {
+                        "matched_count": 0,
+                        "updated_keys": [],
+                        "state": delivery_state,
+                        "approval_id": approval_id,
+                        "reconciled": False,
+                        "error": err_msg,
+                        "hint": f"Bridge approval succeeded ({delivery_state}); re-run `wechat-mcp send-queue bridge-approve {approval_id}` after SQLite lock clears.",
+                    },
+                }
+            )
+            if as_json:
+                click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
+            else:
+                click.secho(
+                    f"Bridge approval {approval_id} succeeded ({delivery_state}), but local ledger reconciliation failed: {err_msg}",
+                    fg="yellow",
+                    err=True,
+                )
+            sys.exit(1)
+    else:
+        reconciled = {
+            "matched_count": 0,
+            "updated_keys": [],
+            "state": delivery_state,
+            "approval_id": approval_id,
+            "ledger_exists": False,
+        }
+
+    payload = _redact_bridge_payload(
+        {
+            "status": "ok",
+            "approval_id": approval_id,
+            "bridge": bridge_res,
+            "ledger_reconciled": reconciled,
+        }
+    )
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    click.secho(
+        f"Bridge approval {approval_id} approved ({delivery_state}); reconciled {reconciled['matched_count']} local row(s).",
+        fg="green",
+    )
+
+
+@send_queue.command("bridge-reject")
+@click.argument("approval_id")
+@click.option("--reason", default="", help="Optional rejection note")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_bridge_reject(
+    ctx: click.Context,
+    approval_id: str,
+    reason: str,
+    ledger: str | None,
+    config: str | None,
+    api_url: str | None,
+    as_json: bool,
+) -> None:
+    """Reject a bridge approval and mark any matching local OutboundLedger row rejected."""
+    import sqlite3
+
+    from wechat_mcp.bridge_client import BridgeClientError, resolve_bridge_approval
+    from wechat_mcp.privacy import redact_sensitive
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send import resolve_outbound_ledger_path
+
+    cfg, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    ledger_arg = ledger or ((ctx.obj or {}).get("send_queue_ledger") if ctx else None)
+    ledger_path = resolve_outbound_ledger_path(config=cfg, ledger_path=ledger_arg)
+    try:
+        bridge_res = resolve_bridge_approval(
+            adapter.api_url,
+            approval_id,
+            approve=False,
+            note=reason,
+            token=adapter.token,
+        )
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+
+    if ledger_path.is_file():
+        try:
+            reconciled = OutboundLedger(ledger_path).reconcile_bridge_approval(
+                approval_id, delivery_state="rejected", reason=reason
+            )
+        except sqlite3.Error as exc:
+            err_msg = redact_sensitive(str(exc) or type(exc).__name__)
+            partial_payload = _redact_bridge_payload(
+                {
+                    "status": "partial",
+                    "approval_id": approval_id,
+                    "bridge": bridge_res,
+                    "ledger_reconciled": {
+                        "matched_count": 0,
+                        "updated_keys": [],
+                        "state": "rejected",
+                        "approval_id": approval_id,
+                        "reconciled": False,
+                        "error": err_msg,
+                        "hint": f"Bridge rejection succeeded; re-run `wechat-mcp send-queue bridge-reject {approval_id}` after SQLite lock clears.",
+                    },
+                }
+            )
+            if as_json:
+                click.echo(json.dumps(partial_payload, ensure_ascii=False, indent=2))
+            else:
+                click.secho(
+                    f"Bridge approval {approval_id} rejected, but local ledger reconciliation failed: {err_msg}",
+                    fg="yellow",
+                    err=True,
+                )
+            sys.exit(1)
+    else:
+        reconciled = {
+            "matched_count": 0,
+            "updated_keys": [],
+            "state": "rejected",
+            "approval_id": approval_id,
+            "ledger_exists": False,
+        }
+
+    payload = _redact_bridge_payload(
+        {
+            "status": "ok",
+            "approval_id": approval_id,
+            "bridge": bridge_res,
+            "ledger_reconciled": reconciled,
+        }
+    )
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"Bridge approval {approval_id} rejected; reconciled {reconciled['matched_count']} local row(s)."
+    )
+
+
+@send_queue.command("ilink-senders")
+@click.option(
+    "--status",
+    type=click.Choice(["pending", "approved", "blocked", "all"]),
+    default="pending",
+    show_default=True,
+    help="Filter quarantined iLink senders",
+)
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_ilink_senders(
+    ctx: click.Context, status: str, config: str | None, api_url: str | None, as_json: bool
+) -> None:
+    """List quarantined/approved/blocked iLink bot senders on the localhost bridge."""
+    from wechat_mcp.bridge_client import BridgeClientError, list_ilink_senders
+    from wechat_mcp.privacy import redact_sensitive
+
+    _, adapter, base_url = _resolve_bridge_api_context(ctx, config, api_url)
+    try:
+        rows = list_ilink_senders(adapter.api_url, status=status, token=adapter.token)
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    payload = _redact_bridge_payload(
+        {"base_url": base_url, "status": status, "senders": rows, "total": len(rows)}
+    )
+    if as_json:
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        click.echo(f"No iLink senders with status={status!r} on {base_url}.")
+        return
+    for s in payload["senders"]:
+        click.echo(
+            f"- {s.get('sender_id')} [{s.get('status')}] count={s.get('message_count', 0)} "
+            f"name={s.get('display_name') or ''} preview={s.get('last_preview') or ''!r}"
+        )
+
+
+@send_queue.command("ilink-approve")
+@click.argument("sender_id")
+@click.option("--name", "display_name", default="", help="Optional display name label")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_ilink_approve(
+    ctx: click.Context,
+    sender_id: str,
+    display_name: str,
+    config: str | None,
+    api_url: str | None,
+    as_json: bool,
+) -> None:
+    """Host-approve a quarantined iLink sender on localhost bridge."""
+    from wechat_mcp.bridge_client import BridgeClientError, resolve_ilink_sender
+    from wechat_mcp.privacy import redact_sensitive
+
+    _, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    try:
+        res = resolve_ilink_sender(
+            adapter.api_url,
+            sender_id,
+            approve=True,
+            display_name=display_name,
+            token=adapter.token,
+        )
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    if as_json:
+        click.echo(json.dumps(_redact_bridge_payload(res), ensure_ascii=False, indent=2))
+        return
+    click.secho(f"Approved iLink sender: {redact_sensitive(sender_id)}", fg="green")
+
+
+@send_queue.command("ilink-reject")
+@click.argument("sender_id")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def send_queue_ilink_reject(
+    ctx: click.Context,
+    sender_id: str,
+    config: str | None,
+    api_url: str | None,
+    as_json: bool,
+) -> None:
+    """Host-block a quarantined iLink sender on localhost bridge."""
+    from wechat_mcp.bridge_client import BridgeClientError, resolve_ilink_sender
+    from wechat_mcp.privacy import redact_sensitive
+
+    _, adapter, _ = _resolve_bridge_api_context(ctx, config, api_url)
+    try:
+        res = resolve_ilink_sender(
+            adapter.api_url,
+            sender_id,
+            approve=False,
+            token=adapter.token,
+        )
+    except (BridgeClientError, ValueError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+    if as_json:
+        click.echo(json.dumps(_redact_bridge_payload(res), ensure_ascii=False, indent=2))
+        return
+    click.echo(f"Blocked iLink sender: {redact_sensitive(sender_id)}")
+
+
+@send_queue.command("review")
+@click.option("--ledger", type=click.Path(), default=None, help="Optional outbound SQLite ledger path")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--api-url", default=None, help="Optional loopback bridge URL")
+@click.option("--no-body", is_flag=True, default=False, help="Hide message body/preview snippets during review")
+@click.pass_context
+def send_queue_review(
+    ctx: click.Context,
+    ledger: str | None,
+    config: str | None,
+    api_url: str | None,
+    no_body: bool,
+) -> None:
+    """Interactively review local awaiting approvals, bridge approvals, and iLink pending senders."""
+    import sqlite3
+
+    from wechat_mcp.bridge_client import (
+        BridgeClientError,
+        derive_bridge_base_url,
+        list_bridge_approvals,
+        list_ilink_senders,
+        resolve_bridge_approval,
+        resolve_ilink_sender,
+    )
+    from wechat_mcp.privacy import redact_sensitive, redact_text
+    from wechat_mcp.reply.ledger import OutboundLedger
+    from wechat_mcp.send import SendAdapterConfig, approve_and_send
+
+    cfg, ledger_path = _resolve_send_queue_context(ctx, config, ledger)
+    try:
+        adapter = SendAdapterConfig.from_env_and_config(config=cfg, api_url=api_url)
+    except (ValueError, WeChatConfigError) as exc:
+        raise click.ClickException(redact_sensitive(str(exc))) from exc
+
+    def _safe_snippet(text: Any) -> str:
+        if no_body:
+            return "(hidden)"
+        scrubbed = redact_text(redact_sensitive(str(text or "")))[0]
+        return scrubbed[:80]
+
+    local_rows: list[dict[str, Any]] = []
+    if ledger_path.is_file():
+        out_ledger = OutboundLedger(ledger_path)
+        for row in out_ledger.list_approvals(limit=100):
+            raw_meta = row.get("metadata")
+            meta: dict[str, Any] = {}
+            if isinstance(raw_meta, str) and raw_meta.strip():
+                try:
+                    parsed = json.loads(raw_meta)
+                    if isinstance(parsed, dict):
+                        meta = parsed
+                except json.JSONDecodeError:
+                    pass
+            if not meta.get("bridge_approval_required"):
+                local_rows.append(row)
+    else:
+        out_ledger = None
+
+    bridge_rows: list[dict[str, Any]] = []
+    ilink_rows: list[dict[str, Any]] = []
+    bridge_loopback = False
+    if adapter.api_url:
+        try:
+            derive_bridge_base_url(adapter.api_url, require_loopback=True)
+            bridge_loopback = True
+        except ValueError:
+            bridge_loopback = False
+    if bridge_loopback and adapter.api_url:
+        try:
+            bridge_rows = list_bridge_approvals(
+                adapter.api_url, status="pending", token=adapter.token, timeout=2.0
+            )
+        except (BridgeClientError, ValueError) as exc:
+            click.secho(f"Bridge /approvals unavailable: {redact_sensitive(str(exc))}", fg="yellow")
+        try:
+            ilink_rows = list_ilink_senders(
+                adapter.api_url, status="pending", token=adapter.token, timeout=2.0
+            )
+        except (BridgeClientError, ValueError) as exc:
+            click.secho(f"Bridge /ilink/pending unavailable: {redact_sensitive(str(exc))}", fg="yellow")
+
+    if not local_rows and not bridge_rows and not ilink_rows:
+        click.echo("No pending local approvals, bridge approvals, or iLink senders.")
+        return
+
+    def _ask_action() -> str:
+        return (
+            click.prompt(
+                "Action ([a]pprove / [r]eject / [s]kip / [q]uit)",
+                type=click.Choice(["a", "r", "s", "q"], case_sensitive=False),
+                default="s",
+            )
+            .strip()
+            .lower()
+        )
+
+    for row in local_rows:
+        key = str(row.get("idempotency_key") or "")
+        click.echo(
+            f"\n[Local Approval] key={key} target={redact_sensitive(str(row.get('target') or ''))} "
+            f"body={_safe_snippet(row.get('body'))!r}"
+        )
+        action = _ask_action()
+        if action == "q":
+            return
+        if action == "s" or out_ledger is None:
+            continue
+        if action == "a":
+            try:
+                if adapter.api_url:
+                    res = approve_and_send(key, config=cfg, ledger=out_ledger, api_url=adapter.api_url)
+                    click.secho(f"  -> {res.get('status')}", fg="green")
+                else:
+                    out_ledger.approve(key)
+                    click.secho("  -> marked pending", fg="green")
+            except Exception as exc:
+                click.secho(f"  -> approve failed: {redact_sensitive(str(exc))}", fg="red")
+        elif action == "r":
+            reason = click.prompt("Rejection reason (optional)", default="", show_default=False)
+            out_ledger.reject(key, reason=reason)
+            click.echo("  -> rejected")
+
+    for appr in bridge_rows:
+        appr_id = str(appr.get("id") or "")
+        click.echo(
+            f"\n[Bridge Approval] id={appr_id} target={redact_sensitive(str(appr.get('target') or ''))} "
+            f"reason={appr.get('reason') or ''} body={_safe_snippet(appr.get('body'))!r}"
+        )
+        action = _ask_action()
+        if action == "q":
+            return
+        if action == "s":
+            continue
+        if action == "a":
+            try:
+                res = resolve_bridge_approval(
+                    adapter.api_url or "", appr_id, approve=True, token=adapter.token
+                )
+                dstate = _parse_bridge_approval_state(res)
+                if dstate is None:
+                    click.secho(
+                        f"  -> bridge returned unrecognized state {res.get('state')!r}; local ledger left untouched",
+                        fg="yellow",
+                    )
+                    continue
+                if ledger_path.is_file():
+                    try:
+                        OutboundLedger(ledger_path).reconcile_bridge_approval(
+                            appr_id, delivery_state=dstate
+                        )
+                    except sqlite3.Error as exc:
+                        click.secho(
+                            f"  -> bridge approved ({dstate}), but local ledger reconcile failed: {redact_sensitive(str(exc))}",
+                            fg="yellow",
+                        )
+                        continue
+                click.secho(f"  -> bridge approved ({dstate})", fg="green")
+            except (BridgeClientError, ValueError) as exc:
+                click.secho(f"  -> approve failed: {redact_sensitive(str(exc))}", fg="red")
+        elif action == "r":
+            reason = click.prompt("Rejection note (optional)", default="", show_default=False)
+            try:
+                resolve_bridge_approval(
+                    adapter.api_url or "", appr_id, approve=False, note=reason, token=adapter.token
+                )
+                if ledger_path.is_file():
+                    try:
+                        OutboundLedger(ledger_path).reconcile_bridge_approval(
+                            appr_id, delivery_state="rejected", reason=reason
+                        )
+                    except sqlite3.Error as exc:
+                        click.secho(
+                            f"  -> bridge rejected, but local ledger reconcile failed: {redact_sensitive(str(exc))}",
+                            fg="yellow",
+                        )
+                        continue
+                click.echo("  -> bridge rejected")
+            except (BridgeClientError, ValueError) as exc:
+                click.secho(f"  -> reject failed: {redact_sensitive(str(exc))}", fg="red")
+
+    for sender in ilink_rows:
+        sender_id = str(sender.get("sender_id") or "")
+        click.echo(
+            f"\n[iLink Pending Sender] sender_id={redact_sensitive(sender_id)} name={sender.get('display_name') or ''} "
+            f"count={sender.get('message_count', 0)} preview={_safe_snippet(sender.get('last_preview'))!r}"
+        )
+        action = _ask_action()
+        if action == "q":
+            return
+        if action == "s":
+            continue
+        if action == "a":
+            label = click.prompt(
+                "Display name (optional)",
+                default=str(sender.get("display_name") or ""),
+                show_default=False,
+            )
+            try:
+                resolve_ilink_sender(
+                    adapter.api_url or "",
+                    sender_id,
+                    approve=True,
+                    display_name=label,
+                    token=adapter.token,
+                )
+                click.secho("  -> iLink sender approved", fg="green")
+            except (BridgeClientError, ValueError) as exc:
+                click.secho(f"  -> approve failed: {redact_sensitive(str(exc))}", fg="red")
+        elif action == "r":
+            try:
+                resolve_ilink_sender(
+                    adapter.api_url or "", sender_id, approve=False, token=adapter.token
+                )
+                click.echo("  -> iLink sender blocked")
+            except (BridgeClientError, ValueError) as exc:
+                click.secho(f"  -> block failed: {redact_sensitive(str(exc))}", fg="red")
+
+
 def _loopback_api_host(host: str) -> str:
     if host.lower() == "localhost":
         return "127.0.0.1"
@@ -2059,11 +2726,12 @@ def doctor_cmd(
 ) -> None:
     """Check Full Disk Access, SIP/LLDB readiness, keys.json, snapshots, and decoders."""
     from wechat_mcp.doctor import format_doctor_report, run_doctor
+    from wechat_mcp.privacy import redact_data
 
     config_file = _resolve_config_path(ctx, config)
     report = run_doctor(config_file=config_file, db_dir=db_dir)
     if as_json:
-        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        click.echo(json.dumps(redact_data(report), ensure_ascii=False, indent=2))
     else:
         click.echo(format_doctor_report(report))
     if strict and report.get("overall") == "fail":
@@ -2134,8 +2802,29 @@ def demo_cmd(demo_dir: Optional[str], reset: bool, clean: bool, as_json: bool) -
 @click.option("--print", "print_only", is_flag=True, default=False, help="Print only the raw client config snippet (pipe-friendly)")
 @click.option("--write", "do_write", is_flag=True, default=False, help="Safely merge into JSON client config (creates .bak backup)")
 @click.option("--config-path", type=click.Path(dir_okay=False), default=None, help="Custom JSON client config path for --write")
+@click.option("--verify", "do_verify", is_flag=True, default=False, help="Run read-only readiness + query smoke verification (probes configured loopback bridge if set)")
+@click.option("--interactive", "-i", is_flag=True, default=False, help="Launch guided terminal onboarding wizard")
+@click.option("--outbound", "configure_outbound", is_flag=True, default=False, help="Configure localhost outbound send bridge in config.json")
+@click.option("--outbound-url", default="http://127.0.0.1:36060/send", show_default=True, help="Outbound bridge HTTP endpoint")
+@click.option(
+    "--outbound-mode",
+    type=click.Choice(["ilink", "stage", "send"]),
+    default="ilink",
+    show_default=True,
+    help="Outbound bridge mode persisted as send_outbound_mode in config.json",
+)
+@click.option(
+    "--approval-mode",
+    type=click.Choice(["non_allowlist", "all", "off"]),
+    default="non_allowlist",
+    show_default=True,
+    help="Local outbound human-approval guardrail mode",
+)
+@click.option("--config", "-c", "config_file", type=click.Path(dir_okay=False), default=None, help="Path to wechat-mcp config.json")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
 def setup_cmd(
+    ctx: click.Context,
     client: Optional[str],
     demo: bool,
     demo_dir: Optional[str],
@@ -2143,21 +2832,203 @@ def setup_cmd(
     print_only: bool,
     do_write: bool,
     config_path: Optional[str],
+    do_verify: bool,
+    interactive: bool,
+    configure_outbound: bool,
+    outbound_url: str,
+    outbound_mode: str,
+    approval_mode: str,
+    config_file: Optional[str],
     as_json: bool,
 ) -> None:
     """Guided onboarding checklist and MCP client configuration helper."""
+    from wechat_mcp.bridge_client import validate_outbound_url
     from wechat_mcp.doctor import run_doctor
+    from wechat_mcp.privacy import redact_data, redact_sensitive
     from wechat_mcp.setup_wizard import (
+        SUPPORTED_CLIENTS,
         build_client_snippet,
         build_onboarding_steps,
         detect_installed_clients,
+        recommend_onboarding_path,
+        verify_setup_query,
         write_client_config,
+        write_outbound_config,
     )
+
+    resolved_cfg = _resolve_config_path(ctx, config_file)
 
     if do_write and not client:
         raise click.UsageError("Specify `--client` when using `--write`.")
     if print_only and not client:
         raise click.UsageError("Specify `--client` when using `--print`.")
+    if interactive and (as_json or print_only):
+        raise click.UsageError("`--interactive` cannot be combined with `--json` or `--print`.")
+
+    if interactive:
+        report = run_doctor(config_file=resolved_cfg)
+        rec = recommend_onboarding_path(report)
+        by_id = {c.get("id"): c for c in report.get("checks", [])}
+        click.secho("wechat-mcp interactive setup wizard", fg="cyan", bold=True)
+        click.echo("=" * 60)
+        click.echo(f"WeChat version : {rec['wechat_version'] or 'not detected'} (series: {rec['wechat_series']})")
+        click.echo(f"Key path       : {rec['key_strategy']} — {rec['key_reason']}")
+        click.echo(f"Outbound path  : {rec['outbound_strategy']} — {rec['outbound_reason']}")
+
+        fda_status = by_id.get("full_disk_access", {}).get("status")
+        keys_status = by_id.get("keys_file", {}).get("status")
+        snaps_status = by_id.get("decrypted_snapshots", {}).get("status")
+
+        if fda_status in ("fail", "warn"):
+            click.echo(
+                "\n[1] Full Disk Access required:\n"
+                "    System Settings -> Privacy & Security -> Full Disk Access -> enable your terminal/IDE."
+            )
+            if not click.confirm("Continue through onboarding checklist?", default=True):
+                return
+
+        if keys_status in ("fail", "warn"):
+            click.echo("\n[2] Recommended key / archive commands:")
+            for cmd in rec["key_commands"]:
+                click.echo(f"    $ {cmd}")
+        elif snaps_status in ("fail", "warn"):
+            click.echo("\n[2] Encryption keys exist, but decrypted snapshots need a sync.")
+            if click.confirm("Run `wechat-mcp sync` now?", default=True):
+                ctx.invoke(sync, force=False, refresh=False, db_dir=None, keys=None, output=None, config=resolved_cfg)
+
+        click.echo("\n[3] Read-only query verification...")
+        v_res = verify_setup_query(config_file=resolved_cfg, demo=demo, demo_dir=demo_dir)
+        if v_res.get("ok"):
+            click.secho(
+                f"    OK — source={v_res['source']}, sessions_found={v_res['sessions_found']}",
+                fg="green",
+            )
+        else:
+            click.secho(f"    Not ready ({v_res.get('error')})", fg="yellow")
+
+        clients = detect_installed_clients()
+        detected_names = [c["client"] for c in clients if c["installed"]]
+        default_client = detected_names[0] if detected_names else "claude-desktop"
+        chosen_client = click.prompt(
+            "\n[4] Choose MCP client to configure (or 'skip')",
+            type=click.Choice([*SUPPORTED_CLIENTS, "skip"]),
+            default=default_client,
+        )
+        if chosen_client != "skip":
+            use_core_only = click.confirm("Enable `--core-only` (38 tools, cleaner tool list)?", default=True)
+            snip = build_client_snippet(
+                chosen_client,
+                demo=demo,
+                core_only=use_core_only,
+                demo_dir=demo_dir,
+            )
+            if snip["writable"] and click.confirm(
+                f"Write config to {config_path or snip['config_path']} (creates .bak)?", default=True
+            ):
+                res = write_client_config(
+                    chosen_client,
+                    config_path=Path(config_path) if config_path else None,
+                    demo=demo,
+                    core_only=use_core_only,
+                    demo_dir=demo_dir,
+                )
+                click.secho(f"    Wrote {res['config_path']}", fg="green")
+            else:
+                click.echo(snip["snippet"])
+
+        if click.confirm(
+            "\n[5] Configure optional localhost outbound bridge (`config.json`, allowlist enabled)?",
+            default=False,
+        ):
+            default_mode = "ilink" if rec["outbound_strategy"] == "ilink_bot" else "stage"
+            chosen_mode = click.prompt(
+                "Outbound mode",
+                type=click.Choice(["ilink", "stage", "send"]),
+                default=default_mode,
+            )
+            while True:
+                chosen_url = click.prompt("Bridge send API URL", default=outbound_url)
+                try:
+                    validate_outbound_url(chosen_url)
+                    break
+                except ValueError as exc:
+                    click.secho(f"Invalid URL: {redact_sensitive(str(exc))}", fg="red")
+            chosen_approval = click.prompt(
+                "Approval mode",
+                type=click.Choice(["non_allowlist", "all", "off"]),
+                default=approval_mode,
+            )
+            try:
+                out_res = write_outbound_config(
+                    api_url=chosen_url,
+                    mode=chosen_mode,
+                    approval_mode=chosen_approval,
+                    config_path=Path(resolved_cfg) if resolved_cfg else None,
+                )
+            except ValueError as exc:
+                raise click.ClickException(redact_sensitive(str(exc))) from exc
+            click.secho(f"    Saved outbound settings -> {out_res['config_path']}", fg="green")
+            if chosen_mode == "ilink":
+                click.echo(
+                    "    Next (in wechat-send-bridge):\n"
+                    "      ILINK_TOKEN_FILE=~/.config/wechat-mcp/ilink-token.json python3 src/ilink.py qr-login --open\n"
+                    "      BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE=~/.config/wechat-mcp/ilink-token.json python3 src/bridge.py"
+                )
+        return
+
+    if do_verify:
+        report = run_doctor(config_file=resolved_cfg)
+        rec = recommend_onboarding_path(report)
+        verify_res = verify_setup_query(config_file=resolved_cfg, demo=demo, demo_dir=demo_dir)
+        payload = {
+            "schema": "wechat.core.setup-verify.v1",
+            "overall": report.get("overall", "warn"),
+            "recommendation": rec,
+            "verify": verify_res,
+            "doctor": report,
+        }
+        if as_json:
+            click.echo(json.dumps(redact_data(payload), ensure_ascii=False, indent=2))
+        elif verify_res.get("ok"):
+            click.secho(
+                f"Verified {verify_res['source']} query: {verify_res['sessions_found']} session(s) readable.",
+                fg="green",
+            )
+        else:
+            click.secho(f"Verification failed: {verify_res.get('error')}", fg="red", err=True)
+        if not verify_res.get("ok"):
+            sys.exit(1)
+        return
+
+    outbound_res: Optional[dict[str, Any]] = None
+    if configure_outbound:
+        try:
+            outbound_res = write_outbound_config(
+                api_url=outbound_url,
+                mode=outbound_mode,
+                approval_mode=approval_mode,
+                config_path=Path(resolved_cfg) if resolved_cfg else None,
+            )
+        except ValueError as exc:
+            raise click.ClickException(redact_sensitive(str(exc))) from exc
+
+        if not client:
+            if as_json:
+                click.echo(json.dumps({"schema": "wechat.core.outbound-setup.v1", **outbound_res}, ensure_ascii=False, indent=2))
+                return
+            click.secho(f"Saved outbound settings -> {outbound_res['config_path']}", fg="green")
+            click.echo(
+                f"  mode={outbound_res['mode']} allowlist={outbound_res['send_allowed_targets']} "
+                f"approval={outbound_res['send_approval_mode']}"
+            )
+            if outbound_mode == "ilink":
+                click.echo(
+                    "Next steps in `wechat-send-bridge`:\n"
+                    "  ILINK_TOKEN_FILE=~/.config/wechat-mcp/ilink-token.json python3 src/ilink.py qr-login --open\n"
+                    "  BRIDGE_TRANSPORT=ilink ILINK_TOKEN_FILE=~/.config/wechat-mcp/ilink-token.json python3 src/bridge.py\n"
+                    "  wechat-mcp send-queue bridge-status"
+                )
+            return
 
     if client:
         if do_write:
@@ -2171,6 +3042,8 @@ def setup_cmd(
                 )
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
+            if outbound_res is not None:
+                res["outbound"] = outbound_res
             if print_only:
                 snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
                 click.echo(snip["snippet"])
@@ -2181,10 +3054,14 @@ def setup_cmd(
             click.secho(f"Configured `{res['server_name']}` in {res['config_path']}", fg="green")
             if res.get("backup_path"):
                 click.echo(f"Backup saved: {res['backup_path']}")
+            if outbound_res is not None:
+                click.secho(f"Saved outbound settings -> {outbound_res['config_path']}", fg="green")
             click.echo("Restart your MCP client to load the server.")
             return
 
         snip = build_client_snippet(client, demo=demo, core_only=core_only, demo_dir=demo_dir)
+        if outbound_res is not None:
+            snip["outbound"] = outbound_res
         if print_only:
             click.echo(snip["snippet"])
             return
@@ -2198,13 +3075,15 @@ def setup_cmd(
         click.echo(snip["snippet"])
         return
 
-    report = run_doctor()
+    report = run_doctor(config_file=resolved_cfg)
     clients = detect_installed_clients()
     steps = build_onboarding_steps(report)
+    rec = recommend_onboarding_path(report)
     payload = {
         "schema": "wechat.core.setup.v1",
         "overall": report.get("overall", "warn"),
         "steps": steps,
+        "recommendation": rec,
         "clients": clients,
     }
     if as_json:
@@ -2212,6 +3091,9 @@ def setup_cmd(
         return
 
     click.echo(f"wechat-mcp setup — environment status: {str(payload['overall']).upper()}")
+    click.echo(
+        f"WeChat series: {rec['wechat_series']} | Key path: {rec['key_strategy']} | Outbound: {rec['outbound_strategy']}"
+    )
     click.echo("=" * 60)
     click.echo("Next Steps:")
     for step in steps:
@@ -2222,7 +3104,10 @@ def setup_cmd(
         mode = "auto-write (--write)" if item["writable"] else "snippet (--print)"
         click.echo(f"  - {item['client']:<15} [{mark:<9}] {mode}")
     click.echo("\nExamples:")
-    click.echo("  wechat-mcp setup --client claude-desktop --write")
+    click.echo("  wechat-mcp setup --interactive")
+    click.echo("  wechat-mcp setup --verify")
+    click.echo("  wechat-mcp setup --outbound --outbound-mode ilink")
+    click.echo("  wechat-mcp setup --client claude-desktop --core-only --write")
     click.echo("  wechat-mcp setup --client claude-desktop --demo --write")
     click.echo("  wechat-mcp setup --client codex --print")
 
