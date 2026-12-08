@@ -2941,11 +2941,28 @@ def setup_cmd(
             default=False,
         ):
             default_mode = "ilink" if rec["outbound_strategy"] == "ilink_bot" else "stage"
-            chosen_mode = click.prompt(
-                "Outbound mode",
-                type=click.Choice(["ilink", "stage", "send"]),
-                default=default_mode,
-            )
+            click.echo("    Outbound modes:")
+            click.echo("      - ilink : Official 1:1 iLink Bot via QR scan (does not touch desktop UI; recommended for WeChat 4.2+)")
+            click.echo("      - stage : Desktop wxsend draft-only mode (pastes reply into input box without pressing Send; 4.0/4.1 only)")
+            click.echo("      - send  : Desktop wxsend guarded auto-send (strictly gated by allowlist, quotas, and approval rules)")
+            while True:
+                chosen_mode = click.prompt(
+                    "Outbound mode",
+                    type=click.Choice(["ilink", "stage", "send"]),
+                    default=default_mode,
+                )
+                if chosen_mode in ("stage", "send") and rec["wechat_series"] in ("4.2+", "unknown"):
+                    click.echo(
+                        click.style(
+                            "    Warning: Desktop wxsend GUI automation on WeChat 4.2+ / unknown versions "
+                            "is blocked by NSWindowSharingNone and risks forced re-login / logout. "
+                            "Recommended: ilink.",
+                            fg="yellow",
+                        )
+                    )
+                    if not click.confirm("Continue with GUI wxsend mode anyway?", default=False):
+                        continue
+                break
             while True:
                 chosen_url = click.prompt("Bridge send API URL", default=outbound_url)
                 try:
@@ -2953,6 +2970,10 @@ def setup_cmd(
                     break
                 except ValueError as exc:
                     click.secho(f"Invalid URL: {redact_sensitive(str(exc))}", fg="red")
+            click.echo("    Approval modes:")
+            click.echo("      - non_allowlist : Allowlist auto-proceeds; other targets pause for human approval (Recommended)")
+            click.echo("      - all           : Every message waits for manual approval")
+            click.echo("      - off           : Allowlist only (non-allowlist rejected outright)")
             chosen_approval = click.prompt(
                 "Approval mode",
                 type=click.Choice(["non_allowlist", "all", "off"]),

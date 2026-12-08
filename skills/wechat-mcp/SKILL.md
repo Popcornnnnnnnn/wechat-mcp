@@ -6,7 +6,9 @@ description: Operate macOS WeChat 4.x local history, timelines, pre-meeting doss
 # wechat-mcp Agent Skill
 
 Local-first macOS WeChat (4.0 / 4.1 / 4.2) history intelligence, SQLCipher decryption, and MCP workflow guide.
-Install this skill via `npx skills add Popcornnnnnnnn/wechat-mcp`.
+Install this skill (plus `wechat-mcp-setup` for first-time interactive onboarding) via `npx skills add Popcornnnnnnnn/wechat-mcp`.
+
+> **First-time setup?** Use [wechat-mcp-setup](../wechat-mcp-setup/SKILL.md) to probe the host read-only and walk the user through key acquisition, client wiring, privacy hide-lists, and optional `iLink` / `wxsend` outbound options.
 
 > **Availability:** `doctor`, `demo`, `setup`, `info`, `keys` (including `--image-keys-only`, `--shadow-bootstrap`, `--passphrase-file` / `--passphrase-hex`, `--discover-external`, and `--import` / `--import-path`), `sync`, `timeline`, `import-zip`, `report` (`daily`, `favorites`, `portrait`, `style`), `export` (`obsidian`, `html`, `csv`, `jsonl`), `mcp` (`38` core `wechat_core_*` / `48` total tools including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, and `wechat_core_imported_search`), `api`, `serve`, `dossier`, `favorites`, `index`, `find`, `resolve`, `context`, `recall`, `excluded_*` / `WECHAT_EXCLUDED_*` privacy hide-lists, `imported_archive_path` (`WECHAT_IMPORTED_ARCHIVE_PATH`), `OPUS_RAW_V1` (`libopus`) voice decode, and `live_sqlcipher_enabled` (`WECHAT_LIVE_SQLCIPHER`) are **active now**.
 
