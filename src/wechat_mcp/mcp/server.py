@@ -2945,7 +2945,13 @@ def create_mcp_server(
             return out_res
         return safe(_impl)
 
-    @server.tool()
+    _image_tool_kwargs: dict[str, Any] = (
+        {"structured_output": False}
+        if "structured_output" in inspect.signature(server.tool).parameters
+        else {}
+    )
+
+    @server.tool(**_image_tool_kwargs)
     def wechat_core_image_derive(
         resource_id: str,
         session: str,
