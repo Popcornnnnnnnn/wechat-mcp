@@ -9,11 +9,11 @@ Supports two strictly separated modes:
    and an isolated FastAPI REST server on an ephemeral port (never colliding
    with a user's running :8300 instance).
 2. Read-only live host audit (`live-audit`):
-   Inspects the real macOS WeChat 4.x installation read-only (doctor, daemon
-   status, existing :8300 GET endpoints if active, MCP stdio with auto-sync
-   disabled, open-loops, triggers --dry-run, index search, and temp-dir media
-   checks) while scrubbing all wxids, names, chat text, tokens, and keys from
-   saved proof artifacts.
+   Inspects the real macOS WeChat 4.x installation read-only (doctor including
+   `media_decoders` readiness flags, daemon status, existing :8300 GET endpoints
+   if active, MCP stdio with auto-sync disabled, open-loops, triggers --dry-run,
+   and index search) while scrubbing all wxids, names, chat text, tokens, and
+   keys from saved proof artifacts.
 """
 from __future__ import annotations
 
@@ -53,6 +53,14 @@ TMP_ROOT = Path("/tmp").resolve()
 RUN_PREFIX = "verify-wechat-mcp-run-"
 EVIDENCE_ROOT = TMP_ROOT / "verify-wechat-mcp-evidence"
 _DEMO_ACCT_WXID = "wxid_test_self_de30"
+_SCRUBBED_SANDBOX_ENV_KEYS: Tuple[str, ...] = (
+    "WECHAT_MCP_CORE_ONLY",
+    "WECHAT_SEND_API",
+    "WECHAT_SEND_BLOCKED_TARGETS",
+    "WECHAT_EXCLUDED_CONTACTS",
+    "WECHAT_EXCLUDED_GROUPS",
+    "WECHAT_EXCLUDED_TAGS",
+)
 _WXID_RE = re.compile(r"\bwxid_[A-Za-z0-9_-]+\b", re.IGNORECASE)
 _CHATROOM_RE = re.compile(r"\b[0-9A-Za-z_.-]+@(?:im\.)?chatroom\b", re.IGNORECASE)
 _HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
@@ -64,6 +72,9 @@ def _find_python_and_cli() -> Tuple[str, str]:
     venv_cli = REPO_ROOT / ".venv" / "bin" / "wechat-mcp"
     if venv_py.is_file() and venv_cli.is_file():
         return str(venv_py), str(venv_cli)
+    sibling_cli = Path(sys.executable).parent / "wechat-mcp"
+    if sibling_cli.is_file():
+        return sys.executable, str(sibling_cli)
     cli = shutil.which("wechat-mcp")
     if not cli:
         raise RuntimeError("wechat-mcp CLI not found in .venv/bin or PATH")
@@ -94,6 +105,27 @@ def _evidence_dir_for(run_id: str) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run_id):
         raise ValueError(f"Invalid run_id: {run_id!r}")
     return EVIDENCE_ROOT / run_id
+
+
+def _sandbox_env(
+    run_dir: Path,
+    extra: Optional[Mapping[str, str]] = None,
+    *,
+    isolate_home: bool = False,
+) -> Dict[str, str]:
+    """Return a deterministic subprocess env for isolated sandbox verification calls."""
+    env = dict(os.environ)
+    for key in _SCRUBBED_SANDBOX_ENV_KEYS:
+        env.pop(key, None)
+    env["WECHAT_MCP_NO_UPDATE_CHECK"] = "1"
+    if isolate_home:
+        sandbox_home = run_dir / "home"
+        sandbox_home.mkdir(parents=True, exist_ok=True)
+        sandbox_home.chmod(0o700)
+        env["HOME"] = str(sandbox_home)
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, Any], mode: int = 0o600) -> None:
@@ -701,10 +733,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
     py_bin, cli_bin = _find_python_and_cli()
 
     # 1. Seed base demo sandbox using the real CLI (do not pre-create sandbox dir; demo refuses --reset without .demo-ready.json)
-    demo_env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-    }
+    demo_env = _sandbox_env(run_dir)
     demo_cmd = [cli_bin, "demo", "--dir", str(sandbox), "--json"]
     if (sandbox / ".demo-ready.json").is_file():
         demo_cmd.insert(-1, "--reset")
@@ -760,16 +789,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
     pids["webhook"] = p_wh.pid
 
     # 4. Start isolated wechat-mcp REST API server
-    api_env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_CONFIG_FILE": ext_meta["config_file"],
-        "WECHAT_RUNTIME_DIR": str(sandbox / "runtime"),
-        "WECHAT_DECRYPTED_DIR": str(sandbox / "decrypted"),
-        "WECHAT_EMBED_URL": f"http://127.0.0.1:{embed_port}",
-        "WECHAT_EMBED_MODEL": "verify-embed",
-        "WECHAT_EMBED_PROVIDER": "ollama",
-    }
+    api_env = _sandbox_env(
+        run_dir,
+        {
+            "WECHAT_CONFIG_FILE": ext_meta["config_file"],
+            "WECHAT_RUNTIME_DIR": str(sandbox / "runtime"),
+            "WECHAT_DECRYPTED_DIR": str(sandbox / "decrypted"),
+            "WECHAT_EMBED_URL": f"http://127.0.0.1:{embed_port}",
+            "WECHAT_EMBED_MODEL": "verify-embed",
+            "WECHAT_EMBED_PROVIDER": "ollama",
+        },
+    )
     api_log = open(logs_dir / "api.log", "w", encoding="utf-8")
     p_api = subprocess.Popen(
         [
@@ -897,7 +927,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ok = ok and unauth_code == 401 and auth_code == 200 and (stats_body.get("chats", 0) >= 3)
 
     # 4. Sandbox wechat-mcp doctor --json & HMAC check
-    doc_env = {**os.environ, "WECHAT_MCP_NO_UPDATE_CHECK": "1"}
+    doc_env = _sandbox_env(Path(state["run_dir"]), isolate_home=True)
     doc_proc = subprocess.run(
         [cli_bin, "doctor", "--config", state["config_file"], "--json"],
         capture_output=True,
@@ -936,7 +966,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # ---- Feature drivers (sandbox) ----
 
 def _drive_doctor(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    env = {**os.environ, "WECHAT_MCP_NO_UPDATE_CHECK": "1"}
+    env = _sandbox_env(Path(state["run_dir"]), isolate_home=True)
     p_json = subprocess.run(
         [cli_bin, "doctor", "--config", state["config_file"], "--json"],
         capture_output=True,
@@ -956,10 +986,15 @@ def _drive_doctor(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     keys_d = by_id.get("keys_file", {}).get("details", {})
     dec_d = by_id.get("decrypted_snapshots", {}).get("details", {})
     media_d = by_id.get("media_decoders", {}).get("details", {})
+    has_byok_sources = "external_byok_sources" in by_id
+    byok_chk = by_id.get("external_byok_sources", {})
+    passphrase_saved = keys_d.get("passphrase_saved")
     passed = (
         p_json.returncode == 0
         and p_strict.returncode == 0
         and doc.get("schema") == "wechat.core.doctor.v1"
+        and has_byok_sources
+        and passphrase_saved is False
         and keys_d.get("verified_db_count") == 3
         and keys_d.get("mismatched_dbs") == []
         and keys_d.get("permissions_ok") is True
@@ -973,10 +1008,15 @@ def _drive_doctor(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         "strict_exit": p_strict.returncode,
         "overall": doc.get("overall"),
         "counts": doc.get("counts"),
+        "external_byok_sources": {
+            "present": has_byok_sources,
+            "status": byok_chk.get("status"),
+        },
         "keys_hmac": {
             "checked": keys_d.get("checked_db_count"),
             "verified": keys_d.get("verified_db_count"),
             "mismatched": keys_d.get("mismatched_dbs"),
+            "passphrase_saved": passphrase_saved,
             "image_key_source": keys_d.get("image_key_source"),
         },
         "media_decoders": {
@@ -991,8 +1031,11 @@ def _drive_realtime_sync(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     sandbox = Path(state["sandbox_dir"])
     run_dir = Path(state["run_dir"])
     status_file = run_dir / "sync-watch.status"
+    sandbox_plist_dir = run_dir / "LaunchAgents"
+    sandbox_plist_dir.mkdir(parents=True, exist_ok=True)
+    sandbox_plist_dir.chmod(0o700)
     token = Path(state["token_file"]).read_text(encoding="utf-8").strip()
-    env = {**os.environ, "WECHAT_MCP_NO_UPDATE_CHECK": "1"}
+    env = _sandbox_env(run_dir)
 
     watch_log = run_dir / "logs" / "sync-watch.log"
     wf = open(watch_log, "w", encoding="utf-8")
@@ -1005,7 +1048,7 @@ def _drive_realtime_sync(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
             "--debounce-ms",
             "100",
             "--fallback-interval",
-            "1.0",
+            "10.0",
             "--status-file",
             str(status_file),
             "--config",
@@ -1018,6 +1061,7 @@ def _drive_realtime_sync(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     )
     marker_text = f"KQUEUE_LIVE_SYNC_MARKER_{state['run_id']}"
     synced_visible = False
+    initial_status = ""
     status_text = ""
     try:
         # Wait for initial cycle to write status file
@@ -1072,7 +1116,7 @@ def _drive_realtime_sync(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         marker_text in str(m.get("content", "")) for m in (msg_body.get("messages", []) if isinstance(msg_body, dict) else [])
     )
 
-    # Read-only daemon CLI verification (never installs a real LaunchAgent)
+    # Read-only daemon CLI verification against sandbox paths (never touches ~/Library/LaunchAgents)
     d_print = subprocess.run(
         [cli_bin, "daemon", "install", "--print-only", "--core-only"],
         capture_output=True,
@@ -1081,43 +1125,65 @@ def _drive_realtime_sync(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         check=False,
     )
     d_stat = subprocess.run(
-        [cli_bin, "daemon", "status", "--json"],
+        [
+            cli_bin,
+            "daemon",
+            "status",
+            "--status-file",
+            str(status_file),
+            "--plist-dir",
+            str(sandbox_plist_dir),
+            "--json",
+        ],
         capture_output=True,
         text=True,
         env=env,
         check=False,
     )
     d_stat_json = json.loads(d_stat.stdout) if d_stat.returncode == 0 and d_stat.stdout.strip() else {}
-    log_tail = watch_log.read_text(encoding="utf-8", errors="replace").splitlines()[-8:]
+    watch_log_text = watch_log.read_text(encoding="utf-8", errors="replace")
+    log_tail = watch_log_text.splitlines()[-8:]
+    kqueue_incremental_logged = "incremental:" in watch_log_text
+    initial_status_ok = "ok (CLI exit 0)" in initial_status
+    daemon_print_only_ok = (
+        d_print.returncode == 0
+        and "<plist" in d_print.stdout
+        and "sync" in d_print.stdout
+        and "--watch" in d_print.stdout
+    )
 
     passed = (
-        synced_visible
+        initial_status_ok
+        and synced_visible
+        and kqueue_incremental_logged
         and rest_has_marker
         and post_code == 200
         and msg_code == 200
         and "ok (CLI exit 0)" in status_text
-        and d_print.returncode == 0
-        and "<plist" in d_print.stdout
+        and daemon_print_only_ok
         and d_stat.returncode == 0
         and d_stat_json.get("schema") == "wechat.core.daemon-status.v1"
     )
     return {
         "feature": "realtime-sync",
         "passed": passed,
-        "initial_status_ok": "ok (CLI exit 0)" in initial_status,
+        "initial_status_ok": initial_status_ok,
         "incremental_cli_find_visible": synced_visible,
+        "kqueue_incremental_logged": kqueue_incremental_logged,
         "rest_post_sync_status": post_code,
         "rest_messages_visible": rest_has_marker,
         "status_file_excerpt": status_text.strip(),
         "watch_log_tail": log_tail,
-        "daemon_print_only_ok": d_print.returncode == 0 and "sync" in d_print.stdout and "--watch" in d_print.stdout,
+        "daemon_print_only_ok": daemon_print_only_ok,
         "daemon_status_schema": d_stat_json.get("schema"),
         "post_sync_log": post_body.get("log") if isinstance(post_body, dict) else None,
     }
 
 
-def _drive_rest_api(state: Dict[str, Any], _cli_bin: str) -> Dict[str, Any]:
+def _drive_rest_api(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     base = state["api_url"]
+    run_dir = Path(state["run_dir"])
+    sandbox = Path(state["sandbox_dir"])
     token = Path(state["token_file"]).read_text(encoding="utf-8").strip()
     checks: Dict[str, Any] = {}
 
@@ -1165,6 +1231,142 @@ def _drive_rest_api(state: Dict[str, Any], _cli_bin: str) -> Dict[str, Any]:
     code_ctx422, _ = _http_json(f"{base}/api/chats/wxid_alice/context", token=token)
     checks["context_missing_anchor"] = {"status": code_ctx422}
 
+    # Isolated privacy_scope exclusion + fail-closed HTTP 503 verification on an ephemeral copy
+    probe_dir = run_dir / "rest_privacy_probe"
+    if probe_dir.exists():
+        shutil.rmtree(probe_dir)
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_dir.chmod(0o700)
+    probe_dec = probe_dir / "decrypted"
+    probe_runtime = probe_dir / "runtime"
+    probe_runtime.mkdir(parents=True, exist_ok=True)
+    probe_runtime.chmod(0o700)
+    shutil.copytree(sandbox / "decrypted", probe_dec)
+
+    probe_cfg = json.loads(Path(state["config_file"]).read_text(encoding="utf-8"))
+    probe_cfg.update(
+        {
+            "decrypted_dir": str(probe_dec),
+            "runtime_dir": str(probe_runtime),
+            "recall_archive_path": str(probe_dec / "recall-archive.sqlite"),
+        }
+    )
+    probe_cfg_path = probe_dir / "config.json"
+    _write_json_atomic(probe_cfg_path, probe_cfg, mode=0o600)
+    probe_port = _pick_free_port()
+    probe_url = f"http://127.0.0.1:{probe_port}"
+    probe_env = _sandbox_env(
+        run_dir,
+        {
+            "WECHAT_CONFIG_FILE": str(probe_cfg_path),
+            "WECHAT_RUNTIME_DIR": str(probe_runtime),
+            "WECHAT_DECRYPTED_DIR": str(probe_dec),
+            "WECHAT_EXCLUDED_CONTACTS": "wxid_alice",
+        },
+    )
+    probe_log_path = run_dir / "logs" / "rest-privacy-probe.log"
+    probe_log = open(probe_log_path, "w", encoding="utf-8")
+    p_probe = subprocess.Popen(
+        [
+            cli_bin,
+            "api",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(probe_port),
+            "--config",
+            str(probe_cfg_path),
+        ],
+        stdout=probe_log,
+        stderr=subprocess.STDOUT,
+        env=probe_env,
+        start_new_session=True,
+    )
+    privacy_scope_excluded = False
+    privacy_fail_closed_503 = False
+    privacy_details: Dict[str, Any] = {}
+    fail_closed_details: Dict[str, Any] = {}
+    try:
+        probe_tok_path = probe_runtime / "api-token"
+        probe_tok = ""
+        deadline = time.monotonic() + 12.0
+        ready = False
+        while time.monotonic() < deadline:
+            if p_probe.poll() is not None:
+                break
+            if probe_tok_path.is_file():
+                probe_tok = probe_tok_path.read_text(encoding="utf-8").strip()
+                try:
+                    st_code, _ = _http_json(f"{probe_url}/api/stats", token=probe_tok, timeout=1.5)
+                    if st_code == 200:
+                        ready = True
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.1)
+
+        if ready:
+            # (a) Excluded contact hidden from dossier and /api/chats
+            dos_code, dos_body = _http_json(f"{probe_url}/api/dossier/Alice?days=90", token=probe_tok)
+            chats_code, chats_body = _http_json(f"{probe_url}/api/chats?limit=20", token=probe_tok)
+            chat_usernames = (
+                [c.get("username") for c in chats_body if isinstance(c, dict)]
+                if isinstance(chats_body, list)
+                else []
+            )
+            privacy_scope_excluded = (
+                dos_code == 200
+                and isinstance(dos_body, dict)
+                and dos_body.get("found") is False
+                and dos_body.get("excluded") is True
+                and chats_code == 200
+                and isinstance(chats_body, list)
+                and "wxid_bob" in chat_usernames
+                and "wxid_alice" not in chat_usernames
+            )
+            privacy_details = {
+                "passed": privacy_scope_excluded,
+                "dossier_status": dos_code,
+                "dossier_found": dos_body.get("found") if isinstance(dos_body, dict) else None,
+                "dossier_excluded": dos_body.get("excluded") if isinstance(dos_body, dict) else None,
+                "chats_status": chats_code,
+                "visible_chat_count": len(chat_usernames),
+                "alice_omitted": "wxid_alice" not in chat_usernames,
+            }
+
+            # (b) Symlinked contact.db triggers fail-closed PrivacyMetadataError -> HTTP 503
+            contact_db = probe_dec / "contact" / "contact.db"
+            dummy_target = probe_dir / "dummy-contact.db"
+            dummy_target.write_bytes(b"")
+            dummy_target.chmod(0o600)
+            if contact_db.exists() or contact_db.is_symlink():
+                contact_db.unlink()
+            contact_db.symlink_to(dummy_target)
+
+            fc_code, fc_body = _http_json(f"{probe_url}/api/chats?limit=20", token=probe_tok)
+            fc_detail = fc_body.get("detail") if isinstance(fc_body, dict) else None
+            privacy_fail_closed_503 = fc_code == 503 and "fail-closed" in str(fc_detail or "").lower()
+            fail_closed_details = {
+                "passed": privacy_fail_closed_503,
+                "status": fc_code,
+                "detail": fc_detail,
+            }
+        else:
+            privacy_details = {"passed": False, "reason": "Ephemeral privacy probe API failed to become ready"}
+            fail_closed_details = {"passed": False, "reason": "Ephemeral privacy probe API failed to become ready"}
+    finally:
+        if p_probe.poll() is None:
+            p_probe.terminate()
+            try:
+                p_probe.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p_probe.kill()
+        probe_log.close()
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+    checks["privacy_scope_excluded"] = privacy_details
+    checks["privacy_fail_closed_503"] = fail_closed_details
+
     passed = (
         all_200
         and code_ctx422 == 422
@@ -1173,17 +1375,26 @@ def _drive_rest_api(state: Dict[str, Any], _cli_bin: str) -> Dict[str, Any]:
         and checks["unread"].get("unread_session_count", 0) >= 1
         and (checks["open_loops"].get("summary") or {}).get("total", 0) >= 2
         and checks["recalls"].get("total", 0) >= 1
+        and privacy_scope_excluded
+        and privacy_fail_closed_503
     )
-    return {"feature": "rest-api", "passed": passed, "checks": checks}
+    return {
+        "feature": "rest-api",
+        "passed": passed,
+        "privacy_scope_excluded": privacy_scope_excluded,
+        "privacy_fail_closed_503": privacy_fail_closed_503,
+        "checks": checks,
+    }
 
 
 async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    base_env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_MCP_AUTO_SYNC": "0",
-        "WECHAT_CONFIG_FILE": state["config_file"],
-    }
+    base_env = _sandbox_env(
+        Path(state["run_dir"]),
+        {
+            "WECHAT_MCP_AUTO_SYNC": "0",
+            "WECHAT_CONFIG_FILE": state["config_file"],
+        },
+    )
 
     # 1. Default server (48 tools)
     async with _open_mcp_stdio(
@@ -1225,13 +1436,15 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
             )
         )
 
-        # Native resources
+        # Native resources (5 static + 3 templates = 8 total)
         r_health = await sess.read_resource("wechat-core://health")
         r_loops = await sess.read_resource("wechat-core://open-loops")
         r_loops7 = await sess.read_resource("wechat-core://open-loops/7")
         r_favs = await sess.read_resource("wechat-core://favorites")
+        r_favs_search = await sess.read_resource("wechat-core://favorites/search/deploy")
         r_dossier = await sess.read_resource("wechat-core://dossier/Alice")
         r_idx = await sess.read_resource("wechat-core://index/stats")
+        r_events = await sess.read_resource("wechat-core://events/robot_test%40chatroom")
 
         # Native prompts
         p_triage = await sess.get_prompt("open_loops_triage", {"days": "14"})
@@ -1260,11 +1473,21 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
             )
         )
 
+    health_policy_fields_ok = (
+        isinstance(health, dict)
+        and isinstance(health.get("blocked_targets"), list)
+        and isinstance(health.get("blocked_targets_count"), int)
+        and isinstance(health.get("privacy"), dict)
+        and isinstance(health.get("send_policy"), dict)
+    )
     passed = (
         len(full_tool_names) == 48
         and len(core_tool_names) == 38
         and all(t.startswith("wechat_core_") for t in core_tool_names)
+        and len(res_list.resources) == 5
+        and len(tmpl_list.resourceTemplates) == 3
         and health.get("schema") == "wechat.core.v1"
+        and health_policy_fields_ok
         and stats.get("chats", 0) >= 3
         and len(sessions.get("sessions", [])) >= 3
         and resolved.get("found") is True
@@ -1278,13 +1501,16 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
         and search_one.get("matches", 0) >= 1
         and search_all.get("matches", 0) >= 1
         and send_blocked.get("schema") == "wechat.core.error.v1"
+        and send_blocked.get("error_type") == "SendAdapterNotConfiguredError"
         and demo_send.get("error_type") == "DemoModeSendDisabled"
         and len(r_health.contents) >= 1
         and len(r_loops.contents) >= 1
         and len(r_loops7.contents) >= 1
         and len(r_favs.contents) >= 1
+        and len(r_favs_search.contents) >= 1
         and len(r_dossier.contents) >= 1
         and len(r_idx.contents) >= 1
+        and len(r_events.contents) >= 1
         and len(p_triage.messages) >= 1
         and len(p_brief.messages) >= 1
         and len(p_recall.messages) >= 1
@@ -1295,9 +1521,12 @@ async def _drive_mcp_tools_async(state: Dict[str, Any], cli_bin: str) -> Dict[st
         "passed": passed,
         "full_tool_count": len(full_tool_names),
         "core_only_tool_count": len(core_tool_names),
+        "static_resource_count": len(res_list.resources),
+        "resource_template_count": len(tmpl_list.resourceTemplates),
         "static_resources": [str(r.uri) for r in res_list.resources],
         "resource_templates": [str(r.uriTemplate) for r in tmpl_list.resourceTemplates],
         "prompts": [p.name for p in prompts_list.prompts],
+        "health_policy_fields_ok": health_policy_fields_ok,
         "stats": {"chats": stats.get("chats"), "messages": stats.get("messages")},
         "send_unconfigured_error_type": send_blocked.get("error_type"),
         "demo_send_error_type": demo_send.get("error_type"),
@@ -1309,15 +1538,16 @@ def _drive_mcp_tools(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
 
 
 async def _mcp_hybrid_search_call(state: Dict[str, Any], cli_bin: str, query: str) -> Dict[str, Any]:
-    env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_MCP_AUTO_SYNC": "0",
-        "WECHAT_CONFIG_FILE": state["config_file"],
-        "WECHAT_EMBED_URL": state["embed_url"],
-        "WECHAT_EMBED_MODEL": "verify-embed",
-        "WECHAT_EMBED_PROVIDER": "ollama",
-    }
+    env = _sandbox_env(
+        Path(state["run_dir"]),
+        {
+            "WECHAT_MCP_AUTO_SYNC": "0",
+            "WECHAT_CONFIG_FILE": state["config_file"],
+            "WECHAT_EMBED_URL": state["embed_url"],
+            "WECHAT_EMBED_MODEL": "verify-embed",
+            "WECHAT_EMBED_PROVIDER": "ollama",
+        },
+    )
     async with _open_mcp_stdio(
         cli_bin, ["mcp", "--transport", "stdio", "--core-only", "--config", state["config_file"]], env
     ) as sess:
@@ -1330,13 +1560,14 @@ async def _mcp_hybrid_search_call(state: Dict[str, Any], cli_bin: str, query: st
 
 
 def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_EMBED_URL": state["embed_url"],
-        "WECHAT_EMBED_MODEL": "verify-embed",
-        "WECHAT_EMBED_PROVIDER": "ollama",
-    }
+    env = _sandbox_env(
+        Path(state["run_dir"]),
+        {
+            "WECHAT_EMBED_URL": state["embed_url"],
+            "WECHAT_EMBED_MODEL": "verify-embed",
+            "WECHAT_EMBED_PROVIDER": "ollama",
+        },
+    )
     token = Path(state["token_file"]).read_text(encoding="utf-8").strip()
 
     # 1. Build FTS5 + file extraction + loopback float32 embeddings (pass global -c so wechat_base_dir is preserved)
@@ -1364,6 +1595,23 @@ def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         check=False,
     )
     idx_report = json.loads(p_idx.stdout) if p_idx.returncode == 0 else {"stderr": p_idx.stderr}
+
+    # 1b. Second incremental --chats run must be idempotent (0 newly indexed rows)
+    p_idx2 = subprocess.run(
+        [
+            cli_bin,
+            "-c",
+            state["config_file"],
+            "index",
+            "--chats",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    idx2_report = json.loads(p_idx2.stdout) if p_idx2.returncode == 0 else {"stderr": p_idx2.stderr}
 
     # 2. CLI find in lexical, hybrid (--semantic), and pure semantic modes
     #    Query "报销预算" shares concept vector with English "reimbursement / travel budget"
@@ -1429,6 +1677,8 @@ def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     mcp_res = asyncio.run(_mcp_hybrid_search_call(state, cli_bin, "报销预算"))
 
     stats = idx_report.get("stats", {})
+    chats_stats = idx_report.get("chats", {})
+    chats_idem_stats = idx2_report.get("chats", {})
     emb_stats = idx_report.get("embeddings", {})
     files_stats = idx_report.get("files", {})
     lex_hits = lex_j.get("index", [])
@@ -1440,6 +1690,9 @@ def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
 
     passed = (
         p_idx.returncode == 0
+        and chats_stats.get("indexed", 0) > 0
+        and p_idx2.returncode == 0
+        and chats_idem_stats.get("indexed") == 0
         and files_stats.get("indexed", 0) >= 2
         and emb_stats.get("embedded", 0) >= 2
         and len(lex_hits) >= 1
@@ -1464,6 +1717,8 @@ def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         "feature": "hybrid-search",
         "passed": passed,
         "index_stats": stats,
+        "chats_indexed": chats_stats,
+        "chats_idempotent_second_run": chats_idem_stats,
         "files_indexed": files_stats,
         "embeddings": emb_stats,
         "cli_lexical_hits": len(lex_hits),
@@ -1481,12 +1736,13 @@ def _drive_hybrid_search(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
 
 
 async def _mcp_open_loops_probe(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_MCP_AUTO_SYNC": "0",
-        "WECHAT_CONFIG_FILE": state["config_file"],
-    }
+    env = _sandbox_env(
+        Path(state["run_dir"]),
+        {
+            "WECHAT_MCP_AUTO_SYNC": "0",
+            "WECHAT_CONFIG_FILE": state["config_file"],
+        },
+    )
     async with _open_mcp_stdio(
         cli_bin, ["mcp", "--transport", "stdio", "--core-only", "--config", state["config_file"]], env
     ) as sess:
@@ -1501,7 +1757,7 @@ async def _mcp_open_loops_probe(state: Dict[str, Any], cli_bin: str) -> Dict[str
 
 
 def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    env = {**os.environ, "WECHAT_MCP_NO_UPDATE_CHECK": "1"}
+    env = _sandbox_env(Path(state["run_dir"]))
     token = Path(state["token_file"]).read_text(encoding="utf-8").strip()
 
     p_cli = subprocess.run(
@@ -1512,6 +1768,14 @@ def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         check=False,
     )
     cli_j = json.loads(p_cli.stdout) if p_cli.returncode == 0 else {}
+    p_no_groups = subprocess.run(
+        [cli_bin, "open-loops", "--days", "14", "--no-groups", "--config", state["config_file"], "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    no_groups_j = json.loads(p_no_groups.stdout) if p_no_groups.returncode == 0 else {}
     rest_code, rest_j = _http_json(f"{state['api_url']}/api/open-loops?days=14&limit=30", token=token)
     mcp_j = asyncio.run(_mcp_open_loops_probe(state, cli_bin))
 
@@ -1519,6 +1783,12 @@ def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     kinds = {it.get("kind") for it in items}
     texts = [str(it.get("text", "")) for it in items]
     closed_excluded = not any("合同草稿" in t for t in texts)
+    no_groups_items = no_groups_j.get("items", [])
+    no_groups_ok = (
+        p_no_groups.returncode == 0
+        and no_groups_j.get("schema") == "wechat.core.open-loops.v1"
+        and not any(it.get("kind") == "group_mention" for it in no_groups_items)
+    )
 
     passed = (
         p_cli.returncode == 0
@@ -1526,7 +1796,9 @@ def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         and "unanswered_question" in kinds
         and "group_mention" in kinds
         and "my_commitment" in kinds
+        and "their_commitment" in kinds
         and closed_excluded
+        and no_groups_ok
         and rest_code == 200
         and isinstance(rest_j, dict)
         and rest_j.get("summary") == cli_j.get("summary")
@@ -1540,6 +1812,7 @@ def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         "cli_summary": cli_j.get("summary"),
         "kinds_found": sorted(kinds),
         "closed_commitment_filtered": closed_excluded,
+        "no_groups_excludes_group_mentions": no_groups_ok,
         "rest_status": rest_code,
         "rest_matches_cli": isinstance(rest_j, dict) and rest_j.get("summary") == cli_j.get("summary"),
         "mcp_resource_len": len(mcp_j["resource_14_text"]),
@@ -1550,14 +1823,16 @@ def _drive_open_loops(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
 def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     run_dir = Path(state["run_dir"])
     sandbox = Path(state["sandbox_dir"])
-    env = {**os.environ, "WECHAT_MCP_NO_UPDATE_CHECK": "1"}
+    env = _sandbox_env(run_dir)
 
     archive_file = run_dir / "trigger-archive.jsonl"
     dry_state = run_dir / "dry-run-must-not-exist.json"
+    dry_state_dot_lock = dry_state.parent / f".{dry_state.name}.lock"
+    dry_state_lock = Path(f"{dry_state}.lock")
     webhook_log = Path(state["webhook_log"])
     wh_lines_before = len([ln for ln in webhook_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
 
-    # 1. Dry-run with backfill: must match, report dry_run, and NOT create state/archive or call webhook
+    # 1. Dry-run with backfill: must match, report dry_run, and NOT create state/lock/archive or call webhook
     dry_rules_path = run_dir / "triggers-dry.json"
     _write_json_atomic(
         dry_rules_path,
@@ -1596,7 +1871,10 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
     )
     dry_j = json.loads(p_dry.stdout) if p_dry.returncode == 0 else {}
     wh_lines_after_dry = len([ln for ln in webhook_log.read_text(encoding="utf-8").splitlines() if ln.strip()])
-    dry_side_effects_clean = (not dry_state.exists()) and (wh_lines_after_dry == wh_lines_before)
+    dry_lock_absent = (not dry_state_dot_lock.exists()) and (not dry_state_lock.exists())
+    dry_side_effects_clean = (
+        (not dry_state.exists()) and dry_lock_absent and (wh_lines_after_dry == wh_lines_before)
+    )
 
     # 2. SSRF guard: non-loopback webhook URL must fail validation
     bad_rules_path = run_dir / "triggers-bad-ssrf.json"
@@ -1721,6 +1999,28 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
                 proc.kill()
         tf.close()
 
+    # Validate JSONL integrity of O_APPEND archive_file and persistent 0600 cross-process lock sidecar
+    archive_jsonl_valid = False
+    archive_line_count = 0
+    if archive_file.is_file():
+        raw_lines = [ln for ln in archive_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        archive_line_count = len(raw_lines)
+        if raw_lines:
+            try:
+                parsed_records = [json.loads(ln) for ln in raw_lines]
+                archive_jsonl_valid = all(
+                    isinstance(rec, dict)
+                    and rec.get("rule") == "verify-archive"
+                    and rec.get("action") == "archive_file"
+                    and bool(rec.get("session"))
+                    for rec in parsed_records
+                )
+            except ValueError:
+                archive_jsonl_valid = False
+
+    trigger_lock_path = trigger_state_path.parent / f".{trigger_state_path.name}.lock"
+    state_lock_mode = oct(trigger_lock_path.stat().st_mode & 0o777) if trigger_lock_path.is_file() else None
+
     # Re-run triggers check on same state: dedupe/cooldown must prevent re-firing
     p_dedupe = subprocess.run(
         [
@@ -1752,6 +2052,8 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
         and cold_start_clean
         and archive_fired
         and archive_mode_octal == "0o600"
+        and archive_jsonl_valid
+        and state_lock_mode == "0o600"
         and webhook_fired
         and p_dedupe.returncode == 0
         and dedupe_j.get("fired") == 0
@@ -1763,6 +2065,7 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
             "exit": p_dry.returncode,
             "matched": dry_j.get("matched"),
             "fired": dry_j.get("fired"),
+            "lock_absent": dry_lock_absent,
             "side_effects_clean": dry_side_effects_clean,
         },
         "ssrf_rejected": p_ssrf.returncode != 0,
@@ -1770,6 +2073,9 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
             "cold_start_clean": cold_start_clean,
             "archive_fired": archive_fired,
             "archive_mode": archive_mode_octal,
+            "archive_jsonl_valid": archive_jsonl_valid,
+            "archive_line_count": archive_line_count,
+            "state_lock_mode": state_lock_mode,
             "webhook_fired": webhook_fired,
             "dedupe_refire_count": dedupe_j.get("fired"),
         },
@@ -1777,12 +2083,13 @@ def _drive_triggers(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
 
 
 async def _drive_media_extraction_async(state: Dict[str, Any], cli_bin: str) -> Dict[str, Any]:
-    env = {
-        **os.environ,
-        "WECHAT_MCP_NO_UPDATE_CHECK": "1",
-        "WECHAT_MCP_AUTO_SYNC": "0",
-        "WECHAT_CONFIG_FILE": state["config_file"],
-    }
+    env = _sandbox_env(
+        Path(state["run_dir"]),
+        {
+            "WECHAT_MCP_AUTO_SYNC": "0",
+            "WECHAT_CONFIG_FILE": state["config_file"],
+        },
+    )
     fx = state["fixtures"]
     img_sid = fx["sample_ids"]["image_server_id"]
     voice_sid = fx["sample_ids"]["voice_server_id"]
@@ -1864,7 +2171,14 @@ async def _drive_media_extraction_async(state: Dict[str, Any], cli_bin: str) -> 
     docx_exp_path = Path(docx_export.get("exported_path", "")) if docx_export.get("exported_path") else None
 
     png_magic_ok = bool(img_path and img_path.is_file() and img_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n")
-    wav_magic_ok = bool(wav_path and wav_path.is_file() and wav_path.read_bytes()[:4] == b"RIFF")
+    wav_bytes = wav_path.read_bytes() if wav_path and wav_path.is_file() else b""
+    wav_magic_ok = wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+    wav_sample_rate_ok = audio_res.get("sample_rate") == 16000
+    ocr_backend_ok = (
+        img_meta.get("ocr_backend") == "apple_vision"
+        if (sys.platform == "darwin" and img_meta.get("ocr_available") is True)
+        else True
+    )
     img_mode = oct(img_path.stat().st_mode & 0o777) if img_path and img_path.is_file() else None
     wav_mode = oct(wav_path.stat().st_mode & 0o777) if wav_path and wav_path.is_file() else None
     txt_mode = oct(txt_exp_path.stat().st_mode & 0o777) if txt_exp_path and txt_exp_path.is_file() else None
@@ -1880,7 +2194,9 @@ async def _drive_media_extraction_async(state: Dict[str, Any], cli_bin: str) -> 
         and img_inline.get("type") == "image"
         and img_inline.get("decoded_head_hex") == "89504e470d0a1a0a"
         and img_meta.get("ocr_available") is True
+        and ocr_backend_ok
         and wav_magic_ok
+        and wav_sample_rate_ok
         and wav_mode == "0o600"
         and txt_mode == "0o600"
         and docx_mode == "0o600"
@@ -1906,6 +2222,7 @@ async def _drive_media_extraction_async(state: Dict[str, Any], cli_bin: str) -> 
         "audio": {
             "codec": audio_res.get("codec"),
             "duration_ms": audio_res.get("duration_ms"),
+            "sample_rate": audio_res.get("sample_rate"),
             "wav_magic_ok": wav_magic_ok,
             "mode": wav_mode,
         },
@@ -2137,11 +2454,21 @@ def cmd_live_audit(args: argparse.Namespace) -> int:
             check=False,
         )
         tr_raw = json.loads(p_tr.stdout) if p_tr.returncode == 0 and p_tr.stdout.strip() else {}
+        tmp_lock_absent = (
+            not (tmp_state.parent / f".{tmp_state.name}.lock").exists()
+            and not Path(f"{tmp_state}.lock").exists()
+        )
         report["checks"]["live_triggers_dry_run"] = {
-            "passed": p_tr.returncode == 0 and tr_raw.get("schema") == "wechat.core.triggers.v1" and not tmp_state.exists(),
+            "passed": (
+                p_tr.returncode == 0
+                and tr_raw.get("schema") == "wechat.core.triggers.v1"
+                and not tmp_state.exists()
+                and tmp_lock_absent
+            ),
             "seeded": tr_raw.get("seeded"),
             "scanned_sessions": tr_raw.get("scanned_sessions"),
             "state_file_untouched": not tmp_state.exists(),
+            "lock_file_absent": tmp_lock_absent,
         }
 
     # 7. Read-only find --index-only --mode hybrid (structural check only)
