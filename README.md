@@ -36,13 +36,14 @@ flowchart LR
 - **Continuous incremental sync & key health auto-heal:** Foreground `kqueue` watcher (`sync --watch` with debounce and cross-process `flock`), built-in macOS LaunchAgent CLI (`daemon install|status|uninstall`), MCP pre-query auto-sync (`WECHAT_MCP_AUTO_SYNC`), fast per-DB Page 1 HMAC checks in `doctor`, and optional Keychain/`0600` `keys --save-passphrase` salt-rotation self-heal.
 - **Pure-Python decryption:** AES-256-CBC + PBKDF2-HMAC-SHA512 with zero native C dependencies; non-blocking 3-tier WAL snapshots.
 - **Multi-shard queries & media:** Cross-shard `ATTACH` / `TEMP VIEW` queries, `Name2Id` mapping, WCDB zstd/zlib decompression, SILK v3 & `OPUS_RAW_V1` → WAV audio, XOR/V1/V2 DAT → image, and bounded document/emoticon helpers.
-- **48 FastMCP tools (or 38 `--core-only`) + REST API:** 38 standardized `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, `wechat_core_imported_search`, and on-demand single-item Vision OCR / STT via `wechat_core_image_derive(ocr=True)` and `wechat_core_audio_derive(transcribe=True)`), optional `--core-only` / `WECHAT_MCP_CORE_ONLY=1` slim profile, 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300`.
+- **48 FastMCP tools (or 38 `--core-only`) + REST API:** 38 standardized `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, `wechat_core_imported_search`, bounded document text extraction via `wechat_core_media_export(extract_text=True)`, native MCP `ImageContent` via `wechat_core_image_derive(return_image=True)`, and on-demand Vision OCR / STT), optional `--core-only` / `WECHAT_MCP_CORE_ONLY=1` slim profile, 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300` (`/api/open-loops`, `/api/unread`, `/api/recalls`, `/api/index/search?mode=hybrid`) enforcing `PrivacyPolicy`.
+- **Open Loops, read-only watch triggers & hybrid semantic search:** Track unanswered DM questions, unaddressed group `@mentions`, and commitments with closure cues (`open-loops` CLI, `wechat-core://open-loops`, `open_loops_triage` prompt); evaluate read-only `notify` / loopback `webhook` / `archive_file` triggers during `sync --watch --triggers`; and combine SQLite FTS5 with pure-offline loopback Ollama/OpenAI embeddings (`index --files --embed` / `find --semantic` / `wechat_core_search_all(semantic=True)`).
 - **Zero-SIP ZIP import, HTML reports & private exports:** Import WeChat 4.1.13+ merge-forward ZIP transcripts (`import-zip` / `wechat_core_import_zip`), generate zero-dependency interactive HTML reports (`report daily|favorites|portrait|style` with `EvidenceValidator`), and export privately (`export obsidian|html|csv|jsonl` at `0600`/`0700`) with `PrivacyPolicy` + `--redact` enforcement.
 - **Cross-session timeline, privacy hide-lists & agent skill:** Unified chronological `timeline` CLI & `wechat_core_timeline` MCP tool, config/env `excluded_contacts` / `excluded_groups` / `excluded_tags` (`WECHAT_EXCLUDED_*`) enforced across reads, `--redact` PII/secret scrubbing, no-SIP `--shadow-bootstrap`, BYOK `--import` / `--discover-external`, and `npx skills add Popcornnnnnnnn/wechat-mcp`.
-- **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and incremental local FTS5 trigram indexing (`index --chats --images --voice` / `find`) using Apple Vision OCR and optional Whisper/custom STT.
-- **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `search_multimodal_recall`, and `group_digest` prompts alongside `include_index` on `wechat_core_search_all`.
+- **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and incremental local FTS5 trigram indexing (`index --chats --images --voice --files` / `find`) using Apple Vision OCR, PDFKit/OOXML text extraction, and optional Whisper/custom STT.
+- **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://open-loops`, `wechat-core://open-loops/{days}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `open_loops_triage`, `search_multimodal_recall`, and `group_digest` prompts.
 - **Anti-recall & link summaries:** Dual-signal (`sysmsg` + vanished-body diff) recall archive plus a 4-stage group-link editorial pipeline.
-- **Open-source send companion:** Guarded outbound sending (`send` / `send --stage` draft staging / `reply` / `send-queue` with `draft_only=True` support) pairs with [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) for UI-verified desktop delivery (`wxsend` on 4.0/4.1) and official 1:1 `iLink / ClawBot` transport (4.2+).
+- **Open-source send companion:** Guarded outbound sending (`send` / `send --stage` draft staging / `reply` / `send-queue` with `draft_only=True` support) pairs with [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge) (`v0.3.0+`) for UI-verified desktop delivery (`wxsend` on 4.0/4.1) and official 1:1 `iLink / ClawBot` mobile owner assistant (`/unread`, `/open-loops`, `/summary`, `/find`, `/dossier`, `/recalls` on 4.2+).
 
 ### Feature Compatibility & Caveats (macOS WeChat 4.0 / 4.1 / 4.2)
 
@@ -81,7 +82,7 @@ flowchart LR
    uv tool install popcornnn-wechat-mcp   # or: uvx popcornnn-wechat-mcp mcp --demo
    pip install popcornnn-wechat-mcp
    # or directly from the GitHub Release wheel:
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.5.1/popcornnn_wechat_mcp-0.5.1-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.6.0/popcornnn_wechat_mcp-0.6.0-py3-none-any.whl
    # or from source:
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # or: uv pip install -e ".[dev]"
@@ -118,9 +119,11 @@ wechat-mcp api                                           # REST API on http://12
 wechat-mcp recall --interval 2.0                         # real-time anti-recall watcher
 wechat-mcp dossier "Alice"                               # offline pre-meeting contact dossier
 wechat-mcp favorites -q "roadmap"                        # search parsed WeChat Favorites
-wechat-mcp index --chats --images                        # build FTS5 index (Chats, Favorites & Apple Vision OCR)
-wechat-mcp find "invoice"                                # unified search across chats, Favorites & index
+wechat-mcp index --chats --images --files --embed     # build FTS5 + loopback vector index (incl. PDF/Office docs)
+wechat-mcp find "reimbursement" --semantic               # offline hybrid RRF lexical + semantic search
 wechat-mcp find "budget" --kind chat --index-only        # filter FTS5 index to indexed chat history
+wechat-mcp open-loops --days 14                          # list unanswered DMs, @mentions & open commitments
+wechat-mcp triggers check --dry-run                      # preview read-only watch trigger rules without mutating state
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # REST (:8300) + FastMCP SSE (:8301)
 ```
 
