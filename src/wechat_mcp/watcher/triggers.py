@@ -310,6 +310,7 @@ class WatchTriggerEngine:
         if rule.action == "archive_file":
             assert rule.archive_path is not None
             arch = Path(rule.archive_path)
+            _reject_path_symlinks(arch, check_leaf=True)
             arch.parent.mkdir(parents=True, exist_ok=True)
             _reject_path_symlinks(arch, check_leaf=True)
             line = json.dumps(dict(event), ensure_ascii=False) + "\n"
@@ -413,11 +414,11 @@ class WatchTriggerEngine:
                 if msgs:
                     latest = msgs[-1]
                     cursors[uname] = [
-                        int(latest.get("create_time") or 0),
+                        int(latest.get("create_time") or now_ts),
                         int(latest.get("server_id") or 0),
                     ]
                 else:
-                    cursors[uname] = [int(chat.get("last_timestamp") or 0), 0]
+                    cursors[uname] = [int(chat.get("last_timestamp") or now_ts), 0]
 
             if not self.dry_run:
                 self._save_state(
@@ -453,6 +454,23 @@ class WatchTriggerEngine:
                 ("@chatroom", "@im.chatroom")
             )
             prev_pair = cursors.get(uname)
+            if initialized and prev_pair is None:
+                # Newly discovered session after initial seed: seed high-water cursor without alert storm
+                try:
+                    seed_resp = self.reader.get_messages(uname, limit=1, latest=True, compact=True)
+                except Exception:
+                    continue
+                seed_msgs = list(seed_resp.get("messages", []) if isinstance(seed_resp, Mapping) else [])
+                if seed_msgs:
+                    latest_m = seed_msgs[-1]
+                    cursors[uname] = [
+                        int(latest_m.get("create_time") or now_ts),
+                        int(latest_m.get("server_id") or 0),
+                    ]
+                else:
+                    cursors[uname] = [int(chat.get("last_timestamp") or now_ts), 0]
+                continue
+
             prev_tuple = (
                 (int(prev_pair[0]), int(prev_pair[1]))
                 if isinstance(prev_pair, list) and len(prev_pair) >= 2

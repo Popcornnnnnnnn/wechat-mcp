@@ -2139,8 +2139,12 @@ def create_mcp_server(
                         else []
                     )
                 else:
+                    idx_name_index = policy.build_name_meta_index(meta_map)
+
                     def _idx_visible(hit: Mapping[str, Any]) -> bool:
-                        if policy.is_index_hit_excluded(hit, meta_map):
+                        if policy.is_index_hit_excluded(
+                            hit, meta_map, _name_index=idx_name_index
+                        ):
                             return False
                         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
                         sess = str(hit.get("session") or meta.get("table") or "")

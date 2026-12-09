@@ -33,6 +33,7 @@ _AT_USERLIST_RE = re.compile(
     r"<atuserlist>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</atuserlist>",
     re.DOTALL | re.IGNORECASE,
 )
+_WXID_SUFFIX_RE = re.compile(r"^(wxid_.+)_[0-9a-f]{4}$", re.IGNORECASE)
 _CLOSURE_RE = re.compile(
     r"(?:已发|发你了|发过去了|已传|传你了|已发送|搞定|完成了|做好了|发出来了|收到了|好的收到|收到谢谢|"
     r"\bsent\b|\bdone\b|\bresolved\b|\bcompleted\b|\bfixed\b|\buploaded\b)",
@@ -57,6 +58,17 @@ def extract_at_userlist(source_xml: Any) -> List[str]:
     return [part.strip() for part in match.group(1).split(",") if part.strip()]
 
 
+def canonical_self_wxids(self_wxid: str) -> Tuple[str, ...]:
+    """Return exact self_wxid plus base wxid if WeChat 4.x appended a _4hex account suffix."""
+    clean = (self_wxid or "").strip()
+    if not clean:
+        return ()
+    m = _WXID_SUFFIX_RE.match(clean)
+    if m:
+        return (clean, m.group(1))
+    return (clean,)
+
+
 def message_mentions_self(
     msg: Mapping[str, Any],
     *,
@@ -64,10 +76,10 @@ def message_mentions_self(
     self_names: Sequence[str] = (),
 ) -> bool:
     """Return True if a message directly @mentions the owner via <atuserlist> or @name text."""
-    self_low = (self_wxid or "").strip().lower()
-    if self_low:
-        at_users = [u.lower() for u in extract_at_userlist(msg.get("source"))]
-        if self_low in at_users:
+    self_wxids_low = {w.lower() for w in canonical_self_wxids(self_wxid)}
+    if self_wxids_low:
+        at_users = {u.lower() for u in extract_at_userlist(msg.get("source"))}
+        if self_wxids_low & at_users:
             return True
 
     text = _coerce_text(msg.get("content"))
@@ -119,17 +131,19 @@ def resolve_self_names(
 ) -> Tuple[str, ...]:
     """Collect display/nick/remark names associated with self_wxid for @mention detection."""
     names: Set[str] = {str(n).strip() for n in explicit if str(n).strip()}
-    clean_wxid = (self_wxid or "").strip()
-    if clean_wxid and hasattr(reader, "list_contacts"):
-        try:
-            for row in reader.list_contacts(query=clean_wxid, limit=5) or ():
-                if str(row.get("username") or "").strip().lower() == clean_wxid.lower():
-                    for key in ("nick_name", "remark", "alias", "display_name"):
-                        val = str(row.get(key) or "").strip()
-                        if val:
-                            names.add(val)
-        except Exception:
-            pass
+    cands = canonical_self_wxids(self_wxid)
+    cand_low = {w.lower() for w in cands}
+    if cands and hasattr(reader, "list_contacts"):
+        for q_id in reversed(cands):
+            try:
+                for row in reader.list_contacts(query=q_id, limit=5) or ():
+                    if str(row.get("username") or "").strip().lower() in cand_low:
+                        for key in ("nick_name", "remark", "alias", "display_name"):
+                            val = str(row.get(key) or "").strip()
+                            if val:
+                                names.add(val)
+            except Exception:
+                pass
     return tuple(sorted(names))
 
 
@@ -145,6 +159,7 @@ class OpenLoopsTracker:
     ) -> None:
         self.reader = reader
         self.self_wxid = (self_wxid or getattr(reader, "wxid", "") or "").strip()
+        self._self_wxids_low = {w.lower() for w in canonical_self_wxids(self.self_wxid)}
         self.self_names = resolve_self_names(reader, self.self_wxid, self_names)
         self._self_names_cf = {n.casefold() for n in self.self_names}
 
@@ -153,17 +168,13 @@ class OpenLoopsTracker:
     ) -> bool:
         sender_wxid = _coerce_text(msg.get("sender_wxid")).strip()
         sender_name = _coerce_text(msg.get("sender")).strip()
-        if self.self_wxid:
-            if sender_wxid and sender_wxid.lower() == self.self_wxid.lower():
+        if self._self_wxids_low:
+            if sender_wxid and sender_wxid.lower() in self._self_wxids_low:
                 return True
             if sender_wxid and not is_group and sender_wxid.lower() == session_id.lower():
                 return False
         if sender_name and sender_name.casefold() in self._self_names_cf:
             return True
-        if not is_group and sender_wxid:
-            return sender_wxid.lower() != session_id.lower() and (
-                not self.self_wxid or sender_wxid.lower() == self.self_wxid.lower()
-            )
         return False
 
     def _collect_meta_map(self, chats: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:

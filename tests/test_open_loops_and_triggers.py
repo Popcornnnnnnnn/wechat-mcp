@@ -530,3 +530,150 @@ def test_cli_open_loops_triggers_check_and_sync_watch_wiring(
     )
     assert res_watch.exit_code == 0, res_watch.output
     assert called == [1]
+
+
+def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_dir, now = _seed_synthetic_workspace(tmp_path)
+    reader = HistoryReader(db_dir)
+    policy = PrivacyPolicy(excluded_contacts=("wxid_hidden",))
+    try:
+        # 1. WeChat 4.x _4hex container suffix matches DB base wxid
+        tracker = OpenLoopsTracker(reader, self_wxid="wxid_me_f1a6")
+        assert "Owner" in tracker.self_names
+        res = tracker.scan(days=14, limit=20, privacy_policy=policy)
+        assert res["summary"]["my_commitments"] == 1
+        assert res["summary"]["group_mentions"] == 1
+
+        # 2. Newly discovered session after initial trigger seed does NOT fire historical storm
+        rules = load_trigger_rules([{"name": "kw_urgent", "keywords": ["Urgent"], "action": "log"}])
+        state_p = tmp_path / "trig-new-sess.json"
+        engine = WatchTriggerEngine(
+            reader, rules, state_path=state_p, self_wxid="wxid_me_f1a6", privacy_policy=policy
+        )
+        assert engine.evaluate_once()["seeded"] is True
+
+        # Add a brand-new session containing old historical 'Urgent' message (not in initial seed)
+        with sqlite3.connect(db_dir / "session" / "session.db") as sdb:
+            sdb.execute(
+                "INSERT INTO SessionTable VALUES('wxid_late', 1, 1, 'Urgent old history', ?, 'wxid_late');",
+                (now - 7200,),
+            )
+            sdb.commit()
+        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+            mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(5, 'wxid_late', 0);")
+            tl = md5_table("wxid_late")
+            mdb.execute(
+                f'CREATE TABLE "{tl}"(local_id INT, server_id INT, local_type INT, sort_seq INT, '
+                "real_sender_id INT, create_time INT, status INT, source TEXT, message_content TEXT, "
+                "compress_content TEXT, WCDB_CT_message_content INT, WCDB_CT_source INT);"
+            )
+            mdb.execute(
+                f'INSERT INTO "{tl}" VALUES(1, 501, 1, 1, 5, ?, 3, "", "Urgent from 2 years ago", NULL, 0, 0);',
+                (now - 7200,),
+            )
+            mdb.commit()
+        reader.refresh()
+        r_new = engine.evaluate_once()
+        assert r_new["fired"] == 0
+
+        # New message in wxid_late AFTER it was seeded DOES fire
+        with sqlite3.connect(db_dir / "message" / "message_0.db") as mdb:
+            tl = md5_table("wxid_late")
+            mdb.execute(
+                f'INSERT INTO "{tl}" VALUES(2, 502, 1, 2, 5, ?, 3, "", "Urgent live follow-up", NULL, 0, 0);',
+                (now + 60,),
+            )
+            mdb.commit()
+        reader.refresh()
+        r_after = engine.evaluate_once()
+        assert r_after["fired"] == 1
+        assert r_after["events"][0]["session"] == "wxid_late"
+
+        # 3. REST /api/recalls filters by both chatroom and session alias
+        arch = RecallArchive(db_dir, reader=reader, create_if_missing=True)
+        arch._persist_recall(
+            {
+                "server_id": 9101,
+                "session": "room_alpha@chatroom",
+                "chatroom_id": "room_alpha@chatroom",
+                "sender": "Alice",
+                "content": "Alpha recalled",
+                "recalled_at": now - 20,
+                "source": "tip",
+                "sender_wxid": "wxid_alice",
+            }
+        )
+        arch._persist_recall(
+            {
+                "server_id": 9102,
+                "session": "room_beta@chatroom",
+                "chatroom_id": "room_beta@chatroom",
+                "sender": "Bob",
+                "content": "Beta recalled",
+                "recalled_at": now - 15,
+                "source": "tip",
+                "sender_wxid": "wxid_bob",
+            }
+        )
+
+        # Contact-only contact hidden by display name on /api/index/search
+        with sqlite3.connect(db_dir / "contact" / "contact.db") as cdb:
+            cdb.execute("INSERT INTO contact VALUES(6, 'wxid_contactonly', '', 'NoSessionHidden', 'NoSess');")
+            cdb.commit()
+        from wechat_mcp.db.multimodal_index import MultimodalIndex
+
+        idx = MultimodalIndex(db_dir)
+        idx._ensure_schema()
+        with sqlite3.connect(idx.index_path) as ic:
+            idx._upsert_entry(
+                ic,
+                doc_key="fav:hidden_conly",
+                source_kind="favorite",
+                session="",
+                source_id="c1",
+                title="Confidential contact note",
+                text="quarterly plan",
+                created_at=now,
+                backend="test",
+                metadata={"from_name": "NoSessionHidden"},
+            )
+            idx._upsert_entry(
+                ic,
+                doc_key="fav:visible",
+                source_kind="favorite",
+                session="wxid_alice",
+                source_id="c2",
+                title="Visible plan note",
+                text="quarterly plan",
+                created_at=now,
+                backend="test",
+                metadata={"from_name": "Alice"},
+            )
+            ic.commit()
+
+        monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_hidden,NoSessionHidden")
+        cfg = Config(
+            db_dir=tmp_path,
+            wechat_base_dir=tmp_path,
+            keys_file=tmp_path / "keys.json",
+            decrypted_dir=db_dir,
+            decoded_image_dir=tmp_path / "img",
+            runtime_dir=tmp_path / "rt",
+            wxid="wxid_me_f1a6",
+        )
+        app = create_api_app(config=cfg, reader=reader, api_token=TEST_API_TOKEN)
+        client = authenticated_api_client(app)
+
+        for qp in ("chatroom=room_alpha@chatroom", "session=room_alpha@chatroom"):
+            rr = client.get(f"/api/recalls?{qp}&limit=10").json()
+            assert rr["total"] == 1
+            assert rr["recalls"][0]["content"] == "Alpha recalled"
+
+        ir = client.get("/api/index/search?q=quarterly&limit=10").json()
+        titles = [r["title"] for r in ir["results"]]
+        assert "Visible plan note" in titles
+        assert "Confidential contact note" not in titles
+    finally:
+        reader.shards.close()
