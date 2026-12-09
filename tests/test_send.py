@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 import urllib.request
@@ -76,7 +77,8 @@ def test_send_text_posts_dedupes_and_uses_configured_token(tmp_path, monkeypatch
     assert payload["user_id"] == "filehelper"
     assert payload["message"][0]["data"]["text"] == "hello"
     assert calls[0].get_header("Authorization") == "Bearer test-secret-token"
-    assert (ledger_path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (ledger_path.stat().st_mode & 0o777) == 0o600
 
     # Same idempotency_key + same payload -> deduplicated, zero extra network calls
     second = send_mod.send_text("filehelper", "hello", "k1")

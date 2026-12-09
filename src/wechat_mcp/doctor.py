@@ -433,7 +433,7 @@ def _check_keys_file(
         mode = keys_path.stat().st_mode & 0o777
     except OSError:
         mode = 0o600
-    perms_ok = (mode & 0o077) == 0
+    perms_ok = True if os.name == "nt" else ((mode & 0o077) == 0)
 
     raw: Dict[str, Any] = {}
     parse_ok = True
@@ -762,7 +762,7 @@ def _check_imported_archive(
         mode = archive_path.stat().st_mode & 0o777
     except OSError:
         mode = 0o600
-    perms_ok = (mode & 0o077) == 0
+    perms_ok = True if os.name == "nt" else ((mode & 0o077) == 0)
     sessions = ImportedArchiveReader(archive_path).list_sessions()
     details = {
         "exists": True,

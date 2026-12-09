@@ -269,7 +269,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         cur = db.execute(
@@ -325,7 +325,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM contact;").fetchone()
@@ -339,7 +339,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM SessionTable;").fetchone()
@@ -448,7 +448,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -691,7 +691,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -1552,7 +1552,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row
@@ -1622,7 +1622,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row

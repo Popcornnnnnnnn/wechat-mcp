@@ -30,7 +30,12 @@ from wechat_mcp.db import media_crypto
 
 
 def _resolve_wechat_mcp_bin() -> str:
-    for name in ("wechat-mcp", "popcornnn-wechat-mcp"):
+    names = (
+        ("wechat-mcp.exe", "wechat-mcp", "popcornnn-wechat-mcp.exe", "popcornnn-wechat-mcp")
+        if sys.platform == "win32"
+        else ("wechat-mcp", "popcornnn-wechat-mcp")
+    )
+    for name in names:
         sibling = Path(sys.executable).parent / name
         if sibling.is_file() and os.access(sibling, os.X_OK):
             return str(sibling)
@@ -60,19 +65,40 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
     exe = _resolve_wechat_mcp_bin()
     home = tmp_path / "blank_home"
     home.mkdir(mode=0o700)
-    clean_env = {
-        "HOME": str(home),
-        "PATH": f"{Path(exe).parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        "LC_ALL": "en_US.UTF-8",
-        "LANG": "en_US.UTF-8",
-    }
+    if sys.platform == "win32":
+        appdata = tmp_path / "blank_appdata"
+        appdata.mkdir()
+        localappdata = tmp_path / "blank_localappdata"
+        localappdata.mkdir()
+        clean_env = {
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "HOMEDRIVE": home.drive,
+            "HOMEPATH": str(home)[len(home.drive):],
+            "APPDATA": str(appdata),
+            "LOCALAPPDATA": str(localappdata),
+            "PATH": f"{Path(exe).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+            "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            "PATHEXT": os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+            "PYTHONUTF8": "1",
+        }
+    else:
+        clean_env = {
+            "HOME": str(home),
+            "PATH": f"{Path(exe).parent}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LC_ALL": "en_US.UTF-8",
+            "LANG": "en_US.UTF-8",
+        }
     repo_src = (Path(__file__).resolve().parents[1] / "src").resolve()
     caller_pythonpath = os.environ.get("PYTHONPATH", "")
     if any(Path(p).resolve() == repo_src for p in caller_pythonpath.split(os.pathsep) if p):
         clean_env["PYTHONPATH"] = str(repo_src)
 
     # 1. Cold-start doctor must be strictly read-only (zero files created inside $HOME)
-    doc = subprocess.run([exe, "doctor", "--json"], env=clean_env, capture_output=True, text=True, timeout=20, check=True)
+    doc = subprocess.run([exe, "doctor", "--json"], env=clean_env, capture_output=True, text=True, encoding="utf-8", timeout=20, check=True)
     doc_payload = json.loads(doc.stdout)
     assert doc_payload["overall"] in ("warn", "info", "ok")
     assert list(home.iterdir()) == []
@@ -83,6 +109,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         env=clean_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=True,
     )
@@ -97,6 +124,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         env=clean_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=True,
     )
@@ -108,6 +136,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         env=clean_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=True,
     )
@@ -118,6 +147,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         env=clean_env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=15,
         check=True,
     )
@@ -132,6 +162,7 @@ def test_blank_home_cli_and_live_mcp_demo_stdio_roundtrip(tmp_path: Path):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         bufsize=1,
     )
     out_q: "queue.Queue[str]" = queue.Queue()

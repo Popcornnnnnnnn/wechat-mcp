@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import datetime
 import json
 import os
@@ -381,7 +382,8 @@ def test_cli_keys_discover_external_import_and_passphrase_hex(
     written = json.loads(keys_out.read_text(encoding="utf-8"))
     assert written["_existing"] == "keep"
     assert written["message/message_0.db"]["enc_key"] == k_msg.hex()
-    assert (keys_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (keys_out.stat().st_mode & 0o777) == 0o600
 
     # Invalid passphrase rejected without echoing input
     r_bad_pp = runner.invoke(
@@ -418,7 +420,8 @@ def test_cli_keys_discover_external_import_and_passphrase_hex(
     imp_data = json.loads(r_imp.output)
     assert imp_data["source_format"] == "wxkey"
     assert imp_data["imported_count"] == 2
-    assert (keys_imp.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (keys_imp.stat().st_mode & 0o777) == 0o600
     assert json.loads(keys_imp.read_text(encoding="utf-8"))["contact/contact.db"]["enc_key"] == k_cnt.hex()
 
     # --import-path auto with greenbubbles passphrase.txt
@@ -508,7 +511,8 @@ def test_cli_keys_shadow_bootstrap_mocked_subprocess(
     payload = json.loads(res.output)
     assert payload["passphrase_captured"] is True
     assert payload["verified_dbs"] == ["message/message_0.db"]
-    assert (keys_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (keys_out.stat().st_mode & 0o777) == 0o600
     assert json.loads(keys_out.read_text(encoding="utf-8"))["message/message_0.db"]["enc_key"] == k_msg.hex()
 
     # Error path must never leak hex secrets
@@ -1374,7 +1378,8 @@ def test_p1_p2_cli_keys_timeline_redaction_and_docs(
         ],
     )
     assert r_ppf.exit_code == 0, r_ppf.output
-    assert (pp_hex_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (pp_hex_file.stat().st_mode & 0o777) == 0o600
     assert json.loads(r_ppf.output)["verified_dbs"] == ["message/message_0.db"]
     assert passphrase.hex() not in r_ppf.output and k_msg.hex() not in r_ppf.output
 

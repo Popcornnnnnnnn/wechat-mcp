@@ -909,6 +909,7 @@ def test_f12_bound_02_corrupted_mcp_config_json(tmp_path: Path):
     assert backup_created is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM/SIGKILL semantics")
 def test_f12_bound_03_active_process_refuses_sigterm():
     """F12-B3: Process refusing SIGTERM escalates to SIGKILL after timeout."""
     script = """

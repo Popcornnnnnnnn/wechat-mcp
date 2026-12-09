@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 
 import pytest
 
@@ -138,7 +139,8 @@ def test_export_image_sanitizes_media_id_and_sets_private_mode(tmp_path, monkeyp
     assert result["status"] == "exported"
     exported = out_dir / "moment_42_m1.jpg"
     assert exported.is_file()
-    assert (exported.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (exported.stat().st_mode & 0o777) == 0o600
 
 
 def test_moments_posts_strip_seeds_and_tokens_and_skip_malformed_rows(tmp_path):

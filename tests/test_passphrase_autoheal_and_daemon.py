@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import os
 from pathlib import Path
 import plistlib
@@ -101,7 +102,8 @@ def test_private_file_passphrase_save_load_clear_and_symlink_rejection(
     store = passphrase_keys.save_saved_passphrase(pp, wxid="wxid_test_file", keys_file=keys_file)
     assert store == "file"
     pp_file = keys_file.parent / "passphrase.key"
-    assert (pp_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (pp_file.stat().st_mode & 0o777) == 0o600
     assert passphrase_keys.has_saved_passphrase(wxid="wxid_test_file", keys_file=keys_file) is True
     assert passphrase_keys.load_saved_passphrase(wxid="wxid_test_file", keys_file=keys_file) == pp
 
@@ -182,7 +184,8 @@ def test_sync_manager_auto_heals_rotated_salt_end_to_end(
     updated_keys = json.loads(keys_file.read_text(encoding="utf-8"))
     assert updated_keys["message/message_0.db"]["enc_key"] == key_v2.hex()
     assert updated_keys["message/message_0.db"]["source"] == "lldb"
-    assert (keys_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (keys_file.stat().st_mode & 0o777) == 0o600
 
     conn = sqlite3.connect(dec_dir / "message" / "message_0.db")
     try:
@@ -332,7 +335,8 @@ def test_daemon_install_status_uninstall_and_security_guards(
     assert inst["loaded"] is False
     plist_path = Path(inst["plist_path"])
     assert plist_path.is_file()
-    assert (plist_path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (plist_path.stat().st_mode & 0o777) == 0o600
 
     # 3. status parses launchctl output + aggregate status snapshot
     status_file.parent.mkdir(parents=True, exist_ok=True)
@@ -448,7 +452,8 @@ def test_review_regressions_guards_and_sudo_launchctl(
     bad_pp.write_text("not-a-valid-passphrase", encoding="utf-8")
     bad_pp.chmod(0o644)
     assert passphrase_keys.has_saved_passphrase(wxid="wxid_test_guard", keys_file=keys_out) is False
-    assert (bad_pp.stat().st_mode & 0o777) == 0o644
+    if sys.platform != "win32":
+        assert (bad_pp.stat().st_mode & 0o777) == 0o644
     bad_pp.unlink()
 
     # P2-2: clear_saved_passphrase validates symlink BEFORE attempting Keychain deletion

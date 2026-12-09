@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 from click.testing import CliRunner
@@ -79,7 +80,8 @@ def test_write_client_config_preserves_existing_servers_and_creates_backup(tmp_p
     assert merged["globalShortcut"] == "Option+Space"
     assert "other-tool" in merged["mcpServers"]
     assert merged["mcpServers"]["wechat-demo"]["args"] == ["mcp", "--transport", "stdio", "--demo"]
-    assert (cfg_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (cfg_file.stat().st_mode & 0o777) == 0o600
 
     # Refuses corrupt JSON without overwriting
     corrupt = tmp_path / "corrupt.json"
@@ -353,7 +355,8 @@ def test_write_outbound_config_cli_and_interactive_wizard(
     assert saved["send_require_allowlist"] is True
     assert saved["send_approval_mode"] == "non_allowlist"
     assert saved["send_allowed_targets"] == ["filehelper", "wxid_alice"]
-    assert (os.stat(cfg_file).st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (os.stat(cfg_file).st_mode & 0o777) == 0o600
     assert (cfg_file.parent / "config.json.bak").is_file()
 
     # P0 CWE-59 regression: refuse existing symlink, symlink parent, dangling symlink, binary & corrupt JSON

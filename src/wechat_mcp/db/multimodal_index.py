@@ -155,9 +155,12 @@ class VisionOCRBackend:
         return base / f"vision-ocr-{_VISION_SCRIPT_HASH}"
 
     def _ensure_compiled_binary(self) -> Optional[Path]:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None:
+            return None
         target = self._cache_binary_path()
         cache_dir = target.parent
-        uid = os.geteuid()
+        uid = geteuid()
 
         # Verify cache_dir without following symlinks; create privately if absent
         try:
@@ -627,7 +630,7 @@ class MultimodalIndex:
 
     def _connect_ro(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
-            f"file:{self.index_path.resolve().as_posix()}?mode=ro",
+            f"{self.index_path.resolve().as_uri()}?mode=ro",
             uri=True,
         )
         conn.row_factory = sqlite3.Row
@@ -1365,7 +1368,7 @@ class MultimodalIndex:
                     try:
                         with contextlib.closing(
                             sqlite3.connect(
-                                f"file:{Path(db_path).resolve().as_posix()}?mode=ro",
+                                f"{Path(db_path).resolve().as_uri()}?mode=ro",
                                 uri=True,
                             )
                         ) as meta_conn:

@@ -81,6 +81,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sudo/pwd/geteuid only")
 def test_invoking_user_owner_validation(monkeypatch):
     with patch("wechat_mcp.private_files.os.geteuid", return_value=0):
         for bad_uid in ("", "abc", "-1", "999999999999999999999999"):
@@ -108,6 +109,7 @@ def test_invoking_user_owner_validation(monkeypatch):
             assert private_files.invoking_user_owner() == (501, 20)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sudo/pwd/fchown only")
 def test_sudo_open_private_input_and_lldb_merge_user_owned_keys(tmp_path: Path, monkeypatch):
     keys_file = tmp_path / "keys.json"
     keys_file.write_text(json.dumps({"_image_aes_key": "0123456789abcdef"}), encoding="utf-8")
@@ -187,7 +189,8 @@ def test_private_files_rejects_symlinks_and_never_chmods_shared_dirs(tmp_path: P
     os.chmod(leaf, 0o755)
     with private_files.private_output(leaf / "item.txt", "w") as out:
         out.write("hello")
-    assert (leaf.stat().st_mode & 0o777) == 0o700
+    if sys.platform != "win32":
+        assert (leaf.stat().st_mode & 0o777) == 0o700
 
     # Never chmod shared dirs (mock Path.home() to a controlled shared dir)
     fake_home = tmp_path / "fake_home"
@@ -196,7 +199,8 @@ def test_private_files_rejects_symlinks_and_never_chmods_shared_dirs(tmp_path: P
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     with private_files.private_output(fake_home / "top_level_note.txt", "w") as out:
         out.write("note")
-    assert (fake_home.stat().st_mode & 0o777) == 0o755
+    if sys.platform != "win32":
+        assert (fake_home.stat().st_mode & 0o777) == 0o755
 
 
 def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
@@ -207,7 +211,8 @@ def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
     # Extra bits (exec/group/other) masked to 0o600
     with private_files.open_private_input(target, require_owner=True) as fh:
         assert fh.read() == "data"
-    assert (target.stat().st_mode & 0o7777) == 0o600
+    if sys.platform != "win32":
+        assert (target.stat().st_mode & 0o7777) == 0o600
 
     # fd closed cleanly if os.fdopen raises
     closed_fds = []
@@ -227,13 +232,14 @@ def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
     assert len(closed_fds) == 1
 
     # restrict_existing_database enforces require_owner=True without leaking path
-    db_file = tmp_path / "db.sqlite"
-    db_file.write_bytes(b"")
-    fake_stat = MagicMock(st_mode=0o100600, st_uid=os.geteuid() + 1)
-    with patch("wechat_mcp.private_files.os.fstat", return_value=fake_stat):
-        with pytest.raises(PermissionError) as exc:
-            private_files.restrict_existing_database(db_file)
-    assert str(tmp_path) not in str(exc.value)
+    if sys.platform != "win32":
+        db_file = tmp_path / "db.sqlite"
+        db_file.write_bytes(b"")
+        fake_stat = MagicMock(st_mode=0o100600, st_uid=os.geteuid() + 1)
+        with patch("wechat_mcp.private_files.os.fstat", return_value=fake_stat):
+            with pytest.raises(PermissionError) as exc:
+                private_files.restrict_existing_database(db_file)
+        assert str(tmp_path) not in str(exc.value)
 
     # private_output rejects unsupported modes
     with pytest.raises(ValueError, match="Unsupported private output mode"):
@@ -335,7 +341,8 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
         # Verify LLDB python script was written inside work_dir, not TMPDIR
         scripts = list(staged.parent.glob("*.py"))
         assert len(scripts) == 1
-        assert (scripts[0].stat().st_mode & 0o777) == 0o600
+        if sys.platform != "win32":
+            assert (scripts[0].stat().st_mode & 0o777) == 0o600
         return MagicMock(returncode=0)
 
     with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=fake_run):

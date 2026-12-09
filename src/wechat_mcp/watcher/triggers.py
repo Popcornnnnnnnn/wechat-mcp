@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.request
@@ -314,7 +315,11 @@ class WatchTriggerEngine:
             arch.parent.mkdir(parents=True, exist_ok=True)
             _reject_path_symlinks(arch, check_leaf=True)
             line = json.dumps(dict(event), ensure_ascii=False) + "\n"
-            fd = os.open(arch, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            fd = os.open(
+                arch,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(line)
             return "archived"
@@ -346,6 +351,8 @@ class WatchTriggerEngine:
                     timeout=5,
                 )
                 return "notified_terminal_notifier"
+            if sys.platform != "darwin":
+                return "notify_unsupported"
             script = (
                 "on run argv\n"
                 "  display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\n"

@@ -346,7 +346,8 @@ async def test_stdio_reads_synced_messages_without_rest_token(
     )
     sync = SyncManager(config).sync_all()
     assert sync.synced == sync.total > 0
-    assert keys.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert keys.stat().st_mode & 0o777 == 0o600
 
     params = StdioServerParameters(
         command=sys.executable,
@@ -382,7 +383,8 @@ async def test_stdio_reads_synced_messages_without_rest_token(
             await call("wechat_core_recalls", {"session": "wxid_alice111111", "refresh": True})
 
     assert not (runtime / "api-token").exists()
-    assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert (decrypted / "recall-archive.sqlite").stat().st_mode & 0o777 == 0o600
 
 
 def test_core_only_registers_38_tools(test_reader: HistoryReader):

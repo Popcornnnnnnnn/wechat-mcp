@@ -149,7 +149,8 @@ def test_decode_silk_to_wav_real_roundtrip_and_unavailable_error(tmp_path: Path,
     res = media_crypto.decode_silk_to_wav(silk_bytes, wav_out, sample_rate=16000)
     assert Path(res["wav_path"]) == wav_out
     assert wav_out.is_file()
-    assert (wav_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (wav_out.stat().st_mode & 0o777) == 0o600
     assert res["sample_rate"] == 16000
     assert res["duration_ms"] >= 150
     with wave.open(str(wav_out), "rb") as w:
@@ -326,7 +327,8 @@ def test_media_manager_end_to_end(tmp_path: Path):
     assert exp_path.is_file()
     assert exp_path.suffix == ".pdf"
     assert exp_path.read_bytes() == pdf_bytes
-    assert (exp_path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (exp_path.stat().st_mode & 0o777) == 0o600
     assert exported["sha256"] == hashlib.sha256(pdf_bytes).hexdigest()
 
     # 4. derive_image (decodes V2 DAT -> PNG, leaves source DAT untouched)
@@ -337,14 +339,16 @@ def test_media_manager_end_to_end(tmp_path: Path):
     assert derived_img["height"] == 384
     assert derived_img["source_container"] == "dat_v2"
     assert img_out.read_bytes() == png_plain
-    assert (img_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (img_out.stat().st_mode & 0o777) == 0o600
     assert dat_path.read_bytes() == v2_bytes  # untouched
 
     # 5. derive_audio (decodes SILK -> WAV, 0600 perms)
     derived_wav = mgr.derive_audio("default", session, "2002")
     wav_out = Path(derived_wav["wav_path"])
     assert wav_out.is_file()
-    assert (wav_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (wav_out.stat().st_mode & 0o777) == 0o600
     assert derived_wav["sample_rate"] == 16000
     assert derived_wav["duration_ms"] >= 150
 

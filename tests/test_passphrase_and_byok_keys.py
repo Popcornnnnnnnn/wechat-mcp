@@ -401,7 +401,8 @@ def test_import_external_keys_all_formats_and_protections(
         "verified_dbs": ["contact/contact.db", "session/session.db"],
         "skipped_count": 2,
     }
-    assert out_wxkey.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert out_wxkey.stat().st_mode & 0o777 == 0o600
     assert json.loads(out_wxkey.read_text(encoding="utf-8")) == {
         "contact/contact.db": {"enc_key": expected_keys["contact/contact.db"].hex()},
         "session/session.db": {"enc_key": expected_keys["session/session.db"].hex()},
@@ -445,7 +446,8 @@ def test_import_external_keys_all_formats_and_protections(
         "verified_dbs": sorted(expected_keys.keys()),
         "skipped_count": 0,
     }
-    assert out_wcdb.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert out_wcdb.stat().st_mode & 0o777 == 0o600
 
     # 4. greenbubbles (passphrase.txt -> offline PBKDF2 derivation)
     gb_src = tmp_path / "passphrase.txt"
@@ -459,7 +461,8 @@ def test_import_external_keys_all_formats_and_protections(
         "verified_dbs": sorted(expected_keys.keys()),
         "skipped_count": 0,
     }
-    assert out_gb.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert out_gb.stat().st_mode & 0o777 == 0o600
 
     # 5. Native keys.json format directly (preserves existing _image_aes_key on merge)
     native_src = tmp_path / "keys.json"
@@ -585,7 +588,8 @@ def test_shadow_prepare_home_skips_heavy_dirs_and_symlinks(
 
     prepared = bootstrap.prepare_shadow_home(account_dir, shadow_home)
     assert prepared == shadow_home
-    assert shadow_home.stat().st_mode & 0o777 == 0o700
+    if sys.platform != "win32":
+        assert shadow_home.stat().st_mode & 0o777 == 0o700
 
     cloned_account = (
         shadow_home
@@ -952,7 +956,8 @@ def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
     assert passphrase.hex() not in json.dumps(result)
 
     saved = json.loads(output_keys.read_text(encoding="utf-8"))
-    assert output_keys.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert output_keys.stat().st_mode & 0o777 == 0o600
     assert saved == {rel: {"enc_key": k.hex()} for rel, k in expected_keys.items()}
 
     assert "--batch" in captured_cmds[0]
@@ -1028,7 +1033,8 @@ def test_shadow_capture_derives_missing_shards_and_cleans_up_in_finally(
         "verified_dbs": ["contact/contact.db"],
         "skipped_count": 3,
     }
-    assert per_db_out.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert per_db_out.stat().st_mode & 0o777 == 0o600
 
     # Even when LLDB raises, shadow_home must be cleaned up unconditionally in finally
     with (
@@ -1211,7 +1217,8 @@ def test_lldb_mode_and_pbkdf_register_extractors(synthetic_passphrase_storage):
     assert set(written_staged.keys()) == set(expected_keys.keys())
     for rel, key_b in expected_keys.items():
         assert written_staged[rel]["enc_key"] == key_b.hex()
-    assert staged_multi.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert staged_multi.stat().st_mode & 0o777 == 0o600
 
 
 def test_lldb_attach_failure_logs_redacted_diagnostic(tmp_path: Path, synthetic_passphrase_storage, caplog):

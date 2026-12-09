@@ -111,7 +111,12 @@ def _clonefile_apfs(src: Path, dst: Path) -> bool:
         return _CLONEFILE_FN(os.fsencode(src), os.fsencode(dst), 0) == 0
     except OSError:
         return False
-_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_NOFOLLOW_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
 _SQLCIPHER_LIB_PATHS = (
     "/opt/homebrew/lib/libsqlcipher.dylib",
     "/usr/local/lib/libsqlcipher.dylib",

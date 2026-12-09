@@ -91,7 +91,7 @@ class RecallArchive:
         if not self.archive_path.is_file():
             return
         try:
-            uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+            uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
                 cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
                 self._archived_server_ids = {r[0] for r in cur.fetchall()}
@@ -546,7 +546,7 @@ class RecallArchive:
         eff_limit = max(1, min(_safe_int(limit, 50), 1000))
         eff_offset = max(0, _safe_int(offset, 0))
         eff_since = _safe_int(since, 0) if since is not None else None
-        uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+        uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
             sql = (
                 "SELECT server_id, session, sender, content, recalled_at, source, "
@@ -604,7 +604,7 @@ class RecallArchive:
                 "indexed_messages": indexed_count,
                 "signals": {"tip": 0, "diff": 0},
             }
-        uri = f"file:{self.archive_path.as_posix()}?mode=ro"
+        uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
         with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
             try:
                 total = db.execute("SELECT COUNT(*) FROM recalls").fetchone()[0]

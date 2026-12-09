@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import os
 from pathlib import Path
 import sqlite3
@@ -711,7 +712,8 @@ def test_is_stale_ns_and_float_fallback_and_status_file_hardening(tmp_path: Path
 
     real_status = tmp_path / "sub" / "sync.status"
     write_sync_status_file(real_status, SyncSummary(total=2, synced=1, up_to_date=1), cli_exit=0)
-    assert (real_status.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (real_status.stat().st_mode & 0o777) == 0o600
     payload = real_status.read_text(encoding="utf-8")
     assert str(tmp_path) not in payload
     assert "wxid_" not in payload

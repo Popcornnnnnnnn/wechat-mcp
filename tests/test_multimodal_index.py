@@ -64,7 +64,8 @@ def test_multimodal_index_favorites_and_cjk_short_queries(tmp_path: Path):
     res = idx.index_favorites(fav_reader)
     assert res["status"] == "ok"
     assert res["indexed"] == 1
-    assert (tmp_path / INDEX_FILENAME).stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert (tmp_path / INDEX_FILENAME).stat().st_mode & 0o777 == 0o600
 
     # >= 3 chars uses FTS5 trigram
     hit_long = idx.search("报销发")

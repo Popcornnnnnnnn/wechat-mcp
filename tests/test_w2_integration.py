@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import csv
 import ctypes
 import hashlib
@@ -356,7 +357,8 @@ def test_opus_audio_wiring_and_db_exports(
     assert derived["sample_rate"] == 16000
     assert derived["duration_ms"] == 40
     assert wav_out.is_file()
-    assert stat.S_IMODE(wav_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(wav_out.stat().st_mode) == 0o600
     with wave.open(str(wav_out), "rb") as w:
         assert w.getframerate() == 16000
         assert w.getnframes() == 640
@@ -404,7 +406,8 @@ def test_cli_import_zip_report_and_export_end_to_end(
     default_db = (runtime_dir / "imported" / "imported.sqlite").resolve()
     assert Path(imp_res["archive_db_path"]) == default_db
     assert default_db.is_file()
-    assert stat.S_IMODE(default_db.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(default_db.stat().st_mode) == 0o600
 
     bad_zip = tmp_path / "corrupt.zip"
     bad_zip.write_bytes(b"not-a-zip")
@@ -455,7 +458,8 @@ def test_cli_import_zip_report_and_export_end_to_end(
     assert r_daily.exit_code == 0, r_daily.output
     daily_json = json.loads(r_daily.output)
     assert daily_json["meta"]["evidence_validation"]["valid"] is True
-    assert stat.S_IMODE(daily_html_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(daily_html_out.stat().st_mode) == 0o600
     daily_html = daily_html_out.read_text(encoding="utf-8")
     assert "TOPSECRET_BOB_PRIVATE_NOTE" not in daily_html
     assert "TOPSECRET_OPS_CHANNEL" not in daily_html
@@ -546,8 +550,10 @@ def test_cli_import_zip_report_and_export_end_to_end(
     obs_res = json.loads(r_obs.output)
     obs_file = Path(obs_res["path"])
     assert obs_file.is_file()
-    assert stat.S_IMODE(vault_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(obs_file.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(vault_dir.stat().st_mode) == 0o700
+    if sys.platform != "win32":
+        assert stat.S_IMODE(obs_file.stat().st_mode) == 0o600
     assert "13812345678" not in obs_file.read_text(encoding="utf-8")
 
     html_out = tmp_path / "alice.html"
@@ -556,7 +562,8 @@ def test_cli_import_zip_report_and_export_end_to_end(
         ["export", "html", "--config", str(cfg_file), "--session", "wxid_alice", "--redact", "-o", str(html_out)],
     )
     assert r_html.exit_code == 0, r_html.output
-    assert stat.S_IMODE(html_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(html_out.stat().st_mode) == 0o600
     assert "alice@example.com" not in html_out.read_text(encoding="utf-8")
 
     csv_out = tmp_path / "all.csv"
@@ -565,7 +572,8 @@ def test_cli_import_zip_report_and_export_end_to_end(
         ["export", "csv", "--config", str(cfg_file), "--redact", "-o", str(csv_out)],
     )
     assert r_csv.exit_code == 0, r_csv.output
-    assert stat.S_IMODE(csv_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(csv_out.stat().st_mode) == 0o600
     csv_text = csv_out.read_text(encoding="utf-8")
     assert "TOPSECRET_BOB_PRIVATE_NOTE" not in csv_text
     assert "TOPSECRET_OPS_CHANNEL" not in csv_text
@@ -582,7 +590,8 @@ def test_cli_import_zip_report_and_export_end_to_end(
         ["export", "jsonl", "--config", str(cfg_file), "--redact", "-o", str(jsonl_out)],
     )
     assert r_jsonl.exit_code == 0, r_jsonl.output
-    assert stat.S_IMODE(jsonl_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(jsonl_out.stat().st_mode) == 0o600
     jsonl_lines = [json.loads(line) for line in jsonl_out.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert all(line["session"] not in ("wxid_bob", "hidden_ops@chatroom") for line in jsonl_lines)
 
@@ -702,11 +711,12 @@ def test_mcp_zip_import_and_imported_search_privacy_and_doctor(
     assert imp_chk_ok["status"] == "ok"
     assert imp_chk_ok["details"]["permissions_ok"] is True
 
-    archive_target.chmod(0o644)
-    doc_warn = run_doctor(db_dir=str(dec_dir), wechat_app_path=tmp_path / "NoApp.app")
-    imp_chk_warn = {c["id"]: c for c in doc_warn["checks"]}["imported_archive"]
-    assert imp_chk_warn["status"] == "warn"
-    assert imp_chk_warn["details"]["permissions_ok"] is False
+    if sys.platform != "win32":
+        archive_target.chmod(0o644)
+        doc_warn = run_doctor(db_dir=str(dec_dir), wechat_app_path=tmp_path / "NoApp.app")
+        imp_chk_warn = {c["id"]: c for c in doc_warn["checks"]}["imported_archive"]
+        assert imp_chk_warn["status"] == "warn"
+        assert imp_chk_warn["details"]["permissions_ok"] is False
 
     reader.shards.close()
 

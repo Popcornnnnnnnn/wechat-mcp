@@ -20,11 +20,17 @@ from contextlib import contextmanager
 import errno
 import os
 from pathlib import Path
-import pwd
+import shutil
 import stat
+import sys
 import tempfile
 import time
 from typing import Iterator
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover
+    pwd = None  # type: ignore[assignment]
 
 try:
     import fcntl
@@ -34,7 +40,8 @@ except ImportError:  # pragma: no cover
 
 def invoking_user_owner() -> tuple[int, int] | None:
     """Keep freshly extracted keys usable by the user who invoked sudo."""
-    if os.geteuid() != 0:
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None or pwd is None or geteuid() != 0:
         return None
     sudo_uid = os.environ.get("SUDO_UID")
     if not sudo_uid:
@@ -64,6 +71,8 @@ def invoking_user_owner() -> tuple[int, int] | None:
 
 
 def _is_system_root_symlink(seg: Path, st: os.stat_result) -> bool:
+    if sys.platform == "win32":
+        return False
     return (
         len(seg.parts) == 2
         and seg in (Path("/tmp"), Path("/var"), Path("/etc"))
@@ -72,18 +81,30 @@ def _is_system_root_symlink(seg: Path, st: os.stat_result) -> bool:
 
 
 def _shared_system_dirs() -> set[Path]:
-    dirs = {
-        Path("/"),
-        Path("/tmp"),
-        Path("/private"),
-        Path("/private/tmp"),
-        Path("/var"),
-        Path("/private/var"),
-        Path("/var/tmp"),
-        Path("/private/var/tmp"),
-        Path("/Users"),
-        Path("/home"),
-    }
+    dirs: set[Path] = set()
+    if sys.platform != "win32":
+        dirs.update({
+            Path("/"),
+            Path("/tmp"),
+            Path("/private"),
+            Path("/private/tmp"),
+            Path("/var"),
+            Path("/private/var"),
+            Path("/var/tmp"),
+            Path("/private/var/tmp"),
+            Path("/Users"),
+            Path("/home"),
+        })
+    else:
+        for env_var in ("APPDATA", "LOCALAPPDATA", "SystemRoot", "ProgramData"):
+            val = os.environ.get(env_var)
+            if val:
+                p = Path(val)
+                dirs.add(p)
+                try:
+                    dirs.add(p.resolve())
+                except OSError:
+                    pass
     try:
         tmp_root = Path(tempfile.gettempdir())
         dirs.add(tmp_root)
@@ -101,6 +122,12 @@ def _shared_system_dirs() -> set[Path]:
             home / "Library",
             home / "Documents",
         })
+        if sys.platform == "win32":
+            dirs.update({
+                home / "AppData",
+                home / "AppData" / "Local",
+                home / "AppData" / "Roaming",
+            })
     except (OSError, RuntimeError):
         pass
     return dirs
@@ -134,7 +161,12 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
     abs_dir = _reject_path_symlinks(path, check_leaf=True)
     parts = abs_dir.parts
     curr = Path(parts[0])
-    euid = os.geteuid()
+    geteuid = getattr(os, "geteuid", None)
+    fchown = getattr(os, "fchown", None)
+    fchmod = getattr(os, "fchmod", None)
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    euid = geteuid() if geteuid is not None else None
 
     for part in parts[1:]:
         if part in ("", "."):
@@ -152,11 +184,17 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
                 if not stat.S_ISDIR(st.st_mode):
                     raise OSError(errno.ENOTDIR, "Expected a directory in private path")
             else:
-                if owner is not None and euid == 0:
-                    fd = os.open(curr, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                if (
+                    owner is not None
+                    and euid == 0
+                    and fchown is not None
+                    and fchmod is not None
+                    and o_directory
+                ):
+                    fd = os.open(curr, os.O_RDONLY | o_directory | o_nofollow)
                     try:
-                        os.fchown(fd, *owner)
-                        os.fchmod(fd, 0o700)
+                        fchown(fd, *owner)
+                        fchmod(fd, 0o700)
                     finally:
                         os.close(fd)
         else:
@@ -171,28 +209,39 @@ def _make_private_directory(path: Path, owner: tuple[int, int] | None) -> None:
         resolved_leaf = abs_dir.resolve()
     except OSError:
         resolved_leaf = abs_dir
-    if abs_dir in shared or resolved_leaf in shared:
+    if abs_dir in shared or resolved_leaf in shared or abs_dir == abs_dir.parent:
         return
 
-    fd = os.open(abs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    if sys.platform == "win32" or euid is None or fchmod is None or not o_directory:
+        info = os.lstat(abs_dir)
+        if stat.S_ISLNK(info.st_mode):
+            raise OSError(errno.ELOOP, "Symlink not permitted in private path")
+        if not stat.S_ISDIR(info.st_mode):
+            raise OSError(errno.ENOTDIR, "Expected a private directory")
+        return
+
+    fd = os.open(abs_dir, os.O_RDONLY | o_directory | o_nofollow)
     try:
         info = os.fstat(fd)
         if not stat.S_ISDIR(info.st_mode):
             raise OSError(errno.ENOTDIR, "Expected a private directory")
         if info.st_uid == euid or euid == 0:
-            if owner is not None and euid == 0:
-                os.fchown(fd, *owner)
+            if owner is not None and euid == 0 and fchown is not None:
+                fchown(fd, *owner)
             mode = stat.S_IMODE(info.st_mode)
             target_mode = mode & 0o700
             if mode != target_mode:
-                os.fchmod(fd, target_mode)
+                fchmod(fd, target_mode)
     finally:
         os.close(fd)
 
 
 def _fsync_dir_best_effort(directory: Path) -> None:
+    o_directory = getattr(os, "O_DIRECTORY", 0)
+    if not o_directory:
+        return
     try:
-        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        dir_fd = os.open(directory, os.O_RDONLY | o_directory | getattr(os, "O_NOFOLLOW", 0))
     except OSError:
         return
     try:
@@ -222,15 +271,19 @@ def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterat
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
         owner = invoking_user_owner()
-        if owner is not None and os.geteuid() == 0:
+        geteuid = getattr(os, "geteuid", None)
+        fchown = getattr(os, "fchown", None)
+        fchmod = getattr(os, "fchmod", None)
+        if owner is not None and geteuid is not None and geteuid() == 0 and fchown is not None:
             try:
-                os.fchown(fd, *owner)
+                fchown(fd, *owner)
             except OSError:
                 pass
-        try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
+        if fchmod is not None:
+            try:
+                fchmod(fd, 0o600)
+            except OSError:
+                pass
         deadline = time.monotonic() + max(0.1, float(timeout_seconds))
         nonblock_flags = fcntl.LOCK_EX | fcntl.LOCK_NB
         while True:
@@ -275,17 +328,39 @@ def private_output(
         try:
             yield output
             output.flush()
-            if owner is not None:
-                os.fchown(output.fileno(), *owner)
-            os.fchmod(output.fileno(), 0o600)
+            fchown = getattr(os, "fchown", None)
+            if owner is not None and fchown is not None:
+                fchown(output.fileno(), *owner)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                fchmod(output.fileno(), 0o600)
             os.fsync(output.fileno())
             output.close()
             if replace:
                 os.replace(temp_path, path)
             else:
-                os.link(temp_path, path)
+                try:
+                    os.link(temp_path, path)
+                except FileExistsError:
+                    raise
+                except (AttributeError, NotImplementedError, OSError) as exc:
+                    if getattr(exc, "errno", None) == errno.EEXIST:
+                        raise FileExistsError(errno.EEXIST, "File exists", str(path)) from exc
+                    if sys.platform != "win32":
+                        raise
+                    excl_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+                    fd = os.open(path, excl_flags, 0o600)
+                    try:
+                        with os.fdopen(fd, "wb") as dst, temp_path.open("rb") as src:
+                            shutil.copyfileobj(src, dst)
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                    except BaseException:
+                        path.unlink(missing_ok=True)
+                        raise
             _fsync_dir_best_effort(path.parent)
         finally:
+            output.close()
             temp_path.unlink(missing_ok=True)
 
 
@@ -295,7 +370,13 @@ def open_private_input(path: Path, *, require_owner: bool = False, mode: str = "
     if mode not in ("r", "rt", "rb"):
         raise ValueError(f"Unsupported private input mode: {mode!r}")
     _reject_path_symlinks(path, check_leaf=True)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(path, open_flags)
     try:
         options = {"encoding": "utf-8"} if "b" not in mode else {}
         file_obj = os.fdopen(fd, mode, **options)
@@ -306,19 +387,23 @@ def open_private_input(path: Path, *, require_owner: bool = False, mode: str = "
         info = os.fstat(file.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise OSError("Expected a regular file for private input")
-        euid = os.geteuid()
-        allowed_uids = {euid}
-        if euid == 0:
-            sudo_owner = invoking_user_owner()
-            if sudo_owner is not None:
-                allowed_uids.add(sudo_owner[0])
-        if info.st_uid in allowed_uids:
-            mode = stat.S_IMODE(info.st_mode)
-            target_mode = mode & 0o600
-            if mode != target_mode:
-                os.fchmod(file.fileno(), target_mode)
-        elif require_owner:
-            raise PermissionError("Private file must be owned by the current user")
+        geteuid = getattr(os, "geteuid", None)
+        fchmod = getattr(os, "fchmod", None)
+        if geteuid is not None:
+            euid = geteuid()
+            allowed_uids = {euid}
+            if euid == 0:
+                sudo_owner = invoking_user_owner()
+                if sudo_owner is not None:
+                    allowed_uids.add(sudo_owner[0])
+            if info.st_uid in allowed_uids:
+                if fchmod is not None:
+                    cur_mode = stat.S_IMODE(info.st_mode)
+                    target_mode = cur_mode & 0o600
+                    if cur_mode != target_mode:
+                        fchmod(file.fileno(), target_mode)
+            elif require_owner:
+                raise PermissionError("Private file must be owned by the current user")
         yield file
 
 

@@ -65,7 +65,13 @@ def _read_page1_safe(db_path: Path) -> Optional[bytes]:
     if db_path.is_symlink():
         return None
     try:
-        fd = os.open(db_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(
+            db_path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
     except OSError:
         return None
     try:
@@ -370,8 +376,11 @@ def verify_keys_file(keys_file: Path, db_dir: Path) -> Dict[str, bool]:
 
 def find_wechat_pid() -> Optional[int]:
     """Find running WeChat PID via pgrep."""
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is None:
+        return None
     owner = invoking_user_owner()
-    uid = owner[0] if owner is not None else os.geteuid()
+    uid = owner[0] if owner is not None else geteuid()
     try:
         res = subprocess.run(
             ["pgrep", "-u", str(uid), "-x", "WeChat"],
@@ -518,7 +527,9 @@ def _capture_lldb_keys(
         delete=False,
         encoding="utf-8",
     ) as script_file:
-        os.fchmod(script_file.fileno(), 0o600)
+        fchmod = getattr(os, "fchmod", None)
+        if fchmod is not None:
+            fchmod(script_file.fileno(), 0o600)
         script_code = f"""
 import lldb
 import json
