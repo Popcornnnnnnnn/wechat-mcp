@@ -37,9 +37,9 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 - [Doctor diagnostics](./doctor.md) covers `wechat-mcp doctor --json` and `--strict`, macOS permissions, SQLCipher 4 Page 1 HMAC validation, and media decoder readiness.
 - [Real-time sync](./realtime-sync.md) covers `sync --watch` `kqueue` incremental decryption, `--status-file` updates, REST `/api/sync`, and read-only `daemon` inspection.
-- [REST API (:8300)](./rest-api.md) covers Bearer auth (`401`/`200`), all read endpoints, `/api/open-loops`, `/api/unread`, `/api/recalls`, `/api/index/search`, and validation errors.
-- [MCP tools, resources & prompts](./mcp-tools.md) covers FastMCP stdio tool counts (`48` default vs `38` `--core-only`), core read tools, native resources/prompts, and outbound safety blocks.
-- [Hybrid semantic search](./hybrid-search.md) covers `index --chats --files --embed`, `find --mode lexical|hybrid|semantic`, REST hybrid search, MCP `wechat_core_search_all(semantic=True)`, and offline fallback.
-- [Open loops](./open-loops.md) covers unanswered DM questions, unaddressed group `@mentions`, open vs closed commitments across CLI, REST, MCP resource, and MCP prompt.
-- [Read-only watch triggers](./triggers.md) covers `triggers check --dry-run`, non-loopback SSRF rejection, live `sync --watch --triggers` `archive_file` + loopback `webhook`, and dedupe/cooldown.
-- [Media extraction](./media-extraction.md) covers V2 `.dat` image decode + Apple Vision OCR + native MCP `ImageContent`, SILK v3 WAV derivation, and `.txt`/`.docx` `extract_text=True` export.
+- [REST API (:8300)](./rest-api.md) covers Bearer auth (`401`/`200`), all 14 read endpoints + `POST /api/sync`, `/api/open-loops`, `/api/unread`, `/api/recalls`, `/api/index/search`, validation (`422`), and `privacy_scope` exclusion + fail-closed `503`.
+- [MCP tools, resources & prompts](./mcp-tools.md) covers FastMCP stdio tool counts (`48` default vs `38` `--core-only`), core read tools + `wechat_core_health` privacy/send policy fields, `8` native resources (`5` static + `3` templates) and `4` prompts, and outbound safety blocks.
+- [Hybrid semantic search](./hybrid-search.md) covers `index --chats --files --embed` (with idempotent `--chats` cursors), `find --mode lexical|hybrid|semantic`, REST hybrid search, MCP `wechat_core_search_all(semantic=True)`, and offline fallback.
+- [Open loops](./open-loops.md) covers unanswered DM questions, unaddressed group `@mentions`, `my_commitment` / `their_commitment` vs closed commitments, and `--no-groups` across CLI, REST, MCP resource, and MCP prompt.
+- [Read-only watch triggers](./triggers.md) covers `triggers check --dry-run` (zero state/lock side effects), non-loopback SSRF rejection, live `sync --watch --triggers` `O_APPEND` `archive_file` + `0600` `.trigger-state.json.lock` + loopback `webhook`, and dedupe/cooldown.
+- [Media extraction](./media-extraction.md) covers V2 `.dat` image decode + Apple Vision OCR + native MCP `ImageContent`, SILK v3 16 kHz RIFF/WAVE WAV derivation, and `.txt`/`.docx` `extract_text=True` export.

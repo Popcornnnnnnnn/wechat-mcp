@@ -7,8 +7,8 @@ description: Live end-to-end macOS verification skill for wechat-mcp covering do
 
 Project-local live verification playbook and executable harness for `wechat-mcp` on macOS. It drives the real CLI, `kqueue` watcher, FastAPI REST server, and FastMCP stdio server across two isolated modes:
 
-1. **Isolated sandbox mode (default, side-by-side safe):** Launches a disposable synthetic WeChat 4.x workspace under `/tmp/verify-wechat-mcp-run-<run-id>/` with real SQLCipher 4 encrypted DBs, V2 `.dat` image, SILK v3 voice, `.txt`/`.docx` attachments, open-loop threads, a loopback deterministic embedding server, a loopback webhook receiver, and a dedicated `wechat-mcp api` server on an ephemeral port. Never collides with a running host `:8300` instance or `~/.local/share/wechat-mcp/`.
-2. **Read-only live host audit (`live-audit`):** Inspects the real macOS WeChat 4.x installation read-only (`doctor`, `daemon status`, existing `:8300` GET endpoints, MCP stdio with `WECHAT_MCP_AUTO_SYNC=0`, `open-loops`, `triggers check --dry-run`, `find --index-only --mode hybrid`) and scrubs all `wxid_*`, `@chatroom`, hex keys, Bearer tokens, and home paths from proof artifacts.
+1. **Isolated sandbox mode (default, side-by-side safe):** Launches a disposable synthetic WeChat 4.x workspace under `/tmp/verify-wechat-mcp-run-<run-id>/` with real SQLCipher 4 encrypted DBs, V2 `.dat` image, SILK v3 voice, `.txt`/`.docx` attachments, open-loop threads, a loopback deterministic embedding server, a loopback webhook receiver, and a dedicated `wechat-mcp api` server on an ephemeral port (plus an ephemeral privacy/fail-closed `503` probe and isolated `HOME` for sandbox `doctor`). Never collides with a running host `:8300` instance or `~/.local/share/wechat-mcp/`.
+2. **Read-only live host audit (`live-audit`):** Inspects the real macOS WeChat 4.x installation read-only (`doctor` including `media_decoders` flags, `daemon status`, existing `:8300` GET endpoints, MCP stdio with `WECHAT_MCP_AUTO_SYNC=0` covering `38` core tools, `open-loops`, `triggers check --dry-run`, `find --index-only --mode hybrid`) and scrubs all `wxid_*`, `@chatroom`, hex keys, Bearer tokens, and home paths from proof artifacts.
 
 Never write real chat content, keys, Bearer tokens, or `wxid` values into repository files.
 
@@ -94,9 +94,9 @@ All proof artifacts live outside the scratch run directory at:
 
 Proof standards enforced by this skill:
 
-- **Real user paths only:** Drive `wechat-mcp` CLI subcommands, Bearer-authenticated HTTP endpoints, and `mcp.client.stdio` JSON-RPC sessions against the real `wechat-mcp mcp --transport stdio` subprocess. Never call internal Python setters to fabricate state.
-- **Action + second-view state:** Mutations such as `realtime-sync` and `triggers` append real encrypted SQLCipher 4 rows to `db_storage/message/message_0.db`, wait for `kqueue` decryption, and confirm visibility via a second user-facing view (`wechat-mcp find`, `GET /api/chats/.../messages`, `0600` archive JSONL, webhook capture).
-- **Verify dry-run skips directly:** `triggers check --dry-run` asserts that `--state-file` does not exist afterward and the loopback webhook log line count did not increase.
+- **Real user paths only:** Drive `wechat-mcp` CLI subcommands, Bearer-authenticated HTTP endpoints (including canonical `privacy_scope` hide-lists and fail-closed HTTP `503`), and `mcp.client.stdio` JSON-RPC sessions against the real `wechat-mcp mcp --transport stdio` subprocess (`48`/`38` tools, `5` static resources + `3` resource templates, `4` prompts). Never call internal Python setters to fabricate state.
+- **Action + second-view state:** Mutations such as `realtime-sync` and `triggers` append real encrypted SQLCipher 4 rows to `db_storage/message/message_0.db`, wait for `kqueue` `"incremental:"` decryption, and confirm visibility via a second user-facing view (`wechat-mcp find`, `GET /api/chats/.../messages`, `0600` `O_APPEND` archive JSONL, `0600` `.trigger-state.json.lock`, webhook capture).
+- **Verify dry-run skips directly:** `triggers check --dry-run` asserts that neither `--state-file` nor its `.lock` sidecar exists afterward and the loopback webhook log line count did not increase.
 - **Zero real secrets/PII in repo or evidence:** Never copy `/tmp/verify-wechat-mcp-evidence/` into the repo. `live-audit` records structural counts, HTTP status codes, and scrubbed summaries only (`wxid_<REDACTED>`, `<REDACTED_GROUP>`, `<HEX_REDACTED>`).
 
 ## Cleanup
