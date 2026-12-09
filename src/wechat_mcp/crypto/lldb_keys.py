@@ -20,15 +20,18 @@ import json
 import logging
 import os
 import re
-import stat
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from wechat_mcp.crypto.decrypt import PAGE_SZ, SQLITE_HDR, verify_page1_hmac
-from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.crypto.decrypt import SQLITE_HDR, verify_page1_hmac
+from wechat_mcp.crypto.kdf import (
+    _read_page1_safe as _read_page1_safe,
+    _resolve_contained_db as _resolve_contained_db,
+)
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import (
     cross_process_file_lock,
     invoking_user_owner,
@@ -59,61 +62,6 @@ _SIP_ATTACH_INDICATORS = (
     "hardened runtime",
     "process exited with status = -1",
 )
-
-
-def _read_page1_safe(db_path: Path) -> Optional[bytes]:
-    if db_path.is_symlink():
-        return None
-    try:
-        fd = os.open(
-            db_path,
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_BINARY", 0),
-        )
-    except OSError:
-        return None
-    try:
-        fh = os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
-    try:
-        with fh:
-            info = os.fstat(fh.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size < PAGE_SZ:
-                return None
-            page1 = fh.read(PAGE_SZ)
-            return page1 if len(page1) == PAGE_SZ else None
-    except OSError:
-        return None
-
-
-def _resolve_contained_db(db_dir: Path, rel_path: str) -> Optional[Path]:
-    if not isinstance(rel_path, str) or not rel_path or "\\" in rel_path or "\x00" in rel_path:
-        return None
-    rel_p = Path(rel_path)
-    if rel_p.is_absolute() or ".." in rel_p.parts:
-        return None
-    try:
-        db_root = db_dir.resolve()
-    except OSError:
-        return None
-    curr = db_dir
-    for part in rel_p.parts:
-        if part in ("", "."):
-            continue
-        curr = curr / part
-        if curr.is_symlink():
-            return None
-    try:
-        resolved = curr.resolve()
-    except OSError:
-        return None
-    if not resolved.is_relative_to(db_root):
-        return None
-    return curr
 
 
 def get_key_registers(frame: Any) -> Tuple[Optional[int], Optional[int]]:

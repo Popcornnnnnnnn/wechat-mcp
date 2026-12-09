@@ -27,8 +27,6 @@ import shutil
 import stat
 import struct
 import subprocess
-import sys
-import tempfile
 import threading
 import time
 import weakref
@@ -55,13 +53,16 @@ from wechat_mcp.crypto.decrypt import (
     derive_mac_key,
     verify_page1_hmac,
 )
-from wechat_mcp.crypto.passphrase_keys import (
-    derive_db_key_from_passphrase,
-    load_saved_passphrase,
+from wechat_mcp.crypto.kdf import derive_db_key_from_passphrase
+from wechat_mcp.platform.fs import (
+    _clonefile_apfs as _clonefile_apfs,
+    clone_or_copy,
+    private_tempdir,
+    safe_replace,
 )
-from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.platform.secrets import load_saved_passphrase
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import (
-    _make_private_directory,
     cross_process_file_lock,
     invoking_user_owner,
     open_private_input,
@@ -82,35 +83,6 @@ _WAL_WORDS_LE = struct.Struct("<II")
 _WAL_WORDS_BE = struct.Struct(">II")
 _WAL_WORDS_LE_64 = struct.Struct("<" + "II" * 8)
 _WAL_WORDS_BE_64 = struct.Struct(">" + "II" * 8)
-_CLONEFILE_LOCK = threading.Lock()
-_CLONEFILE_FN = None
-_CLONEFILE_CHECKED = False
-
-
-def _clonefile_apfs(src: Path, dst: Path) -> bool:
-    """Clone file via macOS libSystem clonefile(2) without spawning /bin/cp."""
-    global _CLONEFILE_FN, _CLONEFILE_CHECKED
-    if sys.platform != "darwin":
-        return False
-    if not _CLONEFILE_CHECKED:
-        with _CLONEFILE_LOCK:
-            if not _CLONEFILE_CHECKED:
-                try:
-                    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-                    fn = libc.clonefile
-                    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
-                    fn.restype = ctypes.c_int
-                    _CLONEFILE_FN = fn
-                except Exception:
-                    _CLONEFILE_FN = None
-                finally:
-                    _CLONEFILE_CHECKED = True
-    if _CLONEFILE_FN is None:
-        return False
-    try:
-        return _CLONEFILE_FN(os.fsencode(src), os.fsencode(dst), 0) == 0
-    except OSError:
-        return False
 _NOFOLLOW_FLAGS = (
     os.O_RDONLY
     | getattr(os, "O_NOFOLLOW", 0)
@@ -150,6 +122,13 @@ def _stat_regular_nofollow(path: Path) -> Optional[os.stat_result]:
     except OSError:
         return None
     return st if stat.S_ISREG(st.st_mode) else None
+
+
+def _stat_fingerprint(st: Optional[os.stat_result]) -> Optional[Tuple[int, int, int, int]]:
+    """Return stable (dev, ino, size, mtime_ns) tuple for a stat_result, or None if absent."""
+    if st is None:
+        return None
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
 
 
 def _read_regular_prefix(path: Path, nbytes: int) -> Optional[bytes]:
@@ -700,13 +679,7 @@ def _write_syncstate(
 
 
 def _make_private_staging_dir(dst_path: Path) -> Path:
-    try:
-        _make_private_directory(dst_path.parent, None)
-        tmp_dir = Path(tempfile.mkdtemp(prefix=".wxmcp_sync_", dir=str(dst_path.parent)))
-    except OSError:
-        tmp_dir = Path(tempfile.mkdtemp(prefix="wxmcp_sync_"))
-    os.chmod(tmp_dir, 0o700)
-    return tmp_dir
+    return private_tempdir(prefix=".wxmcp_sync_", dir=dst_path.parent)
 
 
 def _try_incremental_wal_sync(
@@ -776,16 +749,11 @@ def _try_incremental_wal_sync(
         return False
 
     st_after = _stat_regular_nofollow(entry.abs_path)
-    if st_after is None or (
-        st_after.st_dev,
-        st_after.st_ino,
-        st_after.st_size,
-        st_after.st_mtime_ns,
-    ) != (
-        st_before.st_dev,
-        st_before.st_ino,
-        st_before.st_size,
-        st_before.st_mtime_ns,
+    wal_st_after = _stat_regular_nofollow(src_wal)
+    if (
+        st_after is None
+        or _stat_fingerprint(st_after) != _stat_fingerprint(st_before)
+        or _stat_fingerprint(wal_st_after) != _stat_fingerprint(wal_st)
     ):
         return False
 
@@ -806,33 +774,10 @@ def _try_incremental_wal_sync(
             return False
 
     staged_dst = tmp_dir / "staged.db"
-    cloned = _clonefile_apfs(dst_path, staged_dst)
-    if cloned:
-        cloned_st = _stat_regular_nofollow(staged_dst)
-        cloned = cloned_st is not None and cloned_st.st_size == dst_st.st_size
-    if not cloned and sys.platform == "darwin":
-        staged_dst.unlink(missing_ok=True)
-        try:
-            cp_res = subprocess.run(
-                ["/bin/cp", "-c", "--", str(dst_path), str(staged_dst)],
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-            copied_st = _stat_regular_nofollow(staged_dst)
-            cloned = (
-                cp_res.returncode == 0
-                and copied_st is not None
-                and copied_st.st_size == dst_st.st_size
-            )
-        except (OSError, subprocess.SubprocessError):
-            cloned = False
-    if not cloned:
-        staged_dst.unlink(missing_ok=True)
-        shutil.copyfile(dst_path, staged_dst)
-        copied_st = _stat_regular_nofollow(staged_dst)
-        if copied_st is None or copied_st.st_size != dst_st.st_size:
-            return False
+    clone_or_copy(dst_path, staged_dst)
+    copied_st = _stat_regular_nofollow(staged_dst)
+    if copied_st is None or copied_st.st_size != dst_st.st_size:
+        return False
 
     pad_zeros = b"\x00" * reserve
     with open(staged_dst, "r+b") as f_out:
@@ -874,7 +819,7 @@ def _try_incremental_wal_sync(
         os.fsync(f_out.fileno())
 
     os.chmod(staged_dst, 0o600)
-    os.replace(staged_dst, dst_path)
+    safe_replace(staged_dst, dst_path)
     _write_syncstate(dst_path, st_before, salt, page_size=page_size, reserve=reserve)
     return True
 
@@ -962,24 +907,22 @@ def sync_database_file(
                         st_before = _stat_regular_nofollow(entry.abs_path)
                         if st_before is None:
                             raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
+                        src_wal = Path(str(entry.abs_path) + "-wal")
+                        wal_before = _stat_regular_nofollow(src_wal)
 
                         # 1. Snapshot copy (omit live -shm)
                         if not _copy_regular_snapshot(entry.abs_path, snap_db):
                             raise FileNotFoundError(f"Source database missing: {entry.rel_path}")
-                        src_wal = Path(str(entry.abs_path) + "-wal")
                         _copy_regular_snapshot(src_wal, snap_wal)
                         st_after = _stat_regular_nofollow(entry.abs_path)
-                        stable_src = st_after is not None and (
-                            st_after.st_dev,
-                            st_after.st_ino,
-                            st_after.st_size,
-                            st_after.st_mtime_ns,
-                        ) == (
-                            st_before.st_dev,
-                            st_before.st_ino,
-                            st_before.st_size,
-                            st_before.st_mtime_ns,
+                        wal_after = _stat_regular_nofollow(src_wal)
+                        stable_src = (
+                            st_after is not None
+                            and _stat_fingerprint(st_after) == _stat_fingerprint(st_before)
+                            and _stat_fingerprint(wal_after) == _stat_fingerprint(wal_before)
                         )
+                        if not stable_src and attempt < attempts:
+                            raise RuntimeError("Source database or WAL mutated during snapshot copy")
 
                         # 2. Checkpoint WAL into snap_db
                         if not checkpoint_wal(snap_db, snap_wal, key_bytes, sqlcipher_bin):
@@ -1597,7 +1540,7 @@ def run_sync_watch(
         while not (stop_event is not None and stop_event.is_set()):
             try:
                 changed = False
-                has_kqueue = watcher is not None and getattr(watcher, "_queue", None) is not None
+                has_kqueue = watcher is not None and watcher.is_event_driven
                 if has_kqueue:
                     wait_s = min(fallback_s, 1.0) if stop_event is not None else fallback_s
                     changed = watcher.wait(timeout=wait_s)

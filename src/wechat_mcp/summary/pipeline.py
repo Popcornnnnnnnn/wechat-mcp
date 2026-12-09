@@ -28,7 +28,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from wechat_mcp import __version__
-from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.summary.schema import (
     CheckStageSchema,
     Citation,

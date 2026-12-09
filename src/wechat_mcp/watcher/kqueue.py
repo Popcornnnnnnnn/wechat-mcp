@@ -102,6 +102,7 @@ class VnodeWatch:
     ):
         self._lock = threading.RLock()
         self._closed = False
+        self._close_event = threading.Event()
         if base_dir is not None:
             raw_base = Path(base_dir)
             if raw_base.is_symlink():
@@ -335,15 +336,27 @@ class VnodeWatch:
             dir_set = set(dir_candidates)
             self._watched_dirs = {d for d in dir_set if d in self.watches}
 
+    @property
+    def is_event_driven(self) -> bool:
+        """Return True when backed by an active OS kqueue descriptor."""
+        with self._lock:
+            return not self._closed and self._queue is not None
+
     def wait(self, timeout: float = 30.0) -> bool:
         """
         Poll kqueue for file system changes.
         Returns True if monitored database files changed, False on timeout.
         """
         with self._lock:
-            if self._closed or self._queue is None:
+            if self._closed:
                 return False
             queue = self._queue
+
+        if queue is None:
+            sleep_s = max(0.0, float(timeout))
+            if sleep_s > 0.0:
+                self._close_event.wait(sleep_s)
+            return False
 
         try:
             events = queue.control(None, 64, timeout)
@@ -496,6 +509,7 @@ class VnodeWatch:
             if self._closed:
                 return
             self._closed = True
+            self._close_event.set()
             if self._queue is not None:
                 try:
                     self._queue.close()

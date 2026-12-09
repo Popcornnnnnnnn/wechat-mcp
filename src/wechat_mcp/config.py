@@ -19,11 +19,16 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from wechat_mcp.platform.paths import (
+    AppDirs as AppDirs,
+    get_app_dirs,
+    get_user_home as get_user_home,
+    get_wechat_search_roots,
+)
 from wechat_mcp.privacy import _parse_entries
 from wechat_mcp.send_policy import (
     parse_approval_mode,
@@ -209,21 +214,6 @@ class Config:
 WeChatConfig = Config
 
 
-def get_user_home() -> Path:
-    """Resolve user home directory respecting SUDO_USER if running under root."""
-    sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user:
-        if sys.platform == "darwin":
-            candidate = Path(f"/Users/{sudo_user}")
-            if candidate.is_dir():
-                return candidate
-        elif sys.platform.startswith("linux"):
-            candidate = Path(f"/home/{sudo_user}")
-            if candidate.is_dir():
-                return candidate
-    return Path.home()
-
-
 def find_sqlcipher_binary() -> Optional[Path]:
     """Locate the sqlcipher CLI binary across common macOS and Linux locations."""
     # 1. Environment variable override
@@ -252,19 +242,7 @@ def find_sqlcipher_binary() -> Optional[Path]:
 
 def get_search_roots() -> List[Path]:
     """Return platform candidate directories containing WeChat user data."""
-    home = get_user_home()
-    roots = []
-    if sys.platform == "darwin":
-        roots.append(home / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files")
-        roots.append(home / "Documents/xwechat_files")
-    elif sys.platform.startswith("linux"):
-        roots.append(home / "Documents/xwechat_files")
-        roots.append(home / ".local/share/weixin/data")
-    else:
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            roots.append(Path(appdata) / "Tencent/xwechat/xwechat_files")
-    return [r for r in roots if r.exists()]
+    return get_wechat_search_roots(home=get_user_home(), existing_only=True)
 
 
 def discover_accounts() -> List[AccountInfo]:
@@ -326,7 +304,7 @@ def discover_wechat_db_dir() -> Optional[Path]:
 def _read_config_file(
     config_file: Path | str | None = None,
 ) -> tuple[Path, Dict[str, Any]]:
-    default = get_user_home() / ".config/wechat-mcp/config.json"
+    default = get_app_dirs(home=get_user_home()).config_file
     path = Path(config_file or os.environ.get("WECHAT_CONFIG_FILE", default)).expanduser()
     try:
         with path.open(encoding="utf-8") as source:
@@ -342,7 +320,7 @@ def _read_config_file_strict(
     require_explicit: bool = False,
 ) -> tuple[Path, Dict[str, Any]]:
     """Read and validate config JSON strictly, raising WeChatConfigError on invalid JSON or missing explicit file."""
-    default = get_user_home() / ".config/wechat-mcp/config.json"
+    default = get_app_dirs(home=get_user_home()).config_file
     explicit = config_file if config_file is not None else os.environ.get("WECHAT_CONFIG_FILE")
     path = Path(explicit if explicit is not None else default).expanduser()
     if not path.exists():
@@ -450,7 +428,7 @@ def resolve_imported_archive_path(
         base_rt = (
             Path(env_rt)
             if env_rt
-            else (get_user_home() / ".local/share/wechat-mcp/runtime")
+            else get_app_dirs(home=get_user_home()).runtime_dir
         )
     rt_resolved = base_rt.expanduser().resolve()
     imported_dir = rt_resolved / "imported"
@@ -791,7 +769,7 @@ def load_send_config_fallback(
     require_explicit: bool = False,
 ) -> Config:
     """Strictly parse config.json and outbound guardrails without WeChat account discovery."""
-    home = get_user_home()
+    dirs = get_app_dirs(home=get_user_home())
     target_config, json_cfg = _read_config_file_strict(
         config_file=config_file,
         require_explicit=require_explicit,
@@ -801,34 +779,22 @@ def load_send_config_fallback(
     imported_archive_path = _extract_imported_archive_path(json_cfg)
 
     env_dec = os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
-    resolved_dec = Path(
-        env_dec or (home / ".local/share/wechat-mcp/decrypted")
-    ).expanduser().resolve()
+    resolved_dec = Path(env_dec or dirs.decrypted_dir).expanduser().resolve()
 
     env_runtime = os.environ.get("WECHAT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
-    resolved_runtime = Path(
-        env_runtime or (home / ".local/share/wechat-mcp/runtime")
-    ).expanduser().resolve()
+    resolved_runtime = Path(env_runtime or dirs.runtime_dir).expanduser().resolve()
 
     env_keys = os.environ.get("WECHAT_KEYS_FILE") or json_cfg.get("keys_file")
-    resolved_keys = Path(
-        env_keys or (home / ".config/wechat-mcp/keys.json")
-    ).expanduser().resolve()
+    resolved_keys = Path(env_keys or dirs.keys_file).expanduser().resolve()
 
     env_img = os.environ.get("WECHAT_DECODED_IMAGE_DIR") or json_cfg.get("decoded_image_dir")
-    resolved_img = Path(
-        env_img or (home / ".local/share/wechat-mcp/decoded_images")
-    ).expanduser().resolve()
+    resolved_img = Path(env_img or dirs.decoded_image_dir).expanduser().resolve()
 
     env_media_export = os.environ.get("WECHAT_MEDIA_EXPORT_DIR") or json_cfg.get("media_export_dir")
-    resolved_media_export = Path(
-        env_media_export or (home / ".local/share/wechat-mcp/media_export")
-    ).expanduser().resolve()
+    resolved_media_export = Path(env_media_export or dirs.media_export_dir).expanduser().resolve()
 
     env_audio_export = os.environ.get("WECHAT_AUDIO_EXPORT_DIR") or json_cfg.get("audio_export_dir")
-    resolved_audio_export = Path(
-        env_audio_export or (home / ".local/share/wechat-mcp/decoded_audio")
-    ).expanduser().resolve()
+    resolved_audio_export = Path(env_audio_export or dirs.audio_export_dir).expanduser().resolve()
 
     raw_db = os.environ.get("WECHAT_DB_DIR") or json_cfg.get("db_dir")
     resolved_db_dir = Path(raw_db).expanduser().resolve() if raw_db else resolved_dec
@@ -871,7 +837,7 @@ def load_config(
     decrypted_dir: Optional[Union[Path, str]] = None,
 ) -> Config:
     """Load configuration with full precedence hierarchy: args > env > file > discovery."""
-    home = get_user_home()
+    dirs = get_app_dirs(home=get_user_home())
     target_config, json_cfg = _read_config_file(config_file)
 
     resolved_db_dir: Optional[Path] = None
@@ -917,21 +883,21 @@ def load_config(
     resolved_base_dir = resolved_db_dir.parent
 
     # Resolve keys_file
-    default_keys = home / ".config/wechat-mcp/keys.json"
+    default_keys = dirs.keys_file
     env_keys = keys_file or os.environ.get("WECHAT_KEYS_FILE") or json_cfg.get("keys_file")
     resolved_keys = Path(env_keys or default_keys).expanduser().resolve()
 
     # Resolve decrypted_dir
-    default_dec = home / ".local/share/wechat-mcp/decrypted"
+    default_dec = dirs.decrypted_dir
     env_dec = decrypted_dir or os.environ.get("WECHAT_DECRYPTED_DIR") or json_cfg.get("decrypted_dir")
     resolved_dec = Path(env_dec or default_dec).expanduser().resolve()
 
     # Runtime and image dirs
-    default_img = home / ".local/share/wechat-mcp/decoded_images"
+    default_img = dirs.decoded_image_dir
     env_img = os.environ.get("WECHAT_DECODED_IMAGE_DIR") or json_cfg.get("decoded_image_dir")
     resolved_img = Path(env_img or default_img).expanduser().resolve()
 
-    default_runtime = home / ".local/share/wechat-mcp/runtime"
+    default_runtime = dirs.runtime_dir
     env_runtime = os.environ.get("WECHAT_RUNTIME_DIR") or json_cfg.get("runtime_dir")
     resolved_runtime = Path(env_runtime or default_runtime).expanduser().resolve()
 
@@ -1012,11 +978,11 @@ def load_config(
     summary_timeout_seconds = int(summary_timeout_val)
 
     # Media export & decoding settings
-    default_media_export = home / ".local/share/wechat-mcp/media_export"
+    default_media_export = dirs.media_export_dir
     env_media_export = os.environ.get("WECHAT_MEDIA_EXPORT_DIR") or json_cfg.get("media_export_dir")
     resolved_media_export = Path(env_media_export or default_media_export).expanduser().resolve()
 
-    default_audio_export = home / ".local/share/wechat-mcp/decoded_audio"
+    default_audio_export = dirs.audio_export_dir
     env_audio_export = os.environ.get("WECHAT_AUDIO_EXPORT_DIR") or json_cfg.get("audio_export_dir")
     resolved_audio_export = Path(env_audio_export or default_audio_export).expanduser().resolve()
 
