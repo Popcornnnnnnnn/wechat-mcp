@@ -39,6 +39,7 @@ from wechat_mcp.config import (
 )
 from wechat_mcp.db.doc_parser import extract_document_text
 from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
+from wechat_mcp.db.embeddings import build_embedding_client
 from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.media import MediaManager, prepare_inline_image
 from wechat_mcp.db.moments import MomentsReader
@@ -2027,8 +2028,9 @@ def create_mcp_server(
         type_: Optional[int] = None,
         sender: Optional[str] = None,
         compact: bool = False,
+        semantic: bool = False,
     ) -> dict:
-        """Search decoded text/XML across authorized history; optionally include Favorites, indexed Chats & OCR/Voice."""
+        """Search decoded text/XML across authorized history; optionally include Favorites & lexical/hybrid index."""
         def _impl() -> dict:
             parsed_offset = _parse_offset_cursor(cursor, offset)
             eff_limit = max(1, min(int(limit), 1000))
@@ -2113,9 +2115,23 @@ def create_mcp_server(
                 "next_cursor": f"cursor_{parsed_offset + len(res)}" if has_more else None,
                 "freshness": int(time.time()),
             }
-            if include_index:
+            if include_index or semantic:
+                embed_client = build_embedding_client(config) if semantic else None
+
+                def _run_idx_query(lim: int, off: int) -> Dict[str, Any]:
+                    if semantic:
+                        return multimodal_index.search_hybrid(
+                            query,
+                            client=embed_client,
+                            mode="hybrid",
+                            limit=lim,
+                            offset=off,
+                        )
+                    return multimodal_index.search(query, limit=lim, offset=off)
+
                 if policy.is_empty:
-                    idx_hits = multimodal_index.search(query, limit=eff_limit).get("results", [])
+                    idx_res = _run_idx_query(eff_limit, 0)
+                    idx_hits = idx_res.get("results", [])
                     fav_hits = (
                         favorites_reader.search_favorites(query, limit=eff_limit).get("favorites", [])
                         if favorites_reader.available()
@@ -2123,6 +2139,8 @@ def create_mcp_server(
                     )
                 else:
                     def _idx_visible(hit: Mapping[str, Any]) -> bool:
+                        if policy.is_index_hit_excluded(hit, meta_map):
+                            return False
                         meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
                         sess = str(hit.get("session") or meta.get("table") or "")
                         if sess and _is_session_excluded(policy, sess, meta_map):
@@ -2145,17 +2163,18 @@ def create_mcp_server(
                                         return False
                         return True
 
+                    idx_mode_seen: List[str] = []
+
                     def _fetch_idx_page(lim: int, off: int) -> List[Dict[str, Any]]:
                         try:
-                            return list(
-                                multimodal_index.search(query, limit=lim, offset=off).get("results", [])
-                            )
+                            res_page = _run_idx_query(lim, off)
                         except TypeError:
                             if off > 0:
                                 return []
-                            return list(
-                                multimodal_index.search(query, limit=lim).get("results", [])
-                            )
+                            res_page = _run_idx_query(lim, 0)
+                        if isinstance(res_page, dict) and res_page.get("mode"):
+                            idx_mode_seen.append(str(res_page["mode"]))
+                        return list(res_page.get("results", []))
 
                     def _fetch_fav_page(lim: int, off: int) -> List[Dict[str, Any]]:
                         if not favorites_reader.available():
@@ -2182,6 +2201,7 @@ def create_mcp_server(
                         offset=0,
                         max_batch=200,
                     )
+                    idx_res = {"mode": idx_mode_seen[0] if idx_mode_seen else ("hybrid" if semantic else "lexical")}
                     fav_hits, _ = (
                         _filter_paged_items(
                             _fetch_fav_page,
@@ -2195,6 +2215,8 @@ def create_mcp_server(
                     )
                 payload["index_results"] = idx_hits
                 payload["index_matches"] = len(idx_hits)
+                if semantic:
+                    payload["index_mode"] = idx_res.get("mode", "lexical")
                 payload["favorite_results"] = fav_hits
                 payload["favorite_matches"] = len(fav_hits)
             return payload

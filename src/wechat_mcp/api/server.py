@@ -33,11 +33,14 @@ from wechat_mcp import __version__
 from wechat_mcp.config import Config, get_user_home, load_config
 from wechat_mcp.crypto.sync import SyncManager
 from wechat_mcp.db.dossier import DossierBuilder
+from wechat_mcp.db.embeddings import build_embedding_client
 from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
+from wechat_mcp.db.timeline import TimelineReader
 from wechat_mcp.mcp.errors import redact_sensitive
+from wechat_mcp.privacy import PrivacyPolicy
 from wechat_mcp.private_files import open_private_input, private_output
 from wechat_mcp.watcher.recall import RecallArchive
 
@@ -342,13 +345,53 @@ def create_api_app(
         q: str = Query(..., min_length=1),
         kind: Optional[str] = Query(None),
         session: Optional[str] = Query(None),
+        mode: str = Query("lexical", pattern="^(lexical|semantic|hybrid)$"),
         limit: int = Query(20, ge=1, le=200),
         offset: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> Dict[str, Any]:
-        """Search Favorites, OCR images, and Whisper voice transcripts in the FTS5 index."""
-        return multimodal_index.search(
-            q, kind=kind, session=session, limit=limit, offset=offset
+        """Search Favorites, OCR images, voice transcripts, and files in lexical, semantic, or hybrid mode."""
+        policy = PrivacyPolicy.from_env_and_config(config)
+        embed_client = build_embedding_client(config) if mode != "lexical" else None
+        if policy.is_empty:
+            if mode == "lexical":
+                return multimodal_index.search(
+                    q, kind=kind, session=session, limit=limit, offset=offset
+                )
+            return multimodal_index.search_hybrid(
+                q,
+                client=embed_client,
+                mode=mode,
+                kind=kind,
+                session=session,
+                limit=limit,
+                offset=offset,
+            )
+
+        meta_rows = TimelineReader(reader, privacy_policy=policy)._collect_session_metadata()
+        meta_map = {
+            str(s.get("username") or ""): s
+            for s in meta_rows
+            if s.get("username")
+        }
+        over_limit = min(200, max(limit + offset, 50) * 2)
+        raw = multimodal_index.search_hybrid(
+            q,
+            client=embed_client,
+            mode=mode,
+            kind=kind,
+            session=session,
+            limit=over_limit,
+            offset=0,
         )
+        filtered = policy.filter_index_results(raw.get("results", []), meta_map)
+        paged = filtered[offset : offset + limit]
+        out = dict(raw)
+        out["results"] = paged
+        out["total"] = len(filtered)
+        out["offset"] = offset
+        out["limit"] = limit
+        out["has_more"] = (offset + len(paged)) < len(filtered)
+        return out
 
     @app.post("/api/sync")
     def post_sync() -> Dict[str, Any]:

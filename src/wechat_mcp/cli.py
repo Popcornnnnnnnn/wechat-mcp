@@ -2490,6 +2490,12 @@ def timeline_cmd(
 @click.option("--images/--no-images", default=False, show_default=True, help="OCR decoded local images")
 @click.option("--voice/--no-voice", default=False, show_default=True, help="Transcribe local SILK voice notes")
 @click.option("--files/--no-files", default=False, show_default=True, help="Extract text from local PDF/Office/text file attachments")
+@click.option("--embed/--no-embed", default=False, show_default=True, help="Compute offline float32 embeddings via loopback Ollama/OpenAI endpoint")
+@click.option("--embed-url", default=None, help="Loopback embedding endpoint URL (e.g. http://127.0.0.1:11434)")
+@click.option("--embed-model", default=None, help="Local embedding model name (default: nomic-embed-text)")
+@click.option("--embed-provider", type=click.Choice(["auto", "ollama", "openai"]), default=None, help="Local embedding API dialect")
+@click.option("--embed-limit", type=int, default=500, show_default=True, help="Max index entries to embed per run")
+@click.option("--embed-force", is_flag=True, default=False, help="Recompute embeddings even when content hash is unchanged")
 @click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice/file messages (or chat rows if explicitly set) per run")
 @click.option("--session", default="", help="Restrict chat/image/voice/file indexing to one session")
 @click.option("--ocr", type=click.Choice(["auto", "vision", "tesseract"]), default="auto", show_default=True)
@@ -2506,6 +2512,12 @@ def index_cmd(
     images: bool,
     voice: bool,
     files: bool,
+    embed: bool,
+    embed_url: Optional[str],
+    embed_model: Optional[str],
+    embed_provider: Optional[str],
+    embed_limit: int,
+    embed_force: bool,
     limit: int,
     session: str,
     ocr: str,
@@ -2515,9 +2527,10 @@ def index_cmd(
     db_dir: Optional[str],
     as_json: bool,
 ) -> None:
-    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Chats, Vision OCR, Whisper voice, Files)."""
+    """Build or inspect the private SQLite FTS5 + vector multimodal index (Favorites, Chats, Vision OCR, Whisper voice, Files)."""
     import tempfile
 
+    from wechat_mcp.db.embeddings import build_embedding_client
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.media import MediaManager
     from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend
@@ -2582,12 +2595,31 @@ def index_cmd(
                     session=session,
                 )
 
+    if embed:
+        try:
+            embed_client = build_embedding_client(
+                cfg,
+                url=embed_url,
+                model=embed_model,
+                provider=embed_provider,
+                allow_default=True,
+            )
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+        assert embed_client is not None
+        report["embeddings"] = idx.index_embeddings(
+            embed_client,
+            session=session or None,
+            limit=embed_limit,
+            force=embed_force,
+        )
+
     report["stats"] = idx.stats()
     if as_json:
         click.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         click.echo(f"Index summary: {report['stats']}")
-        for key in ("favorites", "chats", "images", "voice", "files"):
+        for key in ("favorites", "chats", "images", "voice", "files", "embeddings"):
             if key in report:
                 click.echo(f"  {key}: {report[key]}")
 
@@ -2601,6 +2633,10 @@ def index_cmd(
 @click.option("--sender", default=None, help="Filter chat hits by sender display name or wxid")
 @click.option("--compact", is_flag=True, default=False, help="Summarize XML payloads and include match snippets for chat hits")
 @click.option("--index-only", is_flag=True, default=False, help="Search only the multimodal index & Favorites")
+@click.option("--mode", type=click.Choice(["lexical", "semantic", "hybrid"]), default="lexical", show_default=True, help="Multimodal index retrieval mode")
+@click.option("--semantic", is_flag=True, default=False, help="Enable offline hybrid semantic+lexical search (shortcut for --mode hybrid)")
+@click.option("--embed-url", default=None, help="Loopback embedding endpoint URL for semantic/hybrid search")
+@click.option("--embed-model", default=None, help="Local embedding model name")
 @click.option("--limit", type=int, default=20, show_default=True, help="Max results per source")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
@@ -2616,12 +2652,17 @@ def find_cmd(
     sender: Optional[str],
     compact: bool,
     index_only: bool,
+    mode: str,
+    semantic: bool,
+    embed_url: Optional[str],
+    embed_model: Optional[str],
     limit: int,
     db_dir: Optional[str],
     config: Optional[str],
     as_json: bool,
 ) -> None:
-    """Search across chat history, parsed Favorites, and the FTS5 multimodal index (enforces PrivacyPolicy)."""
+    """Search across chat history, parsed Favorites, and the FTS5 + semantic multimodal index (enforces PrivacyPolicy)."""
+    from wechat_mcp.db.embeddings import build_embedding_client
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import MultimodalIndex
     from wechat_mcp.db.timeline import TimelineReader
@@ -2673,7 +2714,35 @@ def find_cmd(
             else:
                 chat_hits = raw_chats[:limit]
 
-        raw_idx = idx.search(query, kind=kind, session=target_session, limit=fetch_lim).get("results", [])
+        eff_mode = "hybrid" if (semantic and mode == "lexical") else mode
+        idx_mode_info: dict[str, Any] = {"mode": eff_mode}
+        if eff_mode == "lexical":
+            idx_res = idx.search(query, kind=kind, session=target_session, limit=fetch_lim)
+        else:
+            try:
+                embed_client = build_embedding_client(
+                    cfg,
+                    url=embed_url,
+                    model=embed_model,
+                    allow_default=bool(semantic or embed_url or embed_model),
+                )
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            idx_res = idx.search_hybrid(
+                query,
+                client=embed_client,
+                mode=eff_mode,
+                kind=kind,
+                session=target_session,
+                limit=fetch_lim,
+            )
+            idx_mode_info = {
+                "mode": idx_res.get("mode", eff_mode),
+                "requested_mode": idx_res.get("requested_mode", eff_mode),
+            }
+            if idx_res.get("fallback_reason"):
+                idx_mode_info["fallback_reason"] = idx_res["fallback_reason"]
+        raw_idx = idx_res.get("results", [])
         raw_favs = (
             fav_reader.search_favorites(query, limit=fetch_lim).get("favorites", [])
             if (not kind or kind == "favorite") and fav_reader.available()
@@ -2711,18 +2780,6 @@ def find_cmd(
                                     return True
                 return False
 
-            def _idx_visible(hit: dict[str, Any]) -> bool:
-                meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
-                sess_id = str(hit.get("session") or meta.get("table") or "").strip()
-                if sess_id and _cli_entry_excluded(sess_id, "", is_grp=None):
-                    return False
-                for wk, nk in (("sender_wxid", "sender"), ("from_user", "from_name")):
-                    uid = str(meta.get(wk) or "").strip()
-                    uname = str(meta.get(nk) or "").strip()
-                    if (uid or uname) and _cli_entry_excluded(uid, uname, is_grp=False):
-                        return False
-                return True
-
             def _fav_cli_visible(fav: dict[str, Any]) -> bool:
                 c_id = str(fav.get("chat") or "").strip()
                 c_name = str(fav.get("chat_name") or "").strip()
@@ -2734,7 +2791,7 @@ def find_cmd(
                     return False
                 return True
 
-            idx_hits = [h for h in raw_idx if _idx_visible(h)][:limit]
+            idx_hits = policy.filter_index_results(raw_idx, meta_map)[:limit]
             fav_hits = [f for f in raw_favs if _fav_cli_visible(f)][:limit]
         else:
             idx_hits = raw_idx[:limit]
@@ -2744,10 +2801,13 @@ def find_cmd(
             reader.shards.close()
     payload = {
         "query": query,
+        "index_mode": idx_mode_info.get("mode", "lexical"),
         "chats": chat_hits,
         "index": idx_hits,
         "favorites": fav_hits,
     }
+    if idx_mode_info.get("fallback_reason"):
+        payload["index_fallback_reason"] = idx_mode_info["fallback_reason"]
     if as_json:
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
         return

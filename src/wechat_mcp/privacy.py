@@ -610,6 +610,65 @@ class PrivacyPolicy:
                 kept.append(filtered)
         return kept
 
+    def is_index_hit_excluded(
+        self,
+        hit: Mapping[str, Any],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        *,
+        _name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+    ) -> bool:
+        """Return True if a multimodal index entry belongs to an excluded contact, group, or tag."""
+        if self.is_empty:
+            return False
+        meta_lookup = session_meta_map or {}
+        name_index = (
+            _name_index if _name_index is not None else self.build_name_meta_index(meta_lookup)
+        )
+        meta = hit.get("metadata") if isinstance(hit.get("metadata"), Mapping) else {}
+        sess_id = str(hit.get("session") or meta.get("table") or "").strip()
+        if sess_id:
+            s_meta = meta_lookup.get(sess_id) or {}
+            if self.is_excluded(
+                sess_id,
+                display_name=str(s_meta.get("display_name") or ""),
+                remark=str(s_meta.get("remark") or ""),
+                tags=s_meta.get("tags"),
+                nick_name=str(s_meta.get("nick_name") or s_meta.get("nickname") or ""),
+                alias=str(s_meta.get("alias") or ""),
+                is_group=s_meta.get("is_group"),
+            ):
+                return True
+        for wk, nk in (("sender_wxid", "sender"), ("from_user", "from_name")):
+            uid = str(meta.get(wk) or "").strip()
+            uname = str(meta.get(nk) or "").strip()
+            if (uid or uname) and self._is_person_excluded(
+                uid, uname, meta_lookup, name_index
+            ):
+                return True
+        for disp_key in ("chat_name", "session_display_name"):
+            disp = str(hit.get(disp_key) or meta.get(disp_key) or "").strip()
+            if disp and self.is_excluded("", display_name=disp, is_group=None):
+                return True
+        return False
+
+    def filter_index_results(
+        self,
+        hits: Iterable[Mapping[str, Any]],
+        session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter multimodal index search hits against excluded sessions and contacts."""
+        if self.is_empty:
+            return [dict(h) for h in hits]
+        meta_lookup = session_meta_map or {}
+        name_index = self.build_name_meta_index(meta_lookup)
+        return [
+            dict(h)
+            for h in hits
+            if not self.is_index_hit_excluded(
+                h, session_meta_map=meta_lookup, _name_index=name_index
+            )
+        ]
+
 
 def _record_hit(counts: Dict[str, int], category: str) -> None:
     counts[category] = counts.get(category, 0) + 1
