@@ -2064,7 +2064,7 @@ def recall(ctx: click.Context, interval: float, archive_dir: str | None, db_dir:
     try:
         while True:
             try:
-                detected = archive.scan(session=session)
+                detected = archive.scan(session=session, skip_unchanged=True)
                 if detected:
                     for rec in detected:
                         click.secho(

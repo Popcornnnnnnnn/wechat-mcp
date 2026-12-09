@@ -735,6 +735,47 @@ def test_r2_p1_recall_scrubs_excluded_quoted_reply_and_raw_media_path(
         assert r["media_path"] is None
 
 
+def test_recall_skip_unchanged_avoids_rescanning_static_dbs(tmp_path: Path) -> None:
+    """skip_unchanged=True short-circuits full scans when message/session DBs have not changed."""
+    msg_dir = tmp_path / "message"
+    msg_dir.mkdir(parents=True)
+    db_file = msg_dir / "message_0.db"
+    db_file.write_bytes(b"v1")
+
+    session = "room_static@chatroom"
+    reader = MockHistoryReader(
+        messages={
+            session: [
+                {"server_id": 101, "sender": "A", "content": "hi", "create_time": 10, "type": 1}
+            ]
+        }
+    )
+    list_calls = 0
+    orig_list_chats = reader.list_chats
+
+    def counting_list_chats():
+        nonlocal list_calls
+        list_calls += 1
+        return orig_list_chats()
+
+    reader.list_chats = counting_list_chats
+    archive = RecallArchive(tmp_path, reader=reader)
+
+    # First scan populates baseline and caches DB signature
+    assert archive.scan(skip_unchanged=True) == []
+    assert list_calls == 1
+
+    # Second scan with unchanged DB files skips SQLite/reader scan completely
+    assert archive.scan(skip_unchanged=True) == []
+    assert list_calls == 1
+
+    # Once DB file changes, next scan runs again
+    db_file.write_bytes(b"v2-updated")
+    assert archive.scan(skip_unchanged=True) == []
+    assert list_calls == 2
+
+
+
 
 
 

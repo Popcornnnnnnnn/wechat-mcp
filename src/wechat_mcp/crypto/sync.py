@@ -1566,7 +1566,7 @@ def run_sync_watch(
                     continue
 
                 if changed and debounce_s > 0:
-                    if _interruptible_sleep(min(debounce_s, 1.0), stop_event):
+                    if _interruptible_sleep(debounce_s, stop_event):
                         break
 
                 # watcher.wait() already rescans internally; only rescan when polling without kqueue.

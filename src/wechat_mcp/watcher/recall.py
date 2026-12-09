@@ -76,6 +76,7 @@ class RecallArchive:
         self._indexed_msgs: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._archived_server_ids: Set[int] = set()
         self._processed_tip_ids: Set[int] = set()
+        self._last_db_signature: Optional[Tuple[Tuple[str, int, int], ...]] = None
         self._db_initialized = False
         if create_if_missing:
             self._init_db()
@@ -272,12 +273,47 @@ class RecallArchive:
             return content.strip()
         return None
 
-    def scan(self, session: Optional[str] = None) -> List[Dict[str, Any]]:
+    def _compute_db_signature(self) -> Optional[Tuple[Tuple[str, int, int], ...]]:
+        """Fingerprint decrypted message/session DB files to skip unchanged watcher cycles."""
+        entries: List[Tuple[str, int, int]] = []
+        for sub in ("message", "session"):
+            sub_dir = self.db_dir / sub
+            if not sub_dir.is_dir():
+                continue
+            try:
+                for p in sorted(sub_dir.iterdir()):
+                    name = p.name
+                    if not (name.endswith(".db") or name.endswith(".db-wal")):
+                        continue
+                    try:
+                        st = p.stat()
+                    except OSError:
+                        continue
+                    entries.append((f"{sub}/{name}", st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+        return tuple(entries) if entries else None
+
+    def scan(
+        self,
+        session: Optional[str] = None,
+        *,
+        skip_unchanged: bool = False,
+    ) -> List[Dict[str, Any]]:
         """Dual-signal scan: tip matching (Signal 1) + vanished diff (Signal 2)."""
         with self._lock:
             self._ensure_db()
             if session is not None:
                 return self._scan_session(session)
+
+            sig = self._compute_db_signature() if skip_unchanged else None
+            if (
+                skip_unchanged
+                and sig is not None
+                and self._last_db_signature is not None
+                and sig == self._last_db_signature
+            ):
+                return []
 
             # If no session specified, scan all known sessions
             detected: List[Dict[str, Any]] = []
@@ -291,6 +327,8 @@ class RecallArchive:
                 )
                 if sess_name:
                     detected.extend(self._scan_session(sess_name))
+            if skip_unchanged and sig is not None:
+                self._last_db_signature = sig
             return detected
 
     def _scan_session(self, session: str) -> List[Dict[str, Any]]:
