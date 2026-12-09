@@ -16,6 +16,7 @@
 """Multi-shard connection pool and SQLite ATTACH / TEMP VIEW union engine."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import logging
 import os
@@ -24,6 +25,8 @@ import re
 import sqlite3
 import threading
 from typing import Dict, Iterator, List, Optional, Set, Tuple
+
+from wechat_mcp.platform.fs import register_replace_suspender
 
 logger = logging.getLogger("wechat_mcp.db.shards")
 
@@ -65,6 +68,7 @@ class ShardManager:
         self._overflow_tables: Optional[Dict[str, List[Tuple[str, sqlite3.Connection]]]] = None
         self._shard_conns: Dict[Path, Tuple[str, sqlite3.Connection]] = {}
         self._query_only_enabled: bool = False
+        register_replace_suspender(self, ShardManager.suspend_for_replace)
 
     @property
     def lock(self) -> threading.RLock:
@@ -392,6 +396,48 @@ class ShardManager:
         self._overflow_shards = []
         self._overflow_tables = None
         self._query_only_enabled = False
+
+    def _covers_path(self, target_path: Path | str) -> bool:
+        """Return True if *target_path* lies within this manager's message shard directory."""
+        try:
+            resolved_target = Path(target_path).resolve()
+            resolved_dir = self.message_dir.resolve()
+        except OSError:
+            return False
+        if resolved_target == resolved_dir or resolved_target.is_relative_to(resolved_dir):
+            return True
+        return any(shard.resolve() == resolved_target for shard in self._shards)
+
+    def release_for_replace(self, target_path: Path | str) -> bool:
+        """Close open SQLite shard handles if *target_path* targets a managed shard."""
+        if not self._covers_path(target_path):
+            return False
+        with self._lock:
+            has_open = (
+                self._connection is not None
+                or bool(self._overflow_conns)
+                or bool(self._shard_conns)
+            )
+            if not has_open:
+                return False
+            self._close_internal()
+            return True
+
+    @contextmanager
+    def suspend_for_replace(self, target_path: Path | str) -> Iterator[bool]:
+        """Hold shard lock and close open handles while an in-process replace swaps *target_path*."""
+        if not self._covers_path(target_path):
+            yield False
+            return
+        with self._lock:
+            has_open = (
+                self._connection is not None
+                or bool(self._overflow_conns)
+                or bool(self._shard_conns)
+            )
+            if has_open:
+                self._close_internal()
+            yield has_open
 
     def close(self) -> None:
         """Close connection and release file descriptors."""

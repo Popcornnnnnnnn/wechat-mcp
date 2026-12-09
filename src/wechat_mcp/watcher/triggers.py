@@ -22,18 +22,23 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
+import shutil  # noqa: F401
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import urllib.request
 
 from wechat_mcp.db.embeddings import _NoRedirectHandler, validate_loopback_embed_url
 from wechat_mcp.db.open_loops import message_mentions_self, resolve_self_names
-from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.privacy import PrivacyPolicy
-from wechat_mcp.private_files import _reject_path_symlinks, open_private_input, private_output
+from wechat_mcp.platform.notifier import send_notification
+from wechat_mcp.privacy import PrivacyPolicy, redact_sensitive
+from wechat_mcp.private_files import (
+    _reject_path_symlinks,
+    cross_process_file_lock,
+    open_private_input,
+    private_output,
+)
 
 logger = logging.getLogger("wechat_mcp.watcher.triggers")
 
@@ -276,6 +281,7 @@ class WatchTriggerEngine:
         )
         _reject_path_symlinks(raw_state, check_leaf=True)
         self.state_path = raw_state
+        self._state_lock = threading.RLock()
 
     def _load_state(self) -> Dict[str, Any]:
         if not self.state_path.is_file():
@@ -314,14 +320,26 @@ class WatchTriggerEngine:
             _reject_path_symlinks(arch, check_leaf=True)
             arch.parent.mkdir(parents=True, exist_ok=True)
             _reject_path_symlinks(arch, check_leaf=True)
-            line = json.dumps(dict(event), ensure_ascii=False) + "\n"
+            raw_line = (json.dumps(dict(event), ensure_ascii=False) + "\n").encode("utf-8")
             fd = os.open(
                 arch,
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0),
                 0o600,
             )
-            with os.fdopen(fd, "a", encoding="utf-8") as f:
-                f.write(line)
+            try:
+                view = memoryview(raw_line)
+                written = 0
+                while written < len(view):
+                    chunk = os.write(fd, view[written:])
+                    if chunk <= 0:
+                        raise OSError("Short write appending trigger archive line")
+                    written += chunk
+            finally:
+                os.close(fd)
             return "archived"
 
         if rule.action == "webhook":
@@ -342,29 +360,12 @@ class WatchTriggerEngine:
             title = f"WeChat · {event['rule']}"
             subtitle = _clean_text(event["session_display_name"], max_len=60)
             msg = f"{_clean_text(event['sender'], max_len=40)}: {_clean_text(event['preview'], max_len=140)}"
-            tn = shutil.which("terminal-notifier")
-            if tn:
-                subprocess.run(
-                    [tn, "-title", title, "-subtitle", subtitle, "-message", msg],
-                    check=False,
-                    capture_output=True,
-                    timeout=5,
-                )
-                return "notified_terminal_notifier"
-            if sys.platform != "darwin":
-                return "notify_unsupported"
-            script = (
-                "on run argv\n"
-                "  display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\n"
-                "end run"
+            return send_notification(
+                title=title,
+                message=msg,
+                subtitle=subtitle,
+                platform=sys.platform,
             )
-            subprocess.run(
-                ["/usr/bin/osascript", "-e", script, msg, title, subtitle],
-                check=False,
-                capture_output=True,
-                timeout=5,
-            )
-            return "notified_osascript"
 
         return "ignored"
 
@@ -373,6 +374,17 @@ class WatchTriggerEngine:
         changed_sessions: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Evaluate newly synced messages against enabled trigger rules."""
+        with self._state_lock:
+            if self.dry_run:
+                return self._evaluate_once_locked(changed_sessions)
+            with cross_process_file_lock(self.state_path):
+                return self._evaluate_once_locked(changed_sessions)
+
+    def _evaluate_once_locked(
+        self,
+        changed_sessions: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute one trigger evaluation cycle while holding state locks."""
         state = self._load_state()
         initialized = isinstance(state.get("cursors"), dict)
         cursors: Dict[str, List[int]] = dict(state.get("cursors") or {})

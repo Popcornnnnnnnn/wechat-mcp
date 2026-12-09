@@ -395,7 +395,9 @@ def private_output(
             os.fsync(output.fileno())
             output.close()
             if replace:
-                os.replace(temp_path, path)
+                from wechat_mcp.platform.fs import safe_replace
+
+                safe_replace(temp_path, path)
             else:
                 try:
                     os.link(temp_path, path)
@@ -490,3 +492,8 @@ def restrict_existing_database(path: Path) -> None:
         except PermissionError:
             if sys.platform != "win32":
                 raise
+
+
+reject_path_symlinks = _reject_path_symlinks
+make_private_directory = _make_private_directory
+fsync_dir_best_effort = _fsync_dir_best_effort
