@@ -44,6 +44,7 @@ from wechat_mcp.db.favorites import FavoritesReader
 from wechat_mcp.db.media import MediaManager, prepare_inline_image
 from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
+from wechat_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 from wechat_mcp.db.timeline import TimelineReader, load_contact_tags
@@ -3468,7 +3469,65 @@ def create_mcp_server(
             return multimodal_index.stats()
         return json.dumps(safe(_impl), ensure_ascii=False)
 
+    def _build_open_loops_digest(days: int = 14) -> str:
+        def _impl() -> str:
+            _ensure_fresh(False)
+            policy = _get_privacy_policy()
+            eff_days = max(1, min(int(days), 90))
+            tracker = OpenLoopsTracker(
+                reader,
+                self_wxid=config.wxid if config else None,
+            )
+            scanned = tracker.scan(
+                days=eff_days,
+                limit=30,
+                include_groups=True,
+                privacy_policy=policy,
+            )
+            return format_open_loops_markdown(scanned)
+
+        res = safe(_impl)
+        if isinstance(res, dict):
+            return json.dumps(res, ensure_ascii=False)
+        return str(res)
+
+    @server.resource(
+        "wechat-core://open-loops",
+        name="wechat_open_loops",
+        description="Pending 14-day DM unanswered questions, unaddressed group @mentions, and open commitments",
+        mime_type="text/markdown",
+    )
+    def resource_open_loops() -> str:
+        return _build_open_loops_digest(14)
+
+    @server.resource(
+        "wechat-core://open-loops/{days}",
+        name="wechat_open_loops_window",
+        description="Open loops across authorized chats for a custom lookback window in days (1-90)",
+        mime_type="text/markdown",
+    )
+    def resource_open_loops_window(days: str) -> str:
+        try:
+            parsed_days = int(str(days).strip())
+        except ValueError:
+            parsed_days = 14
+        return _build_open_loops_digest(parsed_days)
+
     # Native MCP Prompts
+    @server.prompt(
+        name="open_loops_triage",
+        description="Prioritize unanswered DMs, group @mentions, and open commitments without auto-sending",
+    )
+    def prompt_open_loops_triage(days: int = 14) -> str:
+        eff_days = max(1, min(int(days), 90))
+        digest = _build_open_loops_digest(eff_days)
+        return (
+            f"Review the {eff_days}-day open loops below. Cross-check urgent items with "
+            "`wechat_core_unread` and `wechat_core_dossier` if additional context is needed, "
+            "prioritize what needs a response first, and draft suggested replies ONLY for the user "
+            "to approve (do NOT send anything automatically).\n\n"
+            f"{digest}"
+        )
     @server.prompt(
         name="pre_meeting_brief",
         description="Assemble a concise pre-meeting briefing from a contact's offline WeChat dossier",
