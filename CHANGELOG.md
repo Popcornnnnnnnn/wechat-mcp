@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unified fail-closed `privacy_scope` & concurrency lock hardening:** Consolidated canonical privacy metadata resolution and filtering into `src/wechat_mcp/privacy_scope.py` across MCP (including `group_digest`), REST (returning HTTP `503` on unreadable privacy metadata), `open-loops`, and CLI `find`; hardened concurrency locks across `MultimodalIndex`, `SenderResolver`, and `RecallArchive` (#34, #37).
 
 ### Fixed
-- **P1 privacy, shard, config, and CLI/doctor fixes:** Guarded `moments_cache_export` with privacy filtering, fixed `TimelineReader` to read overflow shards, redacted `summary_api_key` in `Config.to_dict()` (`summary_api_key_configured` boolean), moved `find_wechat_pid` into `platform/process.py` with Windows support, fixed `popcornnn-wechat-mcp[media]` hints in `doctor`, and hardened sync, triggers, and shard edge cases (#32, #33, #37).
+- **P1 privacy, shard, config, and CLI/doctor fixes:** Guarded `moments_cache_export` with privacy filtering, fixed `TimelineReader` to read overflow shards, redacted `summary_api_key` in `Config.to_dict()` (`summary_api_key_configured` boolean), moved `find_wechat_pid` into `platform/process.py` (Windows-safe, returns `None` on Windows), fixed `popcornnn-wechat-mcp[media]` hints in `doctor`, and hardened sync, triggers, and shard edge cases (#32, #33, #37).
 
 ## [0.6.0] - 2026-12-09
 
