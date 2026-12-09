@@ -21,6 +21,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Union
 import xml.etree.ElementTree as ET
@@ -71,6 +72,7 @@ class RecallArchive:
         raw_archive = Path(archive_path) if archive_path else (self.db_dir / "recall-archive.sqlite")
         _reject_path_symlinks(raw_archive, check_leaf=True)
         self.archive_path = raw_archive.resolve()
+        self._lock = threading.RLock()
         self._indexed_msgs: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._archived_server_ids: Set[int] = set()
         self._processed_tip_ids: Set[int] = set()
@@ -80,73 +82,86 @@ class RecallArchive:
         else:
             self._load_existing_ids_readonly()
 
+    def _connect_rw(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.archive_path, timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        return conn
+
+    def _connect_ro(self) -> sqlite3.Connection:
+        uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        return conn
+
     def _ensure_db(self) -> None:
-        if not self._db_initialized:
-            self._init_db()
+        with self._lock:
+            if not self._db_initialized:
+                self._init_db()
 
     def _load_existing_ids_readonly(self) -> None:
         """Load archived IDs read-only if archive already exists; never create files."""
-        if self.archive_path.is_symlink():
-            raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        if not self.archive_path.is_file():
-            return
-        try:
-            uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
-            with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
-                cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
-                self._archived_server_ids = {r[0] for r in cur.fetchall()}
-                cur = db.execute(
-                    "SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL"
-                )
-                self._processed_tip_ids = {r[0] for r in cur.fetchall()}
-        except sqlite3.OperationalError:
-            pass
+        with self._lock:
+            if self.archive_path.is_symlink():
+                raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+            if not self.archive_path.is_file():
+                return
+            try:
+                with contextlib.closing(self._connect_ro()) as db:
+                    cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
+                    self._archived_server_ids = {r[0] for r in cur.fetchall()}
+                    cur = db.execute(
+                        "SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL"
+                    )
+                    self._processed_tip_ids = {r[0] for r in cur.fetchall()}
+            except sqlite3.OperationalError:
+                pass
 
     def _init_db(self) -> None:
         """Initialize archive SQLite database and schema."""
-        if self.archive_path.is_symlink():
-            raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        prepare_private_database(self.archive_path)
-        with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
-            with db:
-                db.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS recalls (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        server_id INTEGER UNIQUE,
-                        session TEXT NOT NULL,
-                        sender TEXT,
-                        content TEXT,
-                        recalled_at INTEGER NOT NULL,
-                        source TEXT NOT NULL,
-                        media_path TEXT,
-                        sender_wxid TEXT,
-                        chatroom_id TEXT,
-                        seq INTEGER,
-                        created_at INTEGER,
-                        detected_at INTEGER
+        with self._lock:
+            if self.archive_path.is_symlink():
+                raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+            prepare_private_database(self.archive_path)
+            with contextlib.closing(self._connect_rw()) as db:
+                with db:
+                    db.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS recalls (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            server_id INTEGER UNIQUE,
+                            session TEXT NOT NULL,
+                            sender TEXT,
+                            content TEXT,
+                            recalled_at INTEGER NOT NULL,
+                            source TEXT NOT NULL,
+                            media_path TEXT,
+                            sender_wxid TEXT,
+                            chatroom_id TEXT,
+                            seq INTEGER,
+                            created_at INTEGER,
+                            detected_at INTEGER
+                        )
+                        """
                     )
-                    """
-                )
-                db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_session ON recalls(session);")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_recalled_at ON recalls(recalled_at);")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_source ON recalls(source);")
-                db.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS processed_tips (
-                        tip_server_id INTEGER PRIMARY KEY
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_session ON recalls(session);")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_recalled_at ON recalls(recalled_at);")
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_recalls_source ON recalls(source);")
+                    db.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS processed_tips (
+                            tip_server_id INTEGER PRIMARY KEY
+                        )
+                        """
                     )
-                    """
-                )
 
-            # Pre-load archived server_ids
-            cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
-            self._archived_server_ids = {r[0] for r in cur.fetchall()}
+                # Pre-load archived server_ids
+                cur = db.execute("SELECT server_id FROM recalls WHERE server_id IS NOT NULL")
+                self._archived_server_ids = {r[0] for r in cur.fetchall()}
 
-            # Pre-load processed tip server_ids
-            cur = db.execute("SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL")
-            self._processed_tip_ids = {r[0] for r in cur.fetchall()}
-        self._db_initialized = True
+                # Pre-load processed tip server_ids
+                cur = db.execute("SELECT tip_server_id FROM processed_tips WHERE tip_server_id IS NOT NULL")
+                self._processed_tip_ids = {r[0] for r in cur.fetchall()}
+            self._db_initialized = True
 
     def _fetch_recent_messages(self, session: str, limit: int = 1000) -> Any:
         """Fetch latest messages, falling back cleanly for minimal reader mocks."""
@@ -157,16 +172,18 @@ class RecallArchive:
 
     def index_current_messages(self, session: str) -> None:
         """Pre-index latest messages for diff-based detection."""
-        data = self._fetch_recent_messages(session, limit=1000)
-        msgs = data.get("messages", []) if isinstance(data, dict) else []
-        self._indexed_msgs[session] = {
-            m["server_id"]: m for m in msgs if m.get("server_id")
-        }
+        with self._lock:
+            data = self._fetch_recent_messages(session, limit=1000)
+            msgs = data.get("messages", []) if isinstance(data, dict) else []
+            self._indexed_msgs[session] = {
+                m["server_id"]: m for m in msgs if m.get("server_id")
+            }
 
     def _is_recalled(self, server_id: Optional[int]) -> bool:
         if server_id is None:
             return False
-        return server_id in self._archived_server_ids
+        with self._lock:
+            return server_id in self._archived_server_ids
 
     def _parse_revoke_tip(self, content: str) -> Dict[str, Any]:
         """Parse revoke XML or plain text tip with regex fallback."""
@@ -257,25 +274,30 @@ class RecallArchive:
 
     def scan(self, session: Optional[str] = None) -> List[Dict[str, Any]]:
         """Dual-signal scan: tip matching (Signal 1) + vanished diff (Signal 2)."""
-        self._ensure_db()
-        if session is not None:
-            return self._scan_session(session)
+        with self._lock:
+            self._ensure_db()
+            if session is not None:
+                return self._scan_session(session)
 
-        # If no session specified, scan all known sessions
-        detected: List[Dict[str, Any]] = []
-        chats = self.reader.list_chats()
-        chat_list = chats.get("chats", chats) if isinstance(chats, dict) else chats
-        for c in chat_list:
-            sess_name = (
-                c.get("username") or c.get("session")
-                if isinstance(c, dict)
-                else str(c)
-            )
-            if sess_name:
-                detected.extend(self._scan_session(sess_name))
-        return detected
+            # If no session specified, scan all known sessions
+            detected: List[Dict[str, Any]] = []
+            chats = self.reader.list_chats()
+            chat_list = chats.get("chats", chats) if isinstance(chats, dict) else chats
+            for c in chat_list:
+                sess_name = (
+                    c.get("username") or c.get("session")
+                    if isinstance(c, dict)
+                    else str(c)
+                )
+                if sess_name:
+                    detected.extend(self._scan_session(sess_name))
+            return detected
 
     def _scan_session(self, session: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            return self._scan_session_locked(session)
+
+    def _scan_session_locked(self, session: str) -> List[Dict[str, Any]]:
         detected: List[Dict[str, Any]] = []
         current_data = self._fetch_recent_messages(session, limit=1000)
         current_msgs = (
@@ -406,56 +428,58 @@ class RecallArchive:
 
     def _persist_recall(self, rec: Dict[str, Any]) -> None:
         """Persist recall record to SQLite database. OperationalError propagates."""
-        self._ensure_db()
-        if self.archive_path.is_symlink():
-            raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
-            with db:
-                db.execute(
-                    """
-                    INSERT OR IGNORE INTO recalls(
-                        server_id, session, sender, content, recalled_at, source,
-                        media_path, sender_wxid, chatroom_id, seq, created_at, detected_at
-                    )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        rec.get("server_id"),
-                        rec.get("session"),
-                        rec.get("sender"),
-                        rec.get("content"),
-                        _safe_int(rec.get("recalled_at"), int(time.time())),
-                        rec.get("source"),
-                        rec.get("media_path"),
-                        rec.get("sender_wxid") or rec.get("sender"),
-                        rec.get("chatroom_id")
-                        or (
-                            rec.get("session")
-                            if "@chatroom" in str(rec.get("session", ""))
-                            else None
+        with self._lock:
+            self._ensure_db()
+            if self.archive_path.is_symlink():
+                raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+            with contextlib.closing(self._connect_rw()) as db:
+                with db:
+                    db.execute(
+                        """
+                        INSERT OR IGNORE INTO recalls(
+                            server_id, session, sender, content, recalled_at, source,
+                            media_path, sender_wxid, chatroom_id, seq, created_at, detected_at
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            rec.get("server_id"),
+                            rec.get("session"),
+                            rec.get("sender"),
+                            rec.get("content"),
+                            _safe_int(rec.get("recalled_at"), int(time.time())),
+                            rec.get("source"),
+                            rec.get("media_path"),
+                            rec.get("sender_wxid") or rec.get("sender"),
+                            rec.get("chatroom_id")
+                            or (
+                                rec.get("session")
+                                if "@chatroom" in str(rec.get("session", ""))
+                                else None
+                            ),
+                            _safe_int(rec.get("seq"), 0),
+                            rec.get("created_at"),
+                            rec.get("detected_at"),
                         ),
-                        _safe_int(rec.get("seq"), 0),
-                        rec.get("created_at"),
-                        rec.get("detected_at"),
-                    ),
-                )
-            if rec.get("server_id"):
-                self._archived_server_ids.add(rec["server_id"])
+                    )
+                if rec.get("server_id"):
+                    self._archived_server_ids.add(rec["server_id"])
 
     def _persist_processed_tip(self, tip_server_id: int) -> None:
         """Record processed tip server_id to SQLite database."""
         if not tip_server_id:
             return
-        self._ensure_db()
-        if self.archive_path.is_symlink():
-            raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        with contextlib.closing(sqlite3.connect(self.archive_path)) as db:
-            with db:
-                db.execute(
-                    "INSERT OR IGNORE INTO processed_tips(tip_server_id) VALUES(?)",
-                    (tip_server_id,),
-                )
-        self._processed_tip_ids.add(tip_server_id)
+        with self._lock:
+            self._ensure_db()
+            if self.archive_path.is_symlink():
+                raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
+            with contextlib.closing(self._connect_rw()) as db:
+                with db:
+                    db.execute(
+                        "INSERT OR IGNORE INTO processed_tips(tip_server_id) VALUES(?)",
+                        (tip_server_id,),
+                    )
+            self._processed_tip_ids.add(tip_server_id)
 
     @staticmethod
     def _sanitize_media_path(media_path: Any) -> Any:
@@ -546,8 +570,7 @@ class RecallArchive:
         eff_limit = max(1, min(_safe_int(limit, 50), 1000))
         eff_offset = max(0, _safe_int(offset, 0))
         eff_since = _safe_int(since, 0) if since is not None else None
-        uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        with contextlib.closing(self._connect_ro()) as db:
             sql = (
                 "SELECT server_id, session, sender, content, recalled_at, source, "
                 "media_path, sender_wxid, chatroom_id, seq FROM recalls"
@@ -594,8 +617,10 @@ class RecallArchive:
         """Return recall archive statistics."""
         if self.archive_path.is_symlink():
             raise sqlite3.OperationalError("Symlinked recall archive is not permitted")
-        indexed_count = sum(len(m) for m in self._indexed_msgs.values())
-        if not self._db_initialized and not self.archive_path.is_file():
+        with self._lock:
+            indexed_count = sum(len(m) for m in self._indexed_msgs.values())
+            db_initialized = self._db_initialized
+        if not db_initialized and not self.archive_path.is_file():
             return {
                 "total": 0,
                 "tip": 0,
@@ -604,8 +629,7 @@ class RecallArchive:
                 "indexed_messages": indexed_count,
                 "signals": {"tip": 0, "diff": 0},
             }
-        uri = f"{self.archive_path.resolve().as_uri()}?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        with contextlib.closing(self._connect_ro()) as db:
             try:
                 total = db.execute("SELECT COUNT(*) FROM recalls").fetchone()[0]
                 tip = db.execute("SELECT COUNT(*) FROM recalls WHERE source='tip'").fetchone()[0]

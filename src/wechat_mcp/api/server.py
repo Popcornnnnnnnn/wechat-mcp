@@ -24,9 +24,10 @@ import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from wechat_mcp import __version__
@@ -39,9 +40,20 @@ from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.open_loops import OpenLoopsTracker
 from wechat_mcp.db.reader import HistoryReader
-from wechat_mcp.db.timeline import TimelineReader
-from wechat_mcp.mcp.errors import redact_sensitive
-from wechat_mcp.privacy import PrivacyPolicy
+from wechat_mcp.privacy import PrivacyPolicy, redact_sensitive
+from wechat_mcp.privacy_scope import (
+    PolicyProvider,
+    PrivacyMetadataError,
+    SessionMetaIndex,
+    filter_dossier_payload,
+    filter_favorite,
+    filter_paged_items,
+    filter_recall,
+    filter_transform_paged_items,
+    is_index_hit_visible,
+    is_session_excluded,
+    is_target_excluded,
+)
 from wechat_mcp.private_files import open_private_input, private_output
 from wechat_mcp.watcher.recall import RecallArchive
 
@@ -159,80 +171,25 @@ def create_api_app(
                 return None
         return None
 
-    def _build_api_meta_map(policy: PrivacyPolicy) -> tuple[Dict[str, Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
-        if policy.is_empty:
-            return {}, {}
-        meta_map: Dict[str, Dict[str, Any]] = {}
-        try:
-            for s in TimelineReader(reader, privacy_policy=policy)._collect_session_metadata():
-                uname = str(s.get("username") or "").strip()
-                if uname:
-                    meta_map[uname] = dict(s)
-        except Exception:
-            pass
-        try:
-            for c in reader.list_contacts(limit=2000) or ():
-                uname = str(c.get("username") or "").strip()
-                if uname and uname not in meta_map:
-                    entry = dict(c)
-                    entry.setdefault(
-                        "display_name",
-                        c.get("remark") or c.get("nick_name") or c.get("alias") or uname,
-                    )
-                    entry.setdefault(
-                        "is_group", uname.lower().endswith(("@chatroom", "@im.chatroom"))
-                    )
-                    meta_map[uname] = entry
-        except Exception:
-            pass
-        return meta_map, policy.build_name_meta_index(meta_map)  # type: ignore[return-value]
+    policy_provider = PolicyProvider(config)
 
-    def _is_target_excluded(
-        policy: PrivacyPolicy,
-        target: str,
-        meta_map: Mapping[str, Mapping[str, Any]],
-        name_index: Mapping[str, Sequence[Mapping[str, Any]]],
-    ) -> bool:
-        if policy.is_empty:
-            return False
-        t = (target or "").strip()
-        meta = meta_map.get(t) or {}
-        if policy.is_excluded(
-            t,
-            display_name=str(meta.get("display_name") or ""),
-            remark=str(meta.get("remark") or ""),
-            tags=meta.get("tags"),
-            nick_name=str(meta.get("nick_name") or ""),
-            alias=str(meta.get("alias") or ""),
-            is_group=meta.get("is_group"),
-        ):
-            return True
-        if policy._is_person_excluded("", t, meta_map, name_index):  # type: ignore[arg-type]
-            return True
-        for entry in meta_map.values():
-            if t and t.casefold() in (
-                str(entry.get("display_name") or "").casefold(),
-                str(entry.get("remark") or "").casefold(),
-                str(entry.get("nick_name") or "").casefold(),
-            ):
-                if policy.is_excluded(
-                    str(entry.get("username") or ""),
-                    display_name=str(entry.get("display_name") or ""),
-                    remark=str(entry.get("remark") or ""),
-                    tags=entry.get("tags"),
-                    is_group=entry.get("is_group"),
-                ):
-                    return True
-        return False
+    @app.exception_handler(PrivacyMetadataError)
+    async def _handle_privacy_metadata_error(_request: Any, exc: PrivacyMetadataError) -> JSONResponse:
+        logger.warning("Privacy metadata unavailable (fail-closed): %s", redact_sensitive(str(exc)))
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Privacy metadata unavailable; request blocked fail-closed."},
+        )
 
-    recall_archive = _get_recall_archive()
-    dossier_builder = DossierBuilder(
-        reader,
-        moments_reader=moments_reader,
-        recall_archive=recall_archive,
-        favorites_reader=favorites_reader,
-        self_wxid=config.wxid if config else None,
-    )
+    def _new_dossier_builder(policy: PrivacyPolicy) -> DossierBuilder:
+        return DossierBuilder(
+            reader,
+            moments_reader=moments_reader,
+            recall_archive=_get_recall_archive(),
+            favorites_reader=favorites_reader,
+            self_wxid=config.wxid if config else None,
+            privacy_policy=policy,
+        )
 
     @app.get("/api/stats")
     def get_stats() -> Dict[str, Any]:
@@ -260,7 +217,7 @@ def create_api_app(
         since_time: Optional[int] = Query(None, ge=_INT64_MIN, le=_INT64_MAX),
     ) -> List[Dict[str, Any]]:
         """List active chat sessions sorted by last_timestamp descending."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
         chat_kw: Dict[str, Any] = {}
         if q:
             chat_kw["query"] = q
@@ -273,11 +230,35 @@ def create_api_app(
         if policy.is_empty:
             return reader.list_chats(limit=limit, offset=offset, **chat_kw)
 
-        meta_map, _ = _build_api_meta_map(policy)
-        fetch_lim = min(1000, max(limit + offset, 100) * 2)
-        raw = reader.list_chats(limit=fetch_lim, offset=0, **chat_kw)
-        visible = policy.filter_sessions(raw, meta_map)
-        return visible[offset : offset + limit]
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        paged = filter_transform_paged_items(
+            lambda lim, off: reader.list_chats(limit=lim, offset=off, **chat_kw),
+            lambda sess: (
+                policy.sanitize_session(
+                    sess,
+                    session_meta_map=meta_index.meta_map,
+                    _name_index=meta_index.name_index,
+                )
+                if not is_session_excluded(
+                    policy,
+                    str(sess.get("username") or ""),
+                    meta_index,
+                    extra_display=str(sess.get("display_name") or ""),
+                    extra_remark=str(sess.get("remark") or ""),
+                    extra_nick=str(sess.get("nick_name") or ""),
+                    extra_alias=str(sess.get("alias") or ""),
+                    extra_tags=sess.get("tags"),
+                    is_group=sess.get("is_group")
+                    if isinstance(sess.get("is_group"), bool)
+                    else None,
+                )
+                else None
+            ),
+            limit=limit,
+            offset=offset,
+            max_batch=1000,
+        )
+        return paged.items
 
     @app.get("/api/sessions/resolve")
     def resolve_session_endpoint(
@@ -285,23 +266,25 @@ def create_api_app(
         limit: int = Query(10, ge=1, le=100),
     ) -> Dict[str, Any]:
         """Resolve a fuzzy name, remark, alias, or wxid into ranked session candidates."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
         res = reader.resolve_session(q, limit=min(100, limit * 3 if not policy.is_empty else limit))
         if policy.is_empty or not isinstance(res, dict):
             return res
-        meta_map, _ = _build_api_meta_map(policy)
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         cands = [
-            c
+            dict(c)
             for c in (res.get("candidates") or [])
             if isinstance(c, Mapping)
-            and not policy.is_excluded(
-                str(c.get("username") or ""),
-                display_name=str(c.get("display_name") or ""),
-                remark=str(c.get("remark") or ""),
-                nick_name=str(c.get("nick_name") or ""),
-                alias=str(c.get("alias") or ""),
-                tags=c.get("tags"),
-                is_group=c.get("is_group"),
+            and not is_session_excluded(
+                policy,
+                str(c.get("username") or c.get("session") or ""),
+                meta_index,
+                extra_display=str(c.get("display_name") or ""),
+                extra_remark=str(c.get("remark") or ""),
+                extra_nick=str(c.get("nick_name") or ""),
+                extra_alias=str(c.get("alias") or ""),
+                extra_tags=c.get("tags"),
+                is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
             )
         ][:limit]
         out = dict(res)
@@ -331,9 +314,12 @@ def create_api_app(
         # Enforce memory bounds
         limit = max(1, min(limit, 1000))
         offset = max(0, offset)
-        policy = PrivacyPolicy.from_env_and_config(config)
-        meta_map, name_index = _build_api_meta_map(policy)
-        if not policy.is_empty and _is_target_excluded(policy, username, meta_map, name_index):
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if not policy.is_empty and (
+            is_target_excluded(policy, username, meta_index)
+            or (sender and is_target_excluded(policy, sender, meta_index, is_group=False))
+        ):
             return {
                 "session": username,
                 "count": 0,
@@ -362,7 +348,7 @@ def create_api_app(
             msg_kw["sender"] = sender
         res = reader.get_messages(**msg_kw)
         if not policy.is_empty and isinstance(res, dict) and isinstance(res.get("messages"), list):
-            filtered = policy.filter_messages(res["messages"], session_meta_map=meta_map)
+            filtered = policy.filter_messages(res["messages"], session_meta_map=meta_index.meta_map)
             out = dict(res)
             out["messages"] = filtered
             out["count"] = len(filtered)
@@ -383,9 +369,9 @@ def create_api_app(
             raise HTTPException(
                 status_code=422, detail="Provide either server_id or around_time"
             )
-        policy = PrivacyPolicy.from_env_and_config(config)
-        meta_map, name_index = _build_api_meta_map(policy)
-        if not policy.is_empty and _is_target_excluded(policy, username, meta_map, name_index):
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if not policy.is_empty and is_target_excluded(policy, username, meta_index):
             return {"session": username, "messages": [], "excluded": True}
         res = reader.get_context(
             username,
@@ -397,7 +383,9 @@ def create_api_app(
         )
         if not policy.is_empty and isinstance(res, dict) and isinstance(res.get("messages"), list):
             out = dict(res)
-            out["messages"] = policy.filter_messages(res["messages"], session_meta_map=meta_map)
+            out["messages"] = policy.filter_messages(
+                res["messages"], session_meta_map=meta_index.meta_map
+            )
             return out
         return res
 
@@ -405,30 +393,30 @@ def create_api_app(
     def get_contacts(
         q: str = "",
         limit: int = Query(50, ge=1, le=1000),
+        offset: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> List[Dict[str, Any]]:
         """Search local contact directory filtered by nickname, remark, or alias."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
         if policy.is_empty:
-            return reader.list_contacts(query=q, limit=limit)
-        meta_map, _ = _build_api_meta_map(policy)
-        rows = reader.list_contacts(query=q, limit=min(1000, limit * 3))
-        kept = []
-        for c in rows:
-            uname = str(c.get("username") or "").strip()
-            tags = (meta_map.get(uname) or {}).get("tags") if uname else None
-            if not policy.is_excluded(
-                uname,
-                display_name=str(c.get("remark") or c.get("nick_name") or uname),
-                remark=str(c.get("remark") or ""),
-                nick_name=str(c.get("nick_name") or ""),
-                alias=str(c.get("alias") or ""),
-                tags=tags,
-                is_group=uname.lower().endswith(("@chatroom", "@im.chatroom")),
-            ):
-                kept.append(c)
-                if len(kept) >= limit:
-                    break
-        return kept
+            return reader.list_contacts(query=q, limit=limit, offset=offset)
+        meta_index = SessionMetaIndex.build(reader, include_chats=False, policy=policy)
+        paged = filter_paged_items(
+            lambda lim, off: reader.list_contacts(query=q, limit=lim, offset=off),
+            lambda c: not is_session_excluded(
+                policy,
+                str(c.get("username") or "").strip(),
+                meta_index,
+                extra_display=str(c.get("remark") or c.get("nick_name") or c.get("username") or ""),
+                extra_remark=str(c.get("remark") or ""),
+                extra_nick=str(c.get("nick_name") or ""),
+                extra_alias=str(c.get("alias") or ""),
+                extra_tags=c.get("tags"),
+            ),
+            limit=limit,
+            offset=offset,
+            max_batch=1000,
+        )
+        return paged.items
 
     @app.get("/api/search")
     def search_endpoint(
@@ -443,37 +431,55 @@ def create_api_app(
         compact: bool = Query(False),
     ) -> List[Dict[str, Any]]:
         """Global message content search across conversation tables."""
-        policy = PrivacyPolicy.from_env_and_config(config)
-        meta_map, name_index = _build_api_meta_map(policy)
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         if not policy.is_empty:
-            if session and _is_target_excluded(policy, session, meta_map, name_index):
+            if session and is_target_excluded(policy, session, meta_index):
                 return []
-            if sender and policy._is_person_excluded("", sender, meta_map, name_index):  # type: ignore[arg-type]
+            if sender and is_target_excluded(policy, sender, meta_index, is_group=False):
                 return []
 
-        search_kw: Dict[str, Any] = {
-            "query": q,
-            "limit": min(1000, max(limit * 4, limit + offset)) if not policy.is_empty else limit,
-        }
+        base_kw: Dict[str, Any] = {"query": q}
         if session is not None:
-            search_kw["session"] = session
+            base_kw["session"] = session
         if since_time is not None:
-            search_kw["since_time"] = since_time
+            base_kw["since_time"] = since_time
         if until_time is not None:
-            search_kw["until_time"] = until_time
-        if offset > 0 and policy.is_empty:
-            search_kw["offset"] = offset
+            base_kw["until_time"] = until_time
         if type_ is not None:
-            search_kw["type_"] = type_
+            base_kw["type_"] = type_
         if sender is not None:
-            search_kw["sender"] = sender
+            base_kw["sender"] = sender
         if compact:
-            search_kw["compact"] = True
-        raw = reader.search_messages(**search_kw)
+            base_kw["compact"] = True
+
         if policy.is_empty:
-            return raw
-        filtered = policy.filter_messages(raw, session_meta_map=meta_map, query=q)
-        return filtered[offset : offset + limit]
+            call_kw = dict(base_kw, limit=limit)
+            if offset > 0:
+                call_kw["offset"] = offset
+            return reader.search_messages(**call_kw)
+
+        def _fetch_search(lim: int, off: int) -> List[Dict[str, Any]]:
+            try:
+                return list(reader.search_messages(limit=lim, offset=off, **base_kw))
+            except TypeError:
+                if off > 0:
+                    return []
+                return list(reader.search_messages(limit=lim, **base_kw))
+
+        paged = filter_transform_paged_items(
+            _fetch_search,
+            lambda msg: policy.filter_message(
+                msg,
+                session_meta_map=meta_index.meta_map,
+                _name_index=meta_index.name_index,
+                query=q,
+            ),
+            limit=limit,
+            offset=offset,
+            max_batch=1000,
+        )
+        return paged.items
 
     @app.get("/api/dossier/{contact}")
     def dossier_endpoint(
@@ -482,34 +488,14 @@ def create_api_app(
         max_messages: int = Query(100, ge=1, le=500),
     ) -> Dict[str, Any]:
         """Build an offline pre-meeting person dossier for a contact."""
-        policy = PrivacyPolicy.from_env_and_config(config)
-        meta_map, name_index = _build_api_meta_map(policy)
-        if not policy.is_empty and _is_target_excluded(policy, contact, meta_map, name_index):
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if not policy.is_empty and is_target_excluded(policy, contact, meta_index, is_group=False):
             return {"schema": "wechat.core.v1", "found": False, "excluded": True}
-        built = dossier_builder.build(contact, days=days, max_messages=max_messages)
+        built = _new_dossier_builder(policy).build(contact, days=days, max_messages=max_messages)
         if policy.is_empty or not isinstance(built, dict):
             return built
-        c_info = built.get("contact") if isinstance(built.get("contact"), Mapping) else {}
-        c_uname = str(c_info.get("username") or "")
-        if c_uname and _is_target_excluded(policy, c_uname, meta_map, name_index):
-            return {"schema": "wechat.core.v1", "found": False, "excluded": True}
-        out = dict(built)
-        if isinstance(out.get("direct_messages"), list):
-            out["direct_messages"] = policy.filter_messages(
-                out["direct_messages"], session_meta_map=meta_map
-            )
-        if isinstance(out.get("shared_groups"), list):
-            out["shared_groups"] = [
-                g
-                for g in out["shared_groups"]
-                if isinstance(g, Mapping)
-                and not policy.is_excluded(
-                    str(g.get("group_id") or g.get("username") or ""),
-                    display_name=str(g.get("display_name") or ""),
-                    is_group=True,
-                )
-            ]
-        return out
+        return filter_dossier_payload(policy, built, meta_index)
 
     @app.get("/api/favorites")
     def favorites_endpoint(
@@ -520,41 +506,53 @@ def create_api_app(
         tag: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
         """List or search parsed WeChat Favorites from decrypted favorite.db."""
-        policy = PrivacyPolicy.from_env_and_config(config)
-        fetch_lim = min(500, limit + offset + 50) if not policy.is_empty else limit
-        fetch_off = 0 if not policy.is_empty else offset
-        if q and q.strip():
-            res = favorites_reader.search_favorites(
-                q, limit=fetch_lim, offset=fetch_off, type_filter=fav_type, tag=tag
+        policy = policy_provider.get()
+        if policy.is_empty:
+            if q and q.strip():
+                return favorites_reader.search_favorites(
+                    q, limit=limit, offset=offset, type_filter=fav_type, tag=tag
+                )
+            return favorites_reader.list_favorites(
+                limit=limit, offset=offset, type_filter=fav_type, tag=tag
             )
-        else:
-            res = favorites_reader.list_favorites(
-                limit=fetch_lim, offset=fetch_off, type_filter=fav_type, tag=tag
-            )
-        if policy.is_empty or not isinstance(res, dict) or not isinstance(res.get("favorites"), list):
-            return res
-        meta_map, name_index = _build_api_meta_map(policy)
-        filtered = []
-        for fav in res["favorites"]:
-            if not isinstance(fav, Mapping):
-                continue
-            chat_id = str(fav.get("chat") or "").strip()
-            chat_name = str(fav.get("chat_name") or "").strip()
-            if (chat_id or chat_name) and _is_target_excluded(
-                policy, chat_id or chat_name, meta_map, name_index
-            ):
-                continue
-            from_id = str(fav.get("from_user") or "").strip()
-            from_name = str(fav.get("from_name") or "").strip()
-            if (from_id or from_name) and policy._is_person_excluded(
-                from_id, from_name, meta_map, name_index  # type: ignore[arg-type]
-            ):
-                continue
-            filtered.append(dict(fav))
-        paged = filtered[offset : offset + limit]
-        out = dict(res)
-        out["favorites"] = paged
-        out["total"] = len(filtered)
+
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        envelope_box: Dict[str, Any] = {}
+
+        def _fetch_favs(lim: int, off: int) -> List[Dict[str, Any]]:
+            if q and q.strip():
+                raw = favorites_reader.search_favorites(
+                    q, limit=lim, offset=off, type_filter=fav_type, tag=tag
+                )
+            else:
+                raw = favorites_reader.list_favorites(
+                    limit=lim, offset=off, type_filter=fav_type, tag=tag
+                )
+            if isinstance(raw, Mapping):
+                if not envelope_box:
+                    envelope_box.update(raw)
+                favs = raw.get("favorites")
+                return list(favs) if isinstance(favs, list) else []
+            return []
+
+        paged = filter_transform_paged_items(
+            _fetch_favs,
+            lambda fav: filter_favorite(policy, fav, meta_index),
+            limit=limit,
+            offset=offset,
+            max_batch=500,
+            count_total=True,
+        )
+        out = dict(envelope_box) if envelope_box else {
+            "schema": "wechat.core.v1",
+            "available": favorites_reader.available(),
+            "freshness": int(time.time()),
+        }
+        out["favorites"] = paged.items
+        out["total"] = paged.total
+        out["offset"] = offset
+        out["limit"] = limit
+        out["has_more"] = paged.has_more
         return out
 
     @app.get("/api/index/stats")
@@ -572,7 +570,7 @@ def create_api_app(
         offset: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> Dict[str, Any]:
         """Search Favorites, OCR images, voice transcripts, and files in lexical, semantic, or hybrid mode."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
         embed_client = build_embedding_client(config) if mode != "lexical" else None
         if policy.is_empty:
             if mode == "lexical":
@@ -589,27 +587,63 @@ def create_api_app(
                 offset=offset,
             )
 
-        meta_map, _ = _build_api_meta_map(policy)
-        over_limit = min(200, max(limit + offset, 50) * 2)
-        raw = multimodal_index.search_hybrid(
-            q,
-            client=embed_client,
-            mode=mode,
-            kind=kind,
-            session=session,
-            limit=over_limit,
-            offset=0,
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if session and is_target_excluded(policy, session, meta_index):
+            return {
+                "schema": "wechat.core.v1",
+                "available": multimodal_index.exists(),
+                "mode": mode,
+                "query": q,
+                "results": [],
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "excluded": True,
+            }
+
+        envelope_box: Dict[str, Any] = {}
+
+        def _fetch_idx(lim: int, off: int) -> List[Dict[str, Any]]:
+            if mode == "lexical":
+                raw = multimodal_index.search(
+                    q, kind=kind, session=session, limit=lim, offset=off
+                )
+            else:
+                raw = multimodal_index.search_hybrid(
+                    q,
+                    client=embed_client,
+                    mode=mode,
+                    kind=kind,
+                    session=session,
+                    limit=lim,
+                    offset=off,
+                )
+            if isinstance(raw, Mapping):
+                if not envelope_box:
+                    envelope_box.update(raw)
+                return list(raw.get("results") or [])
+            return []
+
+        paged = filter_paged_items(
+            _fetch_idx,
+            lambda hit: is_index_hit_visible(policy, hit, meta_index),
+            limit=limit,
+            offset=offset,
+            max_batch=200,
+            count_total=True,
         )
-        filtered = policy.filter_index_results(raw.get("results", []), meta_map)
-        paged = filtered[offset : offset + limit]
-        out = dict(raw)
-        out["results"] = paged
-        out["total"] = len(filtered)
+        out = dict(envelope_box) if envelope_box else {
+            "schema": "wechat.core.v1",
+            "available": multimodal_index.exists(),
+            "mode": mode,
+            "query": q,
+        }
+        out["results"] = paged.items
+        out["total"] = paged.total
         out["offset"] = offset
         out["limit"] = limit
-        out["has_more"] = (offset + len(paged)) < len(filtered) or (
-            len(raw.get("results", [])) >= over_limit
-        )
+        out["has_more"] = paged.has_more
         return out
 
     @app.get("/api/open-loops")
@@ -620,7 +654,7 @@ def create_api_app(
         session: Optional[str] = Query(None),
     ) -> Dict[str, Any]:
         """Return cross-session unanswered DM questions, group @mentions, and open commitments."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
         tracker = OpenLoopsTracker(reader, self_wxid=config.wxid if config else None)
         return tracker.scan(
             days=days,
@@ -637,14 +671,33 @@ def create_api_app(
         compact: bool = Query(True),
     ) -> Dict[str, Any]:
         """List unread authorized sessions with bounded recent message previews."""
-        policy = PrivacyPolicy.from_env_and_config(config)
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
         raw_unread = reader.list_chats(limit=500, unread_only=True)
-        meta_map, _ = _build_api_meta_map(policy)
-        visible_unread = (
-            policy.filter_sessions(raw_unread, meta_map)
-            if not policy.is_empty
-            else list(raw_unread)
-        )
+        if policy.is_empty:
+            visible_unread = list(raw_unread)
+        else:
+            visible_unread = [
+                policy.sanitize_session(
+                    sess,
+                    session_meta_map=meta_index.meta_map,
+                    _name_index=meta_index.name_index,
+                )
+                for sess in raw_unread
+                if not is_session_excluded(
+                    policy,
+                    str(sess.get("username") or ""),
+                    meta_index,
+                    extra_display=str(sess.get("display_name") or ""),
+                    extra_remark=str(sess.get("remark") or ""),
+                    extra_nick=str(sess.get("nick_name") or ""),
+                    extra_alias=str(sess.get("alias") or ""),
+                    extra_tags=sess.get("tags"),
+                    is_group=sess.get("is_group")
+                    if isinstance(sess.get("is_group"), bool)
+                    else None,
+                )
+            ]
         sessions_out: List[Dict[str, Any]] = []
         for sess in visible_unread[:limit]:
             entry = dict(sess)
@@ -660,7 +713,7 @@ def create_api_app(
                     )
                     raw_msgs = list(msg_res.get("messages", []) or [])
                     recent = (
-                        policy.filter_messages(raw_msgs, session_meta_map=meta_map)
+                        policy.filter_messages(raw_msgs, session_meta_map=meta_index.meta_map)
                         if not policy.is_empty
                         else raw_msgs
                     )
@@ -687,10 +740,10 @@ def create_api_app(
     ) -> Dict[str, Any]:
         """List archived recalled messages cleanly without auto-creating archive DB."""
         chat_filter = chatroom or session
-        policy = PrivacyPolicy.from_env_and_config(config)
-        meta_map, name_index = _build_api_meta_map(policy)
-        if chat_filter and not policy.is_empty and _is_target_excluded(
-            policy, chat_filter, meta_map, name_index
+        policy = policy_provider.get()
+        meta_index = SessionMetaIndex.build(reader, include_chats=True, policy=policy)
+        if chat_filter and not policy.is_empty and is_target_excluded(
+            policy, chat_filter, meta_index
         ):
             return {
                 "schema": "wechat.core.v1",
@@ -699,6 +752,7 @@ def create_api_app(
                 "total": 0,
                 "limit": limit,
                 "offset": offset,
+                "has_more": False,
                 "excluded": True,
             }
         arch = _get_recall_archive()
@@ -710,17 +764,17 @@ def create_api_app(
                 "total": 0,
                 "limit": limit,
                 "offset": offset,
+                "has_more": False,
             }
-        fetch_lim = min(1000, max(limit + offset, 50) * 2) if not policy.is_empty else limit
-        fetch_off = 0 if not policy.is_empty else offset
-        raw_recalls = arch.list_recalls(
-            limit=fetch_lim,
-            chatroom=chat_filter,
-            since=since if since > 0 else None,
-            offset=fetch_off,
-            compact=True,
-        )
+        since_arg = since if since > 0 else None
         if policy.is_empty:
+            raw_recalls = arch.list_recalls(
+                limit=limit,
+                chatroom=chat_filter,
+                since=since_arg,
+                offset=offset,
+                compact=True,
+            )
             return {
                 "schema": "wechat.core.v1",
                 "available": True,
@@ -729,24 +783,29 @@ def create_api_app(
                 "limit": limit,
                 "offset": offset,
             }
-        kept: List[Dict[str, Any]] = []
-        for rec in raw_recalls:
-            sess_val = str(rec.get("session") or rec.get("chatroom_id") or "").strip()
-            if sess_val and _is_target_excluded(policy, sess_val, meta_map, name_index):
-                continue
-            cleaned = policy.filter_message(
-                rec, session_meta_map=meta_map, _name_index=name_index
-            )
-            if cleaned is not None:
-                kept.append(cleaned)
-        paged = kept[offset : offset + limit]
+
+        paged = filter_transform_paged_items(
+            lambda lim, off: arch.list_recalls(
+                limit=lim,
+                chatroom=chat_filter,
+                since=since_arg,
+                offset=off,
+                compact=True,
+            ),
+            lambda rec: filter_recall(policy, rec, meta_index),
+            limit=limit,
+            offset=offset,
+            max_batch=1000,
+            count_total=True,
+        )
         return {
             "schema": "wechat.core.v1",
             "available": True,
-            "recalls": paged,
-            "total": len(kept),
+            "recalls": paged.items,
+            "total": paged.total,
             "limit": limit,
             "offset": offset,
+            "has_more": paged.has_more,
         }
 
     @app.post("/api/sync")
