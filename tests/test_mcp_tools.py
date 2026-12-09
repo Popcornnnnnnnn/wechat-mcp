@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -349,16 +350,22 @@ async def test_stdio_reads_synced_messages_without_rest_token(
     if sys.platform != "win32":
         assert keys.stat().st_mode & 0o777 == 0o600
 
+    stdio_env = {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "WECHAT_DB_DIR": str(db_dir),
+        "WECHAT_DECRYPTED_DIR": str(decrypted),
+        "WECHAT_KEYS_FILE": str(keys),
+        "WECHAT_RUNTIME_DIR": str(runtime),
+    }
+    if sys.platform == "win32":
+        for var in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "PATH", "TEMP", "TMP", "USERPROFILE"):
+            if var in os.environ:
+                stdio_env[var] = os.environ[var]
+        stdio_env["PYTHONUTF8"] = "1"
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "wechat_mcp.cli", "mcp", "--transport", "stdio", "--config", str(config_file)],
-        env={
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
-            "WECHAT_DB_DIR": str(db_dir),
-            "WECHAT_DECRYPTED_DIR": str(decrypted),
-            "WECHAT_KEYS_FILE": str(keys),
-            "WECHAT_RUNTIME_DIR": str(runtime),
-        },
+        env=stdio_env,
     )
     async with stdio_client(params) as (receive, send):
         async with ClientSession(receive, send, read_timeout_seconds=timedelta(seconds=10)) as client:

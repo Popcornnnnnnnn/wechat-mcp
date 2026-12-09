@@ -92,6 +92,7 @@ def test_f1_bound_01_wechat_process_not_running(tmp_path: Path):
             run_lldb_extraction(tmp_path, tmp_path / "keys.json")
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="MachVMScanner / task_for_pid is macOS-only")
 def test_f1_bound_02_sip_permission_denied_task_for_pid(tmp_path: Path):
     """F1-B2: Catches task_for_pid / LLDB attachment failure and handles safely."""
     # 1. Real kernel task_for_pid raises PermissionError when attaching to arbitrary PID without entitlement
@@ -699,11 +700,19 @@ def test_f9_bound_04_permission_denied_output_directory(tmp_path: Path):
     key = b"0123456789abcdef0123456789abcdef"
     generate_synthetic_encrypted_db(key, sql_script="CREATE TABLE t(x INT);", output_path=db_path)
 
+    runner = CliRunner()
+    if sys.platform == "win32":
+        blocker = tmp_path / "blocker_file"
+        blocker.write_text("not a directory", encoding="utf-8")
+        result = runner.invoke(main, ["decrypt", str(db_path), str(blocker / "out.db"), "--key", key.hex()])
+        assert result.exit_code != 0
+        assert "Decryption failed" in result.output or "Permission" in result.output or result.exit_code != 0
+        return
+
     ro_dir = tmp_path / "readonly_dest"
     ro_dir.mkdir()
     os.chmod(ro_dir, 0o555)
     try:
-        runner = CliRunner()
         result = runner.invoke(main, ["decrypt", str(db_path), str(ro_dir / "out.db"), "--key", key.hex()])
         assert result.exit_code != 0
         assert "Decryption failed" in result.output or "Permission" in result.output or result.exit_code != 0
@@ -719,6 +728,7 @@ def test_f9_bound_05_conflicting_cli_arguments():
     assert "No such option" in res.output
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT subprocess signal delivery is not supported on Windows")
 def test_f9_bound_06_sigint_graceful_shutdown():
     """F9-B6: Handles SIGINT signal without unhandled stacktrace."""
     root = Path(__file__).resolve().parent.parent
@@ -966,6 +976,7 @@ def test_f12_bound_04_legacy_repo_dirty_git_tree_safety(tmp_path: Path):
     assert can_delete is False  # Deletion halted safely
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS LaunchAgents POSIX directory permission (chmod 0o555) test")
 def test_f12_bound_05_read_only_launchagents_directory(tmp_path: Path):
     """F12-B5: LaunchAgent migration writer encountering non-writable directory raises PermissionError advising sudo."""
     ro_dir = tmp_path / "ReadOnlyLaunchAgents"

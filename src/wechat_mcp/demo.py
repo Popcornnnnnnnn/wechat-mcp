@@ -16,6 +16,7 @@
 """Isolated local synthetic WeChat 4.x sandbox for zero-risk onboarding (`--demo`)."""
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import hashlib
 import json
@@ -233,7 +234,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
     silk_bytes, silk_playable = _make_demo_silk()
 
     # 2. contact.db
-    with sqlite3.connect(dec_dir / "contact" / "contact.db") as cdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "contact" / "contact.db")) as cdb:
         cdb.execute(
             """
             CREATE TABLE contact(
@@ -276,7 +277,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         cdb.commit()
 
     # 3. session.db
-    with sqlite3.connect(dec_dir / "session" / "session.db") as sdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "session" / "session.db")) as sdb:
         sdb.execute(
             """
             CREATE TABLE SessionTable(
@@ -304,7 +305,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         sdb.commit()
 
     # 4. message_0.db
-    with sqlite3.connect(dec_dir / "message" / "message_0.db") as mdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "message" / "message_0.db")) as mdb:
         mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
         mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 86400,))
         mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -347,7 +348,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         mdb.commit()
 
     # 5. hardlink.db + media_0.db
-    with sqlite3.connect(dec_dir / "hardlink" / "hardlink.db") as hdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "hardlink" / "hardlink.db")) as hdb:
         hdb.execute("CREATE TABLE dir2id(username TEXT PRIMARY KEY);")
         hdb.execute("INSERT INTO dir2id(rowid, username) VALUES(1, ?), (2, ?);", (chat_md5, ym))
         hdb.execute("CREATE TABLE image_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
@@ -356,7 +357,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         hdb.execute("CREATE TABLE video_hardlink_info_v4(md5 TEXT, file_name TEXT, file_size INT, dir1 INT, dir2 INT, type INT);")
         hdb.commit()
 
-    with sqlite3.connect(dec_dir / "message" / "media_0.db") as vdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "message" / "media_0.db")) as vdb:
         vdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY);")
         vdb.execute("INSERT INTO Name2Id(rowid, user_name) VALUES(1, ?);", (session_alice,))
         vdb.execute("CREATE TABLE VoiceInfo(chat_name_id INT, create_time INT, local_id INT, svr_id INT, voice_data BLOB, data_index TEXT DEFAULT '0');")
@@ -364,7 +365,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         vdb.commit()
 
     # 6. favorite.db
-    with sqlite3.connect(dec_dir / "favorite" / "favorite.db") as fdb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "favorite" / "favorite.db")) as fdb:
         fdb.execute(
             """
             CREATE TABLE fav_db_item(
@@ -412,7 +413,7 @@ def _seed_sqlite_files(base: Path) -> Dict[str, Any]:
         "<ContentObject><type>1</type></ContentObject>"
         f"</TimelineObject><LocalExtraInfo><tid>8001</tid><nickname>Alice</nickname></LocalExtraInfo></SnsDataItem>"
     )
-    with sqlite3.connect(dec_dir / "sns" / "sns.db") as sndb:
+    with contextlib.closing(sqlite3.connect(dec_dir / "sns" / "sns.db")) as sndb:
         sndb.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY DESC, user_name TEXT, content TEXT, pack_info_buf TEXT);")
         sndb.execute("INSERT INTO SnsTimeLine VALUES(8001, ?, ?, '');", (session_alice, moments_xml))
         sndb.commit()

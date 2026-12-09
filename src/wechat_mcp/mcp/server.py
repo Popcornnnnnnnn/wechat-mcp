@@ -23,6 +23,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 from urllib.parse import unquote
@@ -176,10 +177,18 @@ def create_mcp_server(
         except ValueError:
             auto_sync_interval = 2.0
 
+        def _release_reader_handles_win32() -> None:
+            if sys.platform == "win32" and reader is not None:
+                shards = getattr(reader, "shards", None)
+                if shards is not None:
+                    shards.close()
+
         def _explicit_syncer() -> Any:
+            _release_reader_handles_win32()
             return sync_manager.sync_all(force=False, failure_cooldown_seconds=0.0)
 
         def _core_refresh_syncer() -> Any:
+            _release_reader_handles_win32()
             return sync_manager.sync_core_if_stale(
                 min_interval_seconds=0.0, force=False, failure_cooldown_seconds=0.0
             )
@@ -188,6 +197,7 @@ def create_mcp_server(
         core_refresh_syncer = _core_refresh_syncer
         if auto_sync_enabled:
             def _auto_sync_core() -> Any:
+                _release_reader_handles_win32()
                 return sync_manager.sync_core_if_stale(min_interval_seconds=auto_sync_interval)
 
             auto_sync_core = _auto_sync_core

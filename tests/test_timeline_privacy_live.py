@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any, Dict, List
 import zlib
@@ -81,7 +83,7 @@ def timeline_db_dir(tmp_path: Path) -> Path:
     secrets = _make_sample_secrets()
 
     # 1. contact.db (includes optional tags column)
-    with sqlite3.connect(contact_dir / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(contact_dir / "contact.db")) as db:
         db.execute(
             """
             CREATE TABLE contact(
@@ -115,7 +117,7 @@ def timeline_db_dir(tmp_path: Path) -> Path:
         db.commit()
 
     # 2. session.db
-    with sqlite3.connect(session_dir / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(session_dir / "session.db")) as db:
         db.execute(
             """
             CREATE TABLE SessionTable(
@@ -157,7 +159,7 @@ def timeline_db_dir(tmp_path: Path) -> Path:
         return tname
 
     # 3. message_0.db (recent shard)
-    with sqlite3.connect(msg_dir / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_0.db")) as db:
         db.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
         db.execute("INSERT INTO TimeStamp VALUES(1780000500);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -209,7 +211,7 @@ def timeline_db_dir(tmp_path: Path) -> Path:
         db.commit()
 
     # 4. message_1.db (older shard)
-    with sqlite3.connect(msg_dir / "message_1.db") as db:
+    with contextlib.closing(sqlite3.connect(msg_dir / "message_1.db")) as db:
         db.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
         db.execute("INSERT INTO TimeStamp VALUES(1750000100);")
         db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
@@ -931,7 +933,12 @@ def test_live_sqlcipher_uri_escapes_special_chars_in_filename(
 ):
     msg_dir = tmp_path / "message"
     msg_dir.mkdir()
-    rel = "message/msg #1?2%3.db"
+    if sys.platform == "win32":
+        rel = "message/msg #1%2.db"
+        expected_uri_tail = "%231%252.db?mode=ro"
+    else:
+        rel = "message/msg #1?2%3.db"
+        expected_uri_tail = "%231%3F2%253.db?mode=ro"
     (tmp_path / rel).write_bytes(b"enc")
 
     seen_uris: List[str] = []
@@ -952,7 +959,7 @@ def test_live_sqlcipher_uri_escapes_special_chars_in_filename(
     pool = LiveSQLCipherPool(tmp_path, {rel: _sample_key_hex()})
     pool.query(rel, "SELECT 1")
     assert len(seen_uris) == 1
-    assert "%231%3F2%253.db?mode=ro" in seen_uris[0]
+    assert expected_uri_tail in seen_uris[0]
     pool.close_all()
 
 

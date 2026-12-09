@@ -29,6 +29,7 @@ Generates realistic WeChat 4.x directory structures with:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 from pathlib import Path
@@ -134,10 +135,10 @@ class SyntheticWeChatFixture:
         if with_reserve:
             create_sqlite_db_with_reserve(db_path, sql_schema)
         else:
-            with sqlite3.connect(db_path) as db:
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
                 db.executescript(sql_schema)
 
-        with sqlite3.connect(db_path) as db:
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
             all_users = set(c["username"] for c in contacts)
             for cr in chatrooms:
                 all_users.add(cr["username"])
@@ -205,10 +206,10 @@ class SyntheticWeChatFixture:
         if with_reserve:
             create_sqlite_db_with_reserve(db_path, sql_schema)
         else:
-            with sqlite3.connect(db_path) as db:
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
                 db.executescript(sql_schema)
 
-        with sqlite3.connect(db_path) as db:
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
             for s in sessions:
                 db.execute(
                     "INSERT INTO SessionTable(username, type, unread_count, summary, "
@@ -262,10 +263,10 @@ class SyntheticWeChatFixture:
             if with_reserve:
                 create_sqlite_db_with_reserve(db_path, sql_schema)
             else:
-                with sqlite3.connect(db_path) as db:
+                with contextlib.closing(sqlite3.connect(db_path)) as db:
                     db.executescript(sql_schema)
 
-            with sqlite3.connect(db_path) as db:
+            with contextlib.closing(sqlite3.connect(db_path)) as db:
                 db.execute("INSERT INTO TimeStamp VALUES(?)", (shard_time,))
 
                 # Register users and senders in Name2Id

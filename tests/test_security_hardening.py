@@ -16,6 +16,7 @@
 """Security, boundary, resource-leak, and crash-resilience hardening tests."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import http.client
@@ -354,14 +355,15 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
     assert len(captured_cmds) == 1
     assert "process detach" in captured_cmds[0]
 
-    # find_wechat_pid passes -u <uid> and timeout=5
-    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run") as run_mock:
-        run_mock.return_value = MagicMock(returncode=0, stdout="4321\n")
-        pid = lldb_keys.find_wechat_pid()
-        assert pid == 4321
-        args, kwargs = run_mock.call_args
-        assert "-u" in args[0]
-        assert kwargs["timeout"] == 5
+    # find_wechat_pid passes -u <uid> and timeout=5 (POSIX pgrep only)
+    if sys.platform != "win32":
+        with patch("wechat_mcp.crypto.lldb_keys.subprocess.run") as run_mock:
+            run_mock.return_value = MagicMock(returncode=0, stdout="4321\n")
+            pid = lldb_keys.find_wechat_pid()
+            assert pid == 4321
+            args, kwargs = run_mock.call_args
+            assert "-u" in args[0]
+            assert kwargs["timeout"] == 5
 
     # grab_key_from_frame handles None / empty key_bytes cleanly
     frame = MagicMock()
@@ -682,7 +684,7 @@ def test_moments_ssrf_redirect_gzip_and_malformed_rows(tmp_path: Path, monkeypat
     sns_dir = tmp_path / "sns"
     sns_dir.mkdir()
     real_db = tmp_path / "real_sns.db"
-    with sqlite3.connect(real_db) as db:
+    with contextlib.closing(sqlite3.connect(real_db)) as db:
         db.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name BLOB, content TEXT)")
         xml_bad_ts = (
             "<SnsDataItem><TimelineObject>"
@@ -870,7 +872,7 @@ def test_favorites_and_dossier_bytes_recursion_symlinks_and_malformed(tmp_path: 
     deep_xml = ("<a>" * 2000) + "deep" + ("</a>" * 2000)
     group_xml = b"wxid_alice:\n<favitem><title>Group Fav</title><fromusr>wxid_alice</fromusr></favitem>"
 
-    with sqlite3.connect(real_fav) as db:
+    with contextlib.closing(sqlite3.connect(real_fav)) as db:
         db.execute(
             "CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, content BLOB, source_id TEXT, fromusr BLOB, realchatname TEXT, star INT);"
         )

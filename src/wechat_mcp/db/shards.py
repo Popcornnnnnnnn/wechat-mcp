@@ -397,3 +397,9 @@ class ShardManager:
         """Close connection and release file descriptors."""
         with self._lock:
             self._close_internal()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

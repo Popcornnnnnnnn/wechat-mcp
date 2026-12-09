@@ -853,7 +853,8 @@ def _persist_capture():
     try:
         with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
             tmp_name = out_f.name
-            os.fchmod(out_f.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(out_f.fileno(), 0o600)
             json.dump(capture_state, out_f, indent=2)
             out_f.flush()
         Path(tmp_name).replace(output_path)

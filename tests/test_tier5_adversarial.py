@@ -748,12 +748,11 @@ def test_cli_adversarial_invocations(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("wechat_mcp.config.get_search_roots", lambda: [search_root])
     monkeypatch.delenv("WECHAT_DB_DIR", raising=False)
     monkeypatch.delenv("WECHAT_WXID", raising=False)
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-        json.dump({"wxid": "nonexistent_account_wxid_xyz"}, f)
-        f.flush()
-        res4 = runner.invoke(main, ["sync", "--config", f.name])
-        assert res4.exit_code == 1
-        assert "not found" in res4.output
+    bad_wxid_cfg = tmp_path / "bad_wxid_config.json"
+    bad_wxid_cfg.write_text(json.dumps({"wxid": "nonexistent_account_wxid_xyz"}), encoding="utf-8")
+    res4 = runner.invoke(main, ["sync", "--config", str(bad_wxid_cfg)])
+    assert res4.exit_code == 1
+    assert "not found" in res4.output
 
     # 5. MCP command with invalid transport choice
     res5 = runner.invoke(main, ["mcp", "--transport", "websocket"])

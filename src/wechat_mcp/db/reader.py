@@ -201,6 +201,16 @@ class HistoryReader:
             }
         return None
 
+    def close(self) -> None:
+        """Close pooled SQLite shard connections."""
+        self.shards.close()
+
+    def __enter__(self) -> "HistoryReader":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
         with self.shards._lock:

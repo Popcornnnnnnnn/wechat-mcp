@@ -1204,13 +1204,29 @@ def test_p2_favorites_nested_redact_and_report_hygiene(
     assert "wxid_realuser12345" not in err_res.output
     assert "[REDACTED_WXID]" in err_res.output
 
-    bad_user_path = Path("/Users/test_user/nonexistent_dir_12345/wxid_realuser12345.json")
-    err_path_res = runner.invoke(
-        main,
-        ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(bad_user_path)],
-    )
-    assert err_path_res.exit_code != 0
-    assert "/Users/test_user" not in err_path_res.output
-    assert "/Users/[USER]" in err_path_res.output
-    assert "wxid_realuser12345" not in err_path_res.output
+    if sys.platform == "win32":
+        bad_user_path = Path(r"C:\Users\test_user\nonexistent_dir_12345\wxid_realuser12345.json")
+
+        def _deny_write(*_args, **_kwargs):
+            raise PermissionError(f"Access denied: {bad_user_path}")
+
+        monkeypatch.setattr("wechat_mcp.cli.private_output", _deny_write)
+        err_path_res = runner.invoke(
+            main,
+            ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(bad_user_path)],
+        )
+        assert err_path_res.exit_code != 0
+        assert r"C:\Users\test_user" not in err_path_res.output
+        assert r"C:\Users\[USER]" in err_path_res.output
+        assert "wxid_realuser12345" not in err_path_res.output
+    else:
+        bad_user_path = Path("/Users/test_user/nonexistent_dir_12345/wxid_realuser12345.json")
+        err_path_res = runner.invoke(
+            main,
+            ["report", "daily", "--db-dir", str(dec_dir), "-c", str(cfg_path), "--days", "0", "-o", str(bad_user_path)],
+        )
+        assert err_path_res.exit_code != 0
+        assert "/Users/test_user" not in err_path_res.output
+        assert "/Users/[USER]" in err_path_res.output
+        assert "wxid_realuser12345" not in err_path_res.output
 

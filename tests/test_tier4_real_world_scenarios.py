@@ -28,6 +28,7 @@ Tests complete end-to-end user workflows:
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import json
@@ -261,11 +262,11 @@ def test_scenario_05_live_wal_checkpoint_and_incremental_sync(tmp_path: Path):
 
     # Step 2: Decrypt initial version
     assert decrypt_database(enc_path, dec_path, key)
-    with sqlite3.connect(dec_path) as db:
+    with contextlib.closing(sqlite3.connect(dec_path)) as db:
         assert db.execute("SELECT COUNT(*) FROM Msg_test").fetchone()[0] == 1
 
     # Step 3: Active process writes to WAL
-    with sqlite3.connect(dec_path) as db:
+    with contextlib.closing(sqlite3.connect(dec_path)) as db:
         db.execute("PRAGMA journal_mode=WAL;")
         db.execute("INSERT INTO Msg_test VALUES(2, 'Message written during active session');")
         db.commit()
@@ -274,7 +275,7 @@ def test_scenario_05_live_wal_checkpoint_and_incremental_sync(tmp_path: Path):
         assert chk[0] == 0
 
     # Step 5: Verify updated record count
-    with sqlite3.connect(dec_path) as db:
+    with contextlib.closing(sqlite3.connect(dec_path)) as db:
         count = db.execute("SELECT COUNT(*) FROM Msg_test").fetchone()[0]
         assert count == 2
 

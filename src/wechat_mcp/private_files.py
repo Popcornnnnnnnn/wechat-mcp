@@ -24,6 +24,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 from typing import Iterator
 
@@ -36,6 +37,24 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover
+    msvcrt = None  # type: ignore[assignment]
+
+_THREAD_LOCK_GUARD = threading.Lock()
+_THREAD_FILE_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_thread_file_lock(lock_path: Path) -> threading.Lock:
+    key = lock_path.resolve()
+    with _THREAD_LOCK_GUARD:
+        lock = _THREAD_FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_FILE_LOCKS[key] = lock
+        return lock
 
 
 def invoking_user_owner() -> tuple[int, int] | None:
@@ -254,15 +273,54 @@ def _fsync_dir_best_effort(directory: Path) -> None:
 
 @contextmanager
 def cross_process_file_lock(path: Path, timeout_seconds: float = 15.0) -> Iterator[None]:
-    """Serialize read/modify/replace operations on *path* across sibling processes with bounded flock(2)."""
-    if fcntl is None:
-        yield
-        return
+    """Serialize read/modify/replace operations on *path* across sibling processes with bounded locking."""
     _make_private_directory(path.parent, invoking_user_owner())
     # Retained intentionally on disk so concurrent waiters never flock unlinked inodes.
     lock_path = path.parent / f".{path.name}.lock"
     if lock_path.is_symlink():
         raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+    if fcntl is None:
+        thread_lock = _get_thread_file_lock(lock_path)
+        budget = max(0.1, float(timeout_seconds))
+        deadline = time.monotonic() + budget
+        if not thread_lock.acquire(timeout=budget):
+            raise TimeoutError(f"Timed out acquiring file lock for {path.name}")
+        fd: int | None = None
+        locked = False
+        try:
+            if lock_path.is_symlink():
+                raise OSError(f"Refusing symlink lock file: {lock_path.name}")
+            fd = os.open(
+                lock_path,
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular lock file: {lock_path.name}")
+            if msvcrt is not None:
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out acquiring file lock for {path.name}")
+                        time.sleep(0.05)
+            yield
+        finally:
+            if fd is not None:
+                if locked and msvcrt is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                os.close(fd)
+            thread_lock.release()
+        return
     open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(lock_path, open_flags, 0o600)
     acquired = False
@@ -429,3 +487,6 @@ def restrict_existing_database(path: Path) -> None:
                 pass
         except FileNotFoundError:
             pass
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
