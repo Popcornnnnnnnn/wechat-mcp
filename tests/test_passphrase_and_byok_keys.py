@@ -42,8 +42,11 @@ from wechat_mcp.crypto.decrypt import (
 from wechat_mcp.crypto import lldb_keys
 from wechat_mcp.crypto.lldb_keys import (
     _capture_lldb_keys,
+    get_evp_key_register,
     get_mode_key_registers,
+    get_openssl_pbkdf_registers,
     get_pbkdf_passphrase_registers,
+    get_sqlite3_key_registers,
     grab_mode_key_from_frame,
     run_lldb_extraction,
 )
@@ -56,6 +59,7 @@ from wechat_mcp.crypto.passphrase_keys import (
     derive_db_key_from_passphrase,
     discover_external_key_sources,
     import_external_keys,
+    inspect_shadow_bootstrap_risks,
     parse_passphrase_bytes,
 )
 
@@ -722,15 +726,44 @@ def test_shadow_cleanup_and_app_safety_boundaries(tmp_path: Path):
     assert cmds[1] == ["xattr", "-dr", "com.apple.quarantine", str(dest_app)]
     assert cmds[2][:4] == ["codesign", "--force", "--deep", "--sign"]
 
-    # Cache hit requires valid codesign -v; failed codesign -v triggers rebuild
+    # Cache hit requires BOTH codesign -v == 0 AND codesign -dv showing Signature=adhoc without Tencent TeamID/runtime
     _make_synthetic_wechat_app(dest_app)
     with patch(
         "wechat_mcp.crypto.passphrase_keys.subprocess.run",
-        return_value=MagicMock(returncode=0),
+        side_effect=[
+            MagicMock(returncode=0, stdout="", stderr=""),
+            MagicMock(
+                returncode=0,
+                stdout="",
+                stderr="Signature=adhoc\nFormat=app bundle\n",
+            ),
+        ],
     ) as mock_verify_ok:
         assert bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app) == dest_app
-    assert mock_verify_ok.call_args.args[0] == ["codesign", "-v", str(dest_app)]
+    assert [c.args[0] for c in mock_verify_ok.call_args_list] == [
+        ["codesign", "-v", str(dest_app)],
+        ["codesign", "-dv", str(dest_app)],
+    ]
 
+    # Tencent-signed un-resigned leftover passes `codesign -v` yet MUST trigger rebuild
+    with patch(
+        "wechat_mcp.crypto.passphrase_keys.subprocess.run",
+        side_effect=[
+            MagicMock(returncode=0, stdout="", stderr=""),  # codesign -v
+            MagicMock(
+                returncode=0,
+                stdout="",
+                stderr="TeamIdentifier=5A4RE8SF68\nflags=0x10000(runtime)\n",
+            ),  # codesign -dv rejects Tencent/runtime copy
+            MagicMock(returncode=0),  # ditto
+            MagicMock(returncode=0),  # xattr
+            MagicMock(returncode=0),  # codesign --force --deep --sign -
+        ],
+    ) as mock_tencent_rebuild:
+        bootstrap.prepare_shadow_app(source_app=source_app, dest_app=dest_app)
+    assert mock_tencent_rebuild.call_count == 5
+
+    _make_synthetic_wechat_app(dest_app)
     with patch(
         "wechat_mcp.crypto.passphrase_keys.subprocess.run",
         side_effect=[
@@ -1346,4 +1379,100 @@ def test_capture_lldb_keys_timeout_runs_best_effort_detach(tmp_path: Path) -> No
         "quit",
     ]
     assert calls[1]["kwargs"].get("start_new_session") is True
+
+
+def test_shadow_preflight_risks_and_openssl_sqlite3_lldb_hooks(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    """Preflight warns on pinned uchg / running WeChat, and LLDB captures OpenSSL/SQLCipher hooks."""
+    _account_dir, db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+
+    # 1. Preflight warnings for uchg + running WeChat PID
+    pinned_app = _make_synthetic_wechat_app(tmp_path / "PinnedWeChat.app")
+    app_bin = pinned_app / "Contents" / "MacOS" / "WeChat"
+    uf_immutable = getattr(stat, "UF_IMMUTABLE", 0)
+    try:
+        if sys.platform == "darwin" and hasattr(os, "chflags") and uf_immutable:
+            os.chflags(app_bin, os.lstat(app_bin).st_flags | uf_immutable)
+        with patch("wechat_mcp.crypto.passphrase_keys.find_wechat_pid", return_value=9999):
+            warns = inspect_shadow_bootstrap_risks(pinned_app)
+        assert any("running (pid 9999)" in w for w in warns)
+        if sys.platform == "darwin" and hasattr(os, "chflags") and uf_immutable:
+            assert any("uchg" in w for w in warns)
+    finally:
+        _clear_immutable_flags(pinned_app)
+
+    # 2. Register extraction helpers for PKCS5_PBKDF2_HMAC, EVP_CipherInit_ex, sqlite3_key(_v2)
+    ossl_arm = {
+        "x0": _make_reg(0x1001),
+        "x1": _make_reg((1 << 32) | 32),
+        "x2": _make_reg(0x1002),
+        "x3": _make_reg(16),
+    }
+    ossl_frame = MagicMock()
+    ossl_frame.FindRegister.side_effect = lambda n: ossl_arm.get(n)
+    assert get_openssl_pbkdf_registers(ossl_frame) == (0x1001, 32, 0x1002, 16)
+
+    evp_frame = MagicMock()
+    evp_frame.FindRegister.side_effect = lambda n: {"rcx": _make_reg(0x2002)}.get(n)
+    assert get_evp_key_register(evp_frame) == 0x2002
+
+    sql_v2_frame = MagicMock()
+    sql_v2_frame.FindRegister.side_effect = lambda n: {"x2": _make_reg(0x3003), "x3": _make_reg(99)}.get(n)
+    assert get_sqlite3_key_registers(sql_v2_frame, v2=True) == (0x3003, 99)
+
+    # 3. Generated LLDB script supports PKCS5_PBKDF2_HMAC (64-hex ASCII) & sqlite3_key_v2
+    staged_file = tmp_path / "staged_ossl.json"
+    all_targets = lldb_keys.collect_target_databases(db_dir)
+    captured_scripts: list[tuple[list[str], str]] = []
+
+    def capture_run(cmd, **_kwargs):
+        import_arg = next(a for a in cmd if a.startswith("command script import "))
+        script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
+        captured_scripts.append((list(cmd), script_path.read_text(encoding="utf-8")))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=capture_run):
+        _capture_lldb_keys(1234, db_dir, all_targets, staged_file, 10)
+
+    lldb_cmd, script_text = captured_scripts[0]
+    assert "breakpoint set -n PKCS5_PBKDF2_HMAC" in lldb_cmd
+    assert "breakpoint set -n EVP_CipherInit_ex" in lldb_cmd
+    assert "breakpoint set -n sqlite3_key" in lldb_cmd
+    assert "breakpoint set -n sqlite3_key_v2" in lldb_cmd
+
+    ns: dict[str, object] = {}
+    mock_lldb = MagicMock()
+    mock_lldb.SBError.return_value.Success.return_value = True
+    with patch.dict(sys.modules, {"lldb": mock_lldb}):
+        exec(compile(script_text, "lldb_ossl_hook.py", "exec"), ns)
+
+    contact_salt = _salts["contact/contact.db"]
+    ossl_exec_frame = MagicMock()
+    ossl_exec_frame.FindRegister.side_effect = lambda n: {
+        "x0": _make_reg(0x80001000),
+        "x1": _make_reg(64),
+        "x2": _make_reg(0x80002000),
+        "x3": _make_reg(16),
+    }.get(n)
+    ossl_exec_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.side_effect = [
+        passphrase.hex().encode("ascii"),
+        contact_salt,
+    ]
+    assert ns["bp_openssl_pbkdf_callback"](ossl_exec_frame, None, None) is True
+    assert ns["complete"] is True
+    staged_data = json.loads(staged_file.read_text(encoding="utf-8"))
+    assert staged_data["contact/contact.db"]["enc_key"] == expected_keys["contact/contact.db"].hex()
+
+    # Also test sqlite3_key_v2 99-byte x'<64hex><32hex>' keyspec capture
+    ns_sql: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": mock_lldb}):
+        exec(compile(script_text, "lldb_sql_hook.py", "exec"), ns_sql)
+    contact_key = expected_keys["contact/contact.db"]
+    raw_spec = f"x'{contact_key.hex()}{contact_salt.hex()}'".encode("ascii")
+    sql_frame = MagicMock()
+    sql_frame.FindRegister.side_effect = lambda n: {"x2": _make_reg(0x90001000), "x3": _make_reg(99)}.get(n)
+    sql_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.return_value = raw_spec
+    ns_sql["bp_sqlite3_key_v2_callback"](sql_frame, None, None)
+    assert ns_sql["discovered"]["contact/contact.db"]["enc_key"] == contact_key.hex()
 

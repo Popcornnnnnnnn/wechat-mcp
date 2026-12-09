@@ -16,6 +16,7 @@
 """FastMCP server registering exactly 48 tools (38 Core + 10 legacy aliases) with safe error envelopes."""
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import logging
@@ -25,6 +26,7 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 from urllib.parse import unquote
 
+import mcp.types as mcp_types
 from mcp.server.fastmcp import FastMCP
 
 from wechat_mcp.config import (
@@ -35,9 +37,10 @@ from wechat_mcp.config import (
     load_send_config_fallback,
     resolve_imported_archive_path,
 )
+from wechat_mcp.db.doc_parser import extract_document_text
 from wechat_mcp.db.dossier import DossierBuilder, format_dossier_markdown
 from wechat_mcp.db.favorites import FavoritesReader
-from wechat_mcp.db.media import MediaManager
+from wechat_mcp.db.media import MediaManager, prepare_inline_image
 from wechat_mcp.db.moments import MomentsReader
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
@@ -254,7 +257,7 @@ def create_mcp_server(
         ledger_cache["instance"] = OutboundLedger(path)
         return ledger_cache["instance"]
 
-    def safe(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Dict[str, Any]:
+    def safe(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Wrap method in safe error envelope to redact personal info and prevent crashes."""
         try:
             return method(*args, **kwargs)
@@ -2862,18 +2865,42 @@ def create_mcp_server(
         session: str,
         source_server_id: str,
         refresh: bool = False,
+        extract_text: bool = False,
+        max_chars: int = 20000,
+        page_start: int = 1,
+        page_limit: int = 10,
     ) -> dict:
-        """Export unchanged local bytes to a private configured directory; never downloads or sends."""
+        """Export unchanged local bytes to a private configured directory; optionally extract document text when extract_text=True."""
         def _impl() -> dict:
             _ensure_fresh(refresh)
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
                 return blocked
-            return active_media.export_media(
+            res = active_media.export_media(
                 resource_id=resource_id,
                 session=session,
                 source_server_id=source_server_id,
             )
+            if not extract_text:
+                return res
+            out_res = dict(res)
+            if res.get("media_type") == "file" and res.get("exported_path"):
+                eff_chars = max(100, min(int(max_chars), 100_000))
+                eff_start = max(1, int(page_start))
+                eff_pages = max(1, min(int(page_limit), 50))
+                out_res["document_text"] = extract_document_text(
+                    Path(res["exported_path"]),
+                    max_chars=eff_chars,
+                    page_start=eff_start,
+                    page_limit=eff_pages,
+                )
+            else:
+                out_res["document_text"] = {
+                    "status": "unsupported",
+                    "format": str(res.get("media_type") or "unknown"),
+                    "error": "extract_text is only supported for file attachments",
+                }
+            return out_res
         return safe(_impl)
 
     @server.tool()
@@ -2926,9 +2953,11 @@ def create_mcp_server(
         refresh: bool = False,
         ocr: bool = False,
         ocr_backend: str = "auto",
-    ) -> dict:
-        """Decode an exact local V1/V2/XOR DAT image; optionally extract text via Apple Vision/Tesseract when ocr=True."""
-        def _impl() -> dict:
+        return_image: bool = False,
+        max_dimension: int = 1280,
+    ) -> Any:
+        """Decode an exact local V1/V2/XOR DAT image; optionally extract OCR text (ocr=True) or return native MCP ImageContent (return_image=True)."""
+        def _impl() -> Any:
             _ensure_fresh(refresh)
             blocked = _enforce_media_session(_get_privacy_policy(), session)
             if blocked is not None:
@@ -2938,23 +2967,49 @@ def create_mcp_server(
                 session=session,
                 source_server_id=source_server_id,
             )
-            if not ocr:
-                return res
-            from wechat_mcp.db.multimodal_index import select_ocr_backend
-
-            backend = select_ocr_backend(ocr_backend)
             out_res = dict(res)
             img_p = Path(res["image_path"])
-            out_res["ocr_backend"] = backend.name
-            if backend.available():
-                out_res["ocr_available"] = True
-                extracted = backend.extract_batch([img_p])
-                out_res["ocr_text"] = extracted.get(str(img_p), "")
-            else:
-                out_res["ocr_available"] = False
-                out_res["ocr_text"] = ""
-                out_res["ocr_reason"] = "No local OCR backend available (Apple Vision or Tesseract)"
-            return out_res
+            if ocr:
+                from wechat_mcp.db.multimodal_index import select_ocr_backend
+
+                backend = select_ocr_backend(ocr_backend)
+                out_res["ocr_backend"] = backend.name
+                if backend.available():
+                    out_res["ocr_available"] = True
+                    extracted = backend.extract_batch([img_p])
+                    out_res["ocr_text"] = extracted.get(str(img_p), "")
+                else:
+                    out_res["ocr_available"] = False
+                    out_res["ocr_text"] = ""
+                    out_res["ocr_reason"] = "No local OCR backend available (Apple Vision or Tesseract)"
+            if not return_image:
+                return out_res
+
+            eff_dim = max(128, min(int(max_dimension), 2048))
+            img_bytes, mime_type, out_w, out_h, resized = prepare_inline_image(
+                img_p,
+                max_dimension=eff_dim,
+            )
+            b64_data = base64.b64encode(img_bytes).decode("ascii")
+            out_res["inline_image"] = {
+                "included": True,
+                "mime_type": mime_type,
+                "bytes": len(img_bytes),
+                "width": out_w,
+                "height": out_h,
+                "resized": resized,
+            }
+            return [
+                mcp_types.TextContent(
+                    type="text",
+                    text=json.dumps(out_res, ensure_ascii=False),
+                ),
+                mcp_types.ImageContent(
+                    type="image",
+                    data=b64_data,
+                    mimeType=mime_type,
+                ),
+            ]
         return safe(_impl)
 
     @server.tool()

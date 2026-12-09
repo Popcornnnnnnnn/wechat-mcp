@@ -215,3 +215,82 @@ def test_vision_ocr_smoke_on_synthetic_png(tmp_path: Path):
     ocr = backend.extract_batch([png_path])
     text = ocr[str(png_path)]
     assert "INVOICE" in text.upper() or "2026" in text
+
+
+def test_multimodal_index_files_extracts_and_retries_missing(tmp_path: Path):
+    """MultimodalIndex.index_files indexes local attachments and skips missing ones without locking them out."""
+    import zipfile
+
+    docx_path = tmp_path / "Budget_Q4.docx"
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/word/2006/main">'
+            "<w:body><w:p><w:r><w:t>Travel reimbursement summary 2026</w:t></w:r></w:p></w:body></w:document>",
+        )
+
+    class _FakeReader:
+        def iter_media_messages(self, session: str = "", limit: int = 50):
+            return [
+                {"session": "wxid_doc", "server_id": 101, "type": 49, "create_time": 1710000100},
+                {"session": "wxid_doc", "server_id": 102, "type": 49, "create_time": 1710000200},
+                {"session": "wxid_doc", "server_id": 103, "type": 49, "create_time": 1710000300},
+            ]
+
+    missing_resolved = {"available": False}
+
+    class _FakeMedia:
+        def parse_media_reference(self, msg):
+            titles = {101: "Budget_Q4.docx", 102: "Later.txt", 103: "Archive.zip"}
+            return {"is_media": True, "media_type": "file", "title": titles.get(msg["server_id"], "")}
+
+        def extract_file_text(self, _rid: str, _sess: str, sid: str, **_kw):
+            if sid == "101":
+                from wechat_mcp.db.doc_parser import extract_document_text
+
+                return {
+                    "schema": "wechat.core.media.document-text.v1",
+                    "resource_id": "file:101:Budget_Q4.docx",
+                    "file_name": "Budget_Q4.docx",
+                    **extract_document_text(docx_path),
+                }
+            if sid == "102":
+                if not missing_resolved["available"]:
+                    raise FileNotFoundError("not cached yet")
+                return {
+                    "schema": "wechat.core.media.document-text.v1",
+                    "resource_id": "file:102:Later.txt",
+                    "file_name": "Later.txt",
+                    "status": "ok",
+                    "format": "txt",
+                    "backend": "stdlib_text",
+                    "total_pages": 1,
+                    "truncated": False,
+                    "text": "Followup contract deliverable",
+                }
+            return {
+                "schema": "wechat.core.media.document-text.v1",
+                "resource_id": "file:103:Archive.zip",
+                "file_name": "Archive.zip",
+                "status": "unsupported",
+                "format": "zip",
+                "text": "",
+            }
+
+    idx = MultimodalIndex(tmp_path)
+    res1 = idx.index_files(_FakeReader(), _FakeMedia())
+    assert res1["indexed"] == 1
+    assert res1["skipped_unavailable"] == 1
+    assert res1["skipped_unsupported"] == 1
+
+    # Once file 102 is cached locally, a second index_files run picks it up!
+    missing_resolved["available"] = True
+    res2 = idx.index_files(_FakeReader(), _FakeMedia())
+    assert res2["indexed"] == 1
+
+    hits = idx.search("reimbursement", kind="file")
+    assert hits["total"] == 1
+    assert hits["results"][0]["title"] == "Budget_Q4.docx"
+    hits2 = idx.search("deliverable", kind="file")
+    assert hits2["total"] == 1
+    assert hits2["results"][0]["title"] == "Later.txt"

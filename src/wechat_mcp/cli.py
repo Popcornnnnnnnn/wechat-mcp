@@ -575,6 +575,19 @@ def keys(
             if resolved_db.name == "db_storage"
             else (target_base_dir or resolved_db)
         )
+        source_bundle = (
+            Path(wechat_app).expanduser()
+            if wechat_app
+            else passphrase_keys._DEFAULT_SOURCE_APP
+        )
+        preflight_warnings = (
+            passphrase_keys.inspect_shadow_bootstrap_risks(source_bundle)
+            if pid is None
+            else []
+        )
+        if not as_json:
+            for warn_msg in preflight_warnings:
+                click.secho(f"Warning: {warn_msg}", fg="yellow", err=True)
         try:
             bootstrap = passphrase_keys.ShadowWeChatBootstrap()
             capture_kwargs: dict[str, Any] = {
@@ -586,7 +599,7 @@ def keys(
             if save_passphrase:
                 capture_kwargs["on_passphrase"] = _on_captured_passphrase
             if wechat_app:
-                capture_kwargs["source_app"] = Path(wechat_app).expanduser()
+                capture_kwargs["source_app"] = source_bundle
             res = bootstrap.run_shadow_passphrase_capture(account_dir, **capture_kwargs)
             if res.get("verified_dbs"):
                 _merge_v2_image_keys()
@@ -597,7 +610,12 @@ def keys(
                 err=True,
             )
             sys.exit(1)
-        payload = {"schema": "wechat.core.keys-shadow.v1", "output": str(target_output), **res}
+        payload = {
+            "schema": "wechat.core.keys-shadow.v1",
+            "output": str(target_output),
+            **({"warnings": preflight_warnings} if preflight_warnings else {}),
+            **res,
+        }
         if save_passphrase:
             payload["passphrase_saved"] = saved_passphrase_store is not None
             payload["passphrase_store"] = saved_passphrase_store
@@ -2471,8 +2489,9 @@ def timeline_cmd(
 @click.option("--chats/--no-chats", default=False, show_default=True, help="Incrementally index decrypted chat messages into FTS5")
 @click.option("--images/--no-images", default=False, show_default=True, help="OCR decoded local images")
 @click.option("--voice/--no-voice", default=False, show_default=True, help="Transcribe local SILK voice notes")
-@click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice messages (or chat rows if explicitly set) per run")
-@click.option("--session", default="", help="Restrict chat/image/voice indexing to one session")
+@click.option("--files/--no-files", default=False, show_default=True, help="Extract text from local PDF/Office/text file attachments")
+@click.option("--limit", type=int, default=50, show_default=True, help="Max images/voice/file messages (or chat rows if explicitly set) per run")
+@click.option("--session", default="", help="Restrict chat/image/voice/file indexing to one session")
 @click.option("--ocr", type=click.Choice(["auto", "vision", "tesseract"]), default="auto", show_default=True)
 @click.option("--whisper-model", type=click.Path(dir_okay=False), default=None, help="Path to ggml whisper model")
 @click.option("--transcribe-cmd", default=None, help="Custom local command taking WAV via {wav}")
@@ -2486,6 +2505,7 @@ def index_cmd(
     chats: bool,
     images: bool,
     voice: bool,
+    files: bool,
     limit: int,
     session: str,
     ocr: str,
@@ -2495,7 +2515,7 @@ def index_cmd(
     db_dir: Optional[str],
     as_json: bool,
 ) -> None:
-    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Chats, Vision OCR, Whisper voice)."""
+    """Build or inspect the private SQLite FTS5 multimodal index (Favorites, Chats, Vision OCR, Whisper voice, Files)."""
     import tempfile
 
     from wechat_mcp.db.favorites import FavoritesReader
@@ -2522,7 +2542,7 @@ def index_cmd(
         )
         report["chats"] = idx.index_chats(reader, session=session, limit=chat_limit)
 
-    if images or voice:
+    if images or voice or files:
         with tempfile.TemporaryDirectory(prefix="wechat-mcp-idx-") as tmp_dir:
             tmp_path = Path(tmp_dir)
             mgr = MediaManager(
@@ -2554,20 +2574,27 @@ def index_cmd(
                     model_path=model,
                     transcribe_cmd=cmd,
                 )
+            if files:
+                report["files"] = idx.index_files(
+                    reader,
+                    mgr,
+                    limit=limit,
+                    session=session,
+                )
 
     report["stats"] = idx.stats()
     if as_json:
         click.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         click.echo(f"Index summary: {report['stats']}")
-        for key in ("favorites", "chats", "images", "voice"):
+        for key in ("favorites", "chats", "images", "voice", "files"):
             if key in report:
                 click.echo(f"  {key}: {report[key]}")
 
 
 @main.command("find")
 @click.argument("query")
-@click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, chat, image_ocr, voice)")
+@click.option("--kind", default=None, help="Filter multimodal index by source_kind (favorite, chat, image_ocr, voice, file)")
 @click.option("--session", default=None, help="Filter by conversation session")
 @click.option("--since", default=None, help="Only include chat hits at/after this Unix timestamp or ISO date")
 @click.option("--until", default=None, help="Only include chat hits at/before this Unix timestamp or ISO date")

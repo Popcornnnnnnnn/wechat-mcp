@@ -29,13 +29,18 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from wechat_mcp.crypto.image_keys import derive_v2_image_keys
+from wechat_mcp.db.doc_parser import extract_document_text
 from wechat_mcp.db.media_crypto import (
     MAX_AUDIO_BYTES,
     MAX_MEDIA_BYTES,
@@ -385,6 +390,7 @@ class MediaManager:
         md5_list: List[str],
         session: str,
         create_time: int,
+        file_title: str = "",
     ) -> List[Dict[str, Any]]:
         """Resolve local file candidates via hardlink.db and fallback disk conventions."""
         if not md5_list and media_type not in ("image", "video", "file"):
@@ -572,6 +578,88 @@ class MediaManager:
                                 }
                             )
 
+        # Fallback for file attachments cached directly under msg/file/ or msg/attach/<chat_md5>/<YYYY-MM>/File/
+        if (
+            media_type == "file"
+            and not any(r["exists_locally"] for r in resources)
+            and self.wechat_base_dir is not None
+            and not self.wechat_base_dir.is_symlink()
+            and not (self.wechat_base_dir / "msg").is_symlink()
+        ):
+            cand_names: List[str] = []
+            for raw_name in [file_title] + [str(r.get("file_name") or "") for r in resources]:
+                clean_name = raw_name.strip()
+                if (
+                    clean_name
+                    and "\x00" not in clean_name
+                    and "/" not in clean_name
+                    and "\\" not in clean_name
+                    and clean_name not in (".", "..")
+                    and clean_name not in cand_names
+                ):
+                    cand_names.append(clean_name)
+
+            if cand_names:
+                ym_val = ""
+                if create_time > 0:
+                    try:
+                        ym_val = datetime.datetime.fromtimestamp(create_time).strftime("%Y-%m")
+                    except (OverflowError, OSError, ValueError):
+                        ym_val = ""
+
+                msg_root = self.wechat_base_dir / "msg"
+                file_root = msg_root / "file"
+                probe_specs: List[Tuple[Path, Tuple[str, ...]]] = []
+
+                if not file_root.is_symlink() and file_root.is_dir():
+                    for cname in cand_names:
+                        if ym_val:
+                            probe_specs.append((file_root, (ym_val, cname)))
+                        probe_specs.append((file_root, (cname,)))
+                    try:
+                        sub_dirs = sorted(
+                            d.name
+                            for d in file_root.iterdir()
+                            if not d.is_symlink() and d.is_dir() and d.name != ym_val
+                        )[:120]
+                    except OSError:
+                        sub_dirs = []
+                    for sub_name in sub_dirs:
+                        for cname in cand_names:
+                            probe_specs.append((file_root, (sub_name, cname)))
+
+                if session and ym_val:
+                    attach_root = msg_root / "attach"
+                    chat_md5 = hashlib.md5(session.encode("utf-8")).hexdigest()
+                    if not attach_root.is_symlink() and attach_root.is_dir():
+                        for cname in cand_names:
+                            probe_specs.append((attach_root, (chat_md5, ym_val, "File", cname)))
+
+                for allowed_root, segs in probe_specs:
+                    cand = _safe_subpath(allowed_root, *segs)
+                    if cand is None or str(cand) in seen_paths:
+                        continue
+                    try:
+                        cand_size, _ = _peek_dat_header(cand)
+                    except OSError:
+                        continue
+                    seen_paths.add(str(cand))
+                    md5_tag = md5_list[0] if md5_list else _safe_token(cand.name, "file")
+                    resources.append(
+                        {
+                            "resource_id": f"file:{md5_tag}:{cand.name}",
+                            "kind": "file",
+                            "variant": "file",
+                            "file_name": cand.name,
+                            "md5": md5_list[0] if md5_list else "",
+                            "exists_locally": True,
+                            "size": cand_size,
+                            "encrypted_container": None,
+                            "_rank": 1,
+                            "_path": cand,
+                        }
+                    )
+
         resources.sort(key=lambda r: (not r["exists_locally"], r["_rank"], -r["size"]))
         return resources
 
@@ -680,6 +768,7 @@ class MediaManager:
                 md5_list=ref["md5_candidates"],
                 session=session,
                 create_time=_safe_int(msg.get("create_time"), 0),
+                file_title=str(ref.get("title") or ""),
             )
         return msg, ref, resources
 
@@ -839,6 +928,7 @@ class MediaManager:
                     md5_list=ref["md5_candidates"],
                     session=msg["session"],
                     create_time=_safe_int(msg.get("create_time"), 0),
+                    file_title=str(ref.get("title") or ""),
                 )
             if any(r["exists_locally"] for r in resources):
                 continue
@@ -1035,3 +1125,129 @@ class MediaManager:
             **result,
             "resource_id": chosen["resource_id"],
         }
+
+    def extract_file_text(
+        self,
+        resource_id: str,
+        session: str,
+        source_server_id: str,
+        *,
+        max_chars: int = 50000,
+        page_start: int = 1,
+        page_limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Extract bounded text from a locally cached file attachment without mutating source."""
+        msg, ref, resources = self._resolve_message_and_resources(session, source_server_id)
+        if msg is None or ref["media_type"] != "file":
+            raise FileNotFoundError(
+                f"File message not found for session={session} server_id={source_server_id}"
+            )
+        chosen = self._pick_resource(resources, resource_id, session, source_server_id)
+        disk_path = chosen.get("_path")
+        if disk_path is None:
+            raise FileNotFoundError(
+                f"Local file path unavailable for session={session} server_id={source_server_id}"
+            )
+        file_p = Path(disk_path)
+        if file_p.is_symlink():
+            raise MediaDecodeError("Symlinked attachment file is not permitted")
+        if self.wechat_base_dir is not None:
+            base_resolved = self.wechat_base_dir.resolve()
+            if not file_p.resolve().is_relative_to(base_resolved):
+                raise MediaDecodeError("Attachment file path escapes WeChat base directory")
+        doc_res = extract_document_text(
+            file_p,
+            max_chars=max_chars,
+            page_start=page_start,
+            page_limit=page_limit,
+        )
+        return {
+            "schema": "wechat.core.media.document-text.v1",
+            "resource_id": chosen["resource_id"],
+            "file_name": chosen["file_name"],
+            **doc_res,
+        }
+
+
+_INLINE_MIME_BY_FORMAT = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+
+
+def prepare_inline_image(
+    image_path: Path | str,
+    *,
+    max_dimension: int = 1280,
+    max_bytes: int = 1_048_576,
+) -> Tuple[bytes, str, int, int, bool]:
+    """Read and optionally resize a local decoded image for bounded MCP ImageContent return."""
+    p = Path(image_path)
+    raw = _read_file_safe(p, MAX_MEDIA_BYTES)
+    fmt, width, height = parse_image_format_and_dimensions(raw)
+    eff_dim = max(128, min(int(max_dimension), 2048))
+    eff_max_bytes = max(4096, int(max_bytes))
+
+    mime = _INLINE_MIME_BY_FORMAT.get(fmt)
+    if fmt in ("WXGF", "UNKNOWN") or (mime is None and fmt != "BMP"):
+        raise MediaDecodeError(f"Image format {fmt!r} cannot be returned as inline MCP ImageContent")
+
+    needs_resize = (
+        mime is None
+        or (width > 0 and height > 0 and max(width, height) > eff_dim)
+        or len(raw) > eff_max_bytes
+    )
+    if not needs_resize and mime is not None:
+        return raw, mime, width, height, False
+
+    if sys.platform != "darwin":
+        if mime is not None and len(raw) <= eff_max_bytes:
+            return raw, mime, width, height, False
+        raise MediaDecodeError("Decoded image exceeds inline MCP limit and macOS sips resize is unavailable")
+
+    sips_bin = "/usr/bin/sips" if Path("/usr/bin/sips").is_file() else (shutil.which("sips") or "")
+    if not sips_bin:
+        if mime is not None and len(raw) <= eff_max_bytes:
+            return raw, mime, width, height, False
+        raise MediaDecodeError("macOS sips utility not found for inline image resizing")
+
+    with tempfile.TemporaryDirectory(prefix="wechat-sips-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        attempts = [
+            (eff_dim, "82"),
+            (min(eff_dim, 800), "60"),
+            (min(eff_dim, 512), "45"),
+        ]
+        for idx, (target_dim, quality) in enumerate(attempts):
+            out_path = Path(tmp_dir) / f"inline_{idx}.jpg"
+            proc = subprocess.run(
+                [
+                    sips_bin,
+                    "-Z",
+                    str(target_dim),
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    quality,
+                    str(p),
+                    "--out",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0 or out_path.is_symlink() or not out_path.is_file():
+                continue
+            resized_bytes = _read_file_safe(out_path, MAX_MEDIA_BYTES)
+            if len(resized_bytes) <= eff_max_bytes:
+                out_fmt, out_w, out_h = parse_image_format_and_dimensions(resized_bytes)
+                out_mime = _INLINE_MIME_BY_FORMAT.get(out_fmt, "image/jpeg")
+                return resized_bytes, out_mime, out_w, out_h, True
+
+    raise MediaDecodeError("Decoded image exceeds inline MCP byte cap even after resizing")

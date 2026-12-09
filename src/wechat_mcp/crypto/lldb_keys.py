@@ -190,6 +190,48 @@ def get_pbkdf_passphrase_registers(
     return None, None, None, None
 
 
+def get_openssl_pbkdf_registers(
+    frame: Any,
+) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
+    """Extract (pw_ptr, pw_len, salt_ptr, salt_len) for OpenSSL/BoringSSL PKCS5_PBKDF2_HMAC."""
+    for reg_names in (("x0", "x1", "x2", "x3"), ("rdi", "rsi", "rdx", "rcx")):
+        regs = [frame.FindRegister(name) for name in reg_names]
+        if all(r is not None and r.IsValid() for r in regs):
+            return (
+                regs[0].GetValueAsUnsigned(),
+                regs[1].GetValueAsUnsigned() & 0xFFFFFFFF,
+                regs[2].GetValueAsUnsigned(),
+                regs[3].GetValueAsUnsigned() & 0xFFFFFFFF,
+            )
+    return None, None, None, None
+
+
+def get_evp_key_register(frame: Any) -> Optional[int]:
+    """Extract key pointer (arg3) for EVP_CipherInit_ex (ARM64 x3, x86_64 rcx)."""
+    for reg_name in ("x3", "rcx"):
+        reg = frame.FindRegister(reg_name)
+        if reg is not None and reg.IsValid():
+            return reg.GetValueAsUnsigned()
+    return None
+
+
+def get_sqlite3_key_registers(
+    frame: Any, *, v2: bool = False
+) -> Tuple[Optional[int], Optional[int]]:
+    """Extract (key_ptr, key_len) for sqlite3_key / sqlite3_key_v2."""
+    pair_list = (
+        (("x2", "x3"), ("rdx", "rcx"))
+        if v2
+        else (("x1", "x2"), ("rsi", "rdx"))
+    )
+    for ptr_name, len_name in pair_list:
+        r_ptr = frame.FindRegister(ptr_name)
+        r_len = frame.FindRegister(len_name)
+        if r_ptr is not None and r_ptr.IsValid() and r_len is not None and r_len.IsValid():
+            return r_ptr.GetValueAsUnsigned(), (r_len.GetValueAsUnsigned() & 0xFFFFFFFF)
+    return None, None
+
+
 def collect_target_databases(db_dir: Path) -> Dict[str, bytes]:
     """Pre-scan db_storage and return dict of rel_path -> 4096-byte page 1."""
     targets: Dict[str, bytes] = {}
@@ -527,6 +569,7 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
 discovered = {{}}
 seen_keys = set()
 seen_pairs = set()
+seen_sql_passphrases = set()
 complete = False
 output_path = Path({json.dumps(str(staged_keys))})
 passphrase_output_raw = {json.dumps(str(staged_passphrase)) if staged_passphrase is not None else "None"}
@@ -615,6 +658,51 @@ def _derive_all_from_passphrase(pw_bytes):
         return True
     return changed
 
+def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
+    pair = (pw_bytes, salt_bytes)
+    if pair in seen_pairs:
+        return False
+
+    def _remember_pair(item):
+        if len(seen_pairs) < 4096:
+            seen_pairs.add(item)
+
+    rels = salt_to_rels.get(salt_bytes, [])
+    if not rels:
+        for rel, p1 in db_pages.items():
+            mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
+            if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
+                _remember_pair(pair)
+                return _record_key_bytes(pw_bytes)
+        _remember_pair(pair)
+        unmatched = [r for r in db_pages if r not in discovered]
+        if unmatched:
+            probe_rel = unmatched[0]
+            probe_p1 = db_pages[probe_rel]
+            probe_salt = probe_p1[:SALT_SZ]
+            probe_pair = (pw_bytes, probe_salt)
+            if probe_pair not in seen_pairs:
+                derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, probe_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
+                if verify_page1(probe_p1, derived):
+                    _persist_passphrase(pw_bytes)
+                    discovered[probe_rel] = {{"enc_key": derived.hex()}}
+                    _persist_discovered()
+                    _derive_all_from_passphrase(pw_bytes)
+                    return True
+                _remember_pair(probe_pair)
+        return False
+
+    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
+    for rel in rels:
+        if verify_page1(db_pages[rel], derived):
+            _persist_passphrase(pw_bytes)
+            discovered[rel] = {{"enc_key": derived.hex()}}
+            _persist_discovered()
+            _derive_all_from_passphrase(pw_bytes)
+            return True
+    _remember_pair(pair)
+    return False
+
 def bp_pbkdf_callback(frame, bp_loc, dict_):
     try:
         regs_pair = None
@@ -644,51 +732,129 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
         ):
             return False
 
-        pw_bytes = bytes(raw_pw)
-        salt_bytes = bytes(raw_salt)
-        pair = (pw_bytes, salt_bytes)
-        if pair in seen_pairs:
-            return False
-
-        def _remember_pair(item):
-            if len(seen_pairs) < 4096:
-                seen_pairs.add(item)
-
-        rels = salt_to_rels.get(salt_bytes, [])
-        if not rels:
-            for rel, p1 in db_pages.items():
-                mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
-                if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
-                    _remember_pair(pair)
-                    return _record_key_bytes(pw_bytes)
-            _remember_pair(pair)
-            unmatched = [r for r in db_pages if r not in discovered]
-            if unmatched:
-                probe_rel = unmatched[0]
-                probe_p1 = db_pages[probe_rel]
-                probe_salt = probe_p1[:SALT_SZ]
-                probe_pair = (pw_bytes, probe_salt)
-                if probe_pair not in seen_pairs:
-                    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, probe_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
-                    if verify_page1(probe_p1, derived):
-                        _persist_passphrase(pw_bytes)
-                        discovered[probe_rel] = {{"enc_key": derived.hex()}}
-                        _persist_discovered()
-                        _derive_all_from_passphrase(pw_bytes)
-                        return True
-                    _remember_pair(probe_pair)
-            return False
-
-        derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
-        for rel in rels:
-            if verify_page1(db_pages[rel], derived):
-                _persist_passphrase(pw_bytes)
-                discovered[rel] = {{"enc_key": derived.hex()}}
-                _persist_discovered()
-                _derive_all_from_passphrase(pw_bytes)
-                return True
-        _remember_pair(pair)
+        return _handle_pbkdf_bytes(bytes(raw_pw), bytes(raw_salt))
+    except Exception:
         return False
+
+def bp_openssl_pbkdf_callback(frame, bp_loc, dict_):
+    try:
+        regs_pair = None
+        for names in (("x0", "x1", "x2", "x3"), ("rdi", "rsi", "rdx", "rcx")):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                regs_pair = [r.GetValueAsUnsigned() for r in regs]
+                break
+        if regs_pair is None:
+            return False
+        pw_ptr = regs_pair[0]
+        pw_len = regs_pair[1] & 0xFFFFFFFF
+        salt_ptr = regs_pair[2]
+        salt_len = regs_pair[3] & 0xFFFFFFFF
+        if not pw_ptr or pw_len not in (KEY_SZ, KEY_SZ * 2) or not salt_ptr or salt_len != SALT_SZ:
+            return False
+
+        process = frame.GetThread().GetProcess()
+        err_pw = lldb.SBError()
+        raw_pw = process.ReadMemory(pw_ptr, pw_len, err_pw)
+        err_salt = lldb.SBError()
+        raw_salt = process.ReadMemory(salt_ptr, SALT_SZ, err_salt)
+        if (
+            not err_pw.Success()
+            or not err_salt.Success()
+            or not isinstance(raw_pw, (bytes, bytearray))
+            or not isinstance(raw_salt, (bytes, bytearray))
+            or len(raw_pw) != pw_len
+            or len(raw_salt) != SALT_SZ
+        ):
+            return False
+
+        pw_bytes = bytes(raw_pw)
+        if pw_len == KEY_SZ * 2:
+            try:
+                pw_bytes = bytes.fromhex(pw_bytes.decode("ascii"))
+            except Exception:
+                return False
+        return _handle_pbkdf_bytes(pw_bytes, bytes(raw_salt))
+    except Exception:
+        return False
+
+def bp_evp_cipher_callback(frame, bp_loc, dict_):
+    try:
+        key_ptr = None
+        for rname in ("x3", "rcx"):
+            reg = frame.FindRegister(rname)
+            if reg and reg.IsValid():
+                key_ptr = reg.GetValueAsUnsigned()
+                break
+        if not key_ptr:
+            return False
+        return _record_key_from_ptr(frame, key_ptr, KEY_SZ)
+    except Exception:
+        return False
+
+def _handle_sqlite3_key_frame(frame, v2):
+    regs = None
+    pairs = (("x2", "x3"), ("rdx", "rcx")) if v2 else (("x1", "x2"), ("rsi", "rdx"))
+    for p_name, l_name in pairs:
+        rp = frame.FindRegister(p_name)
+        rl = frame.FindRegister(l_name)
+        if rp and rp.IsValid() and rl and rl.IsValid():
+            regs = (rp.GetValueAsUnsigned(), rl.GetValueAsUnsigned() & 0xFFFFFFFF)
+            break
+    if regs is None:
+        return False
+    key_ptr, key_len = regs
+    if not key_ptr or key_len not in (KEY_SZ, KEY_SZ * 2, 99):
+        return False
+    process = frame.GetThread().GetProcess()
+    err = lldb.SBError()
+    raw = process.ReadMemory(key_ptr, key_len, err)
+    if not err.Success() or not isinstance(raw, (bytes, bytearray)) or len(raw) != key_len:
+        return False
+    raw_b = bytes(raw)
+    if key_len == 99:
+        if not (raw_b.startswith(b"x'") and raw_b.endswith(b"'")):
+            return False
+        try:
+            cand = bytes.fromhex(raw_b[2:66].decode("ascii"))
+        except Exception:
+            return False
+        return _record_key_bytes(cand)
+    if key_len == KEY_SZ * 2:
+        try:
+            cand = bytes.fromhex(raw_b.decode("ascii"))
+        except Exception:
+            return False
+    else:
+        cand = raw_b
+    if _record_key_bytes(cand):
+        return True
+    if cand in seen_sql_passphrases:
+        return complete
+    if len(seen_sql_passphrases) < 1024:
+        seen_sql_passphrases.add(cand)
+    unmatched = [r for r in db_pages if r not in discovered]
+    if unmatched:
+        probe_rel = unmatched[0]
+        probe_p1 = db_pages[probe_rel]
+        derived = hashlib.pbkdf2_hmac("sha512", cand, probe_p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
+        if verify_page1(probe_p1, derived):
+            _persist_passphrase(cand)
+            discovered[probe_rel] = {{"enc_key": derived.hex()}}
+            _persist_discovered()
+            _derive_all_from_passphrase(cand)
+            return True
+    return False
+
+def bp_sqlite3_key_callback(frame, bp_loc, dict_):
+    try:
+        return _handle_sqlite3_key_frame(frame, False)
+    except Exception:
+        return False
+
+def bp_sqlite3_key_v2_callback(frame, bp_loc, dict_):
+    try:
+        return _handle_sqlite3_key_frame(frame, True)
     except Exception:
         return False
 
@@ -784,6 +950,22 @@ def run_until(timeout_s):
             "breakpoint set -n CCCryptorCreateWithMode",
             "-o",
             f"breakpoint command add -F {script_mod}.bp_mode_callback",
+            "-o",
+            "breakpoint set -n PKCS5_PBKDF2_HMAC",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_openssl_pbkdf_callback",
+            "-o",
+            "breakpoint set -n EVP_CipherInit_ex",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_evp_cipher_callback",
+            "-o",
+            "breakpoint set -n sqlite3_key",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_sqlite3_key_callback",
+            "-o",
+            "breakpoint set -n sqlite3_key_v2",
+            "-o",
+            f"breakpoint command add -F {script_mod}.bp_sqlite3_key_v2_callback",
             "-o",
             f"script {script_mod}.run_until({wait_seconds!r})",
             "-o",
