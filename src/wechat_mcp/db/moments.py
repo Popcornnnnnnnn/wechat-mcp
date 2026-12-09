@@ -346,12 +346,12 @@ class MomentsReader:
                         if not path.resolve().is_relative_to(root_resolved):
                             continue
                         fd = os.open(
-        path,
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_BINARY", 0),
-    )
+                            path,
+                            os.O_RDONLY
+                            | getattr(os, "O_NOFOLLOW", 0)
+                            | getattr(os, "O_NONBLOCK", 0)
+                            | getattr(os, "O_BINARY", 0),
+                        )
                         try:
                             fh = os.fdopen(fd, "rb")
                         except BaseException:

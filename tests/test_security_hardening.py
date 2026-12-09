@@ -37,7 +37,10 @@ import zlib
 
 from Crypto.Cipher import AES
 from fastapi.testclient import TestClient
-import pilk
+try:
+    import pilk
+except ImportError:  # pragma: no cover - optional [media] extra
+    pilk = None  # type: ignore[assignment]
 import pytest
 
 from tests.conftest import TEST_API_TOKEN, authenticated_api_client
@@ -758,21 +761,22 @@ def test_media_traversal_symlinks_and_media_crypto_bounds(tmp_path: Path, monkey
 
     assert media_crypto._xor_bytes(b"\x12\x34\x56", 0xAB) == bytes(b ^ 0xAB for b in b"\x12\x34\x56")
 
-    with tempfile.TemporaryDirectory() as td:
-        pcm = Path(td) / "v.pcm"
-        silk = Path(td) / "v.silk"
-        samples = [int(5000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(1600)]
-        pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
-        pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
-        silk_bytes = silk.read_bytes()
+    if pilk is not None:
+        with tempfile.TemporaryDirectory() as td:
+            pcm = Path(td) / "v.pcm"
+            silk = Path(td) / "v.silk"
+            samples = [int(5000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(1600)]
+            pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
+            pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
+            silk_bytes = silk.read_bytes()
 
-    for bad_rate in (0, -1, 7999, 192001, True):
-        with pytest.raises(ValueError):
-            media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "x.wav", sample_rate=bad_rate)  # type: ignore[arg-type]
+        for bad_rate in (0, -1, 7999, 192001, True):
+            with pytest.raises(ValueError):
+                media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "x.wav", sample_rate=bad_rate)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(media_crypto, "MAX_PCM_BYTES", 100)
-    with pytest.raises(media_crypto.MediaDecodeError, match="maximum allowed size"):
-        media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "too_big.wav", sample_rate=16000)
+        monkeypatch.setattr(media_crypto, "MAX_PCM_BYTES", 100)
+        with pytest.raises(media_crypto.MediaDecodeError, match="maximum allowed size"):
+            media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "too_big.wav", sample_rate=16000)
 
 
 # ---------------------------------------------------------------------------
