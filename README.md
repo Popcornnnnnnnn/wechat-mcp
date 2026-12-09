@@ -3,13 +3,13 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey)](https://www.apple.com/macos/)
+[![Platform: macOS | Windows (Phase 1)](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20(Phase%201)-lightgrey)](#windows-phase-1-support)
 [![FastMCP Tools](https://img.shields.io/badge/FastMCP-48%20Tools-success)](https://modelcontextprotocol.io/)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
 **English** | [简体中文](README_CN.md)
 
-Unified macOS WeChat (4.0 / 4.1 / 4.2) **Model Context Protocol (MCP)** server, pure-Python **SQLCipher 4** decryptor, multi-shard query engine, REST API (`:8300`), and anti-recall watcher (`GPL-3.0-or-later`).
+Unified WeChat 4.x **Model Context Protocol (MCP)** server, pure-Python **SQLCipher 4** decryptor, multi-shard query engine, REST API (`:8300`), and anti-recall watcher (`GPL-3.0-or-later`). **macOS (WeChat 4.0 / 4.1 / 4.2)** is the primary full-featured platform, with **Windows Phase 1** support (CI-tested on `windows-latest`) for BYOK decryption, queries, MCP, REST, `demo`, and outbound iLink bridging.
 
 ## Install with your AI agent
 
@@ -25,9 +25,9 @@ You can also install the repository skills (`wechat-mcp-setup` for interactive o
 
 ```mermaid
 flowchart LR
-    DB["macOS WeChat 4.x Shards (WCDB SQLCipher 4 + WAL)"] -->|"Mach VM (4.0/4.1) · LLDB · Shadow · BYOK"| DEC["Pure-Python SQLCipher 4 + Multi-Shard Engine"]
-    DEC -->|"TEMP VIEW UNION + zstd/zlib"| SERV["CLI · FastMCP (38/48 Tools + SSE) · REST (:8300)"]
-    DB -->|"kqueue vnode"| WATCH["Continuous Sync (watch/daemon) + Pre-Query Auto-Sync + Anti-Recall"]
+    DB["WeChat 4.x Shards (WCDB SQLCipher 4 + WAL)"] -->|"Mach VM (4.0/4.1) · LLDB · Shadow · BYOK"| DEC["Pure-Python SQLCipher 4 + Multi-Shard Engine"]
+    DEC -->|"TEMP VIEW UNION + zstd/zlib + privacy_scope"| SERV["CLI · FastMCP (38/48 Tools + SSE) · REST (:8300)"]
+    DB -->|"kqueue (macOS) / polling"| WATCH["Continuous Sync (watch/daemon) + Pre-Query Auto-Sync + Anti-Recall"]
     WATCH --> SERV
 ```
 
@@ -36,10 +36,10 @@ flowchart LR
 - **Continuous incremental sync & key health auto-heal:** Foreground `kqueue` watcher (`sync --watch` with debounce and cross-process `flock`), built-in macOS LaunchAgent CLI (`daemon install|status|uninstall`), MCP pre-query auto-sync (`WECHAT_MCP_AUTO_SYNC`), fast per-DB Page 1 HMAC checks in `doctor`, and optional Keychain/`0600` `keys --save-passphrase` salt-rotation self-heal.
 - **Pure-Python decryption:** AES-256-CBC + PBKDF2-HMAC-SHA512 with zero native C dependencies; non-blocking 3-tier WAL snapshots.
 - **Multi-shard queries & media:** Cross-shard `ATTACH` / `TEMP VIEW` queries, `Name2Id` mapping, WCDB zstd/zlib decompression, SILK v3 & `OPUS_RAW_V1` → WAV audio, XOR/V1/V2 DAT → image, and bounded document/emoticon helpers.
-- **48 FastMCP tools (or 38 `--core-only`) + REST API:** 38 standardized `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, `wechat_core_imported_search`, bounded document text extraction via `wechat_core_media_export(extract_text=True)`, native MCP `ImageContent` via `wechat_core_image_derive(return_image=True)`, and on-demand Vision OCR / STT), optional `--core-only` / `WECHAT_MCP_CORE_ONLY=1` slim profile, 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300` (`/api/open-loops`, `/api/unread`, `/api/recalls`, `/api/index/search?mode=hybrid`) enforcing `PrivacyPolicy`.
+- **48 FastMCP tools (or 38 `--core-only`) + REST API:** 38 standardized `wechat_core_*` tools (`wechat.core.v1` + PII redaction, including `wechat_core_resolve_session`, `wechat_core_context`, `wechat_core_unread`, `wechat_core_dossier`, `wechat_core_favorites`, `wechat_core_timeline`, `wechat_core_import_zip`, `wechat_core_imported_search`, bounded document text extraction via `wechat_core_media_export(extract_text=True)`, native MCP `ImageContent` via `wechat_core_image_derive(return_image=True)`, and on-demand Vision OCR / STT), optional `--core-only` / `WECHAT_MCP_CORE_ONLY=1` slim profile, 10 legacy aliases, `wechat-core://events/{group}` push, and FastAPI on `:8300` (`/api/open-loops`, `/api/unread`, `/api/recalls`, `/api/index/search?mode=hybrid`) enforcing unified fail-closed `privacy_scope` (returning HTTP `503` if privacy metadata is unreadable).
 - **Open Loops, read-only watch triggers & hybrid semantic search:** Track unanswered DM questions, unaddressed group `@mentions`, and commitments with closure cues (`open-loops` CLI, `wechat-core://open-loops`, `open_loops_triage` prompt); evaluate read-only `notify` / loopback `webhook` / `archive_file` triggers during `sync --watch --triggers`; and combine SQLite FTS5 with pure-offline loopback Ollama/OpenAI embeddings (`index --files --embed` / `find --semantic` / `wechat_core_search_all(semantic=True)`).
 - **Zero-SIP ZIP import, HTML reports & private exports:** Import WeChat 4.1.13+ merge-forward ZIP transcripts (`import-zip` / `wechat_core_import_zip`), generate zero-dependency interactive HTML reports (`report daily|favorites|portrait|style` with `EvidenceValidator`), and export privately (`export obsidian|html|csv|jsonl` at `0600`/`0700`) with `PrivacyPolicy` + `--redact` enforcement.
-- **Cross-session timeline, privacy hide-lists & agent skill:** Unified chronological `timeline` CLI & `wechat_core_timeline` MCP tool, config/env `excluded_contacts` / `excluded_groups` / `excluded_tags` (`WECHAT_EXCLUDED_*`) enforced across reads, `--redact` PII/secret scrubbing, no-SIP `--shadow-bootstrap`, BYOK `--import` / `--discover-external`, and `npx skills add Popcornnnnnnnn/wechat-mcp`.
+- **Cross-session timeline, fail-closed privacy & agent skill:** Unified chronological `timeline` CLI & `wechat_core_timeline` MCP tool; canonical fail-closed `privacy_scope` (`excluded_contacts` / `excluded_groups` / `excluded_tags`, `WECHAT_EXCLUDED_*`) enforced across MCP, REST (HTTP `503` on unreadable privacy metadata), `open-loops`, and CLI `find`; `--redact` PII/secret scrubbing; no-SIP `--shadow-bootstrap`; BYOK `--import` / `--discover-external`; and `npx skills add Popcornnnnnnnn/wechat-mcp`.
 - **Pre-meeting dossier, Favorites & multimodal FTS5 search:** Offline `dossier` synthesis across DMs, shared groups, Moments, files, recalls, and open loops; parsed `favorites` (`favorite.db`); and incremental local FTS5 trigram indexing (`index --chats --images --voice --files` / `find`) using Apple Vision OCR, PDFKit/OOXML text extraction, and optional Whisper/custom STT.
 - **Native MCP Resources & Prompts:** Read-only `wechat-core://dossier/{contact}`, `wechat-core://open-loops`, `wechat-core://open-loops/{days}`, `wechat-core://favorites`, `wechat-core://index/stats`, `wechat-core://health` resources plus `pre_meeting_brief`, `open_loops_triage`, `search_multimodal_recall`, and `group_digest` prompts.
 - **Anti-recall & link summaries:** Dual-signal (`sysmsg` + vanished-body diff) recall archive plus a 4-stage group-link editorial pipeline.
@@ -53,9 +53,18 @@ flowchart LR
 | **Database key extraction (`keys`)** | Mach VM / LLDB / Shadow / BYOK | Mach VM / LLDB / Shadow / BYOK | LLDB / Shadow / BYOK | Stock signed WeChat uses **Hardened Runtime** (no `get-task-allow`), so macOS SIP blocks direct LLDB/`task_for_pid` attachment unless SIP debugging restrictions are relaxed. On WeChat 4.1 with SIP debugging relaxed, `keys --method vm` scans live WCDB 2.x 32-byte XOR-masked `codec_ctx` structs directly without restarting or re-logging in. On stock SIP-enabled Macs, use `keys --shadow-bootstrap` (no-SIP APFS shadow WeChat capture; note older pinned 4.1 builds may encounter WeChat's server version prompt during fresh shadow login), `keys --passphrase-hex`, or `keys --discover-external` / `keys --import` for BYOK sources (`wxkey`, `wechat-cli`, `wcdb-key-tool`, `greenbubbles`). |
 | **Moments (`sns.db` + ISAAC-64 decrypt)** | If `sns.db` present | Verified (4.1.12) | Schema compatible | `sync --refresh` triggers **`Cmd+4`** via macOS Accessibility; `moments_cache_export` cache paths (`business/sns/bkg`, `cache/.../Sns/Video`) were verified on 4.1.12 and may differ on newer 4.2.x builds. |
 | **Chat pictures (`image_derive` & Vision OCR)** | Auto (`V1` fixed key) | Auto (`V2` via `kvcomm`) | Auto (`V2` via `kvcomm`) | Local-only (must already be cached in WeChat). Plain/V1/XOR images decode automatically; 4.1/4.2 **V2 `.dat`** images now derive AES/XOR keys offline from local `kvcomm` metadata (`wechat-mcp keys --image-keys-only`), with `WECHAT_IMAGE_AES_KEY` as manual override. |
-| **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK v3 → WAV uses optional `wechat-mcp[media]` (`pilk`, bundled in Homebrew bottles from `v0.2.1+`); WeChat 4.x `OPUS_RAW_V1` streams decode via system `libopus`. Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
+| **Chat voices (`audio_derive` & local STT)** | Supported | Supported | Supported | SILK v3 → WAV uses optional `popcornnn-wechat-mcp[media]` (`pilk`, bundled in Homebrew bottles from `v0.2.1+`; no prebuilt Windows wheel by default); WeChat 4.x `OPUS_RAW_V1` streams decode via system `libopus`. Voice indexing requires a local Whisper `ggml-*.bin` (`WECHAT_WHISPER_MODEL`) or custom `WECHAT_TRANSCRIBE_CMD`. |
 | **Chat videos (`media_export`)** | Supported | Supported | Supported | Exports playable local `.mp4` files from `msg/video/` unchanged (`0600`). Videos must already be downloaded/opened in WeChat; `wechat-mcp index` does not auto-index video frames/audio yet. |
 | **Outbound send & auto-reply (`send` / `reply` / `send-queue`)** | External adapter | External adapter | External adapter | **Read-only by default; guarded when enabled.** Sending requires an explicitly configured external adapter (e.g. [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)) and defaults to allowlist-only (`filehelper` + `WECHAT_SEND_ALLOWED_TARGETS`), groups blocked, XML blocked, ≤500 chars, atomic rate/quota limits (`10s`/target, `3s` global, `3/min`, `25/hr`, `120/day`), duplicate/broadcast dedupe, optional quiet hours & human approval queue (`send-queue`), and a 2-failure auto-pause circuit breaker. These safeguards reduce accidental spam/loops rather than guaranteeing account immunity; see [docs/REPLY.md](docs/REPLY.md). |
+
+### Windows Phase 1 Support
+
+macOS (WeChat 4.0 / 4.1 / 4.2) remains the primary full-featured platform. **Windows Phase 1** is CI-tested on `windows-latest` with explicit boundaries:
+
+- **Supported today:** Pure-Python SQLCipher 4 decryption, BYOK key import (`keys --passphrase-hex` / `--import` / `--discover-external`), `Documents\xwechat_files` and Windows Registry path discovery, multi-shard query engine, REST API (`:8300`), FastMCP server, `demo` sandbox, and outbound iLink via [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge).
+- **Phase 1 caveats:**
+  - **Key extraction:** Native Windows live key extraction (equivalent to macOS Mach VM / LLDB / Shadow Bootstrap) is planned for **Phase 2** — use BYOK key import (`keys --import` / `--passphrase-hex`) on Windows today.
+  - **macOS-only features & optional codecs:** `daemon install` (LaunchAgent), `kqueue` event-driven watching (falls back to interruptible polling on Windows), and Apple Vision OCR are macOS-only; `pilk` SILK decoding (`popcornnn-wechat-mcp[media]`) has no prebuilt Windows wheel by default.
 
 <details>
 <summary><strong>Manual setup, CLI commands &amp; MCP client config (for agents or manual install)</strong></summary>

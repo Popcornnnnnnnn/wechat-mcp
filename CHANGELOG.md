@@ -5,6 +5,23 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Windows Phase 1 portability & `windows-latest` CI:** Guarded POSIX-only calls and permissions, adopted SQLite URI file paths, added Windows `Documents\xwechat_files` and registry storage discovery, guarded optional `pilk` imports, and enabled `windows-latest` CI testing covering pure-Python SQLCipher 4 decryption, BYOK key import, multi-shard queries, REST API, MCP server, `demo`, and wheel smoke checks (#32, #33).
+- **Cross-platform `platform/` seams & `crypto/kdf.py`:** Extracted `src/wechat_mcp/platform/` (`paths.py`, `fs.py`, `secrets.py`, `notifier.py`, `process.py`) and standalone `src/wechat_mcp/crypto/kdf.py`, cut reverse module dependencies, and added interruptible polling fallback when `kqueue` is unavailable (#33, #37).
+- **macOS live verification skill & harness:** Added `.agents/skills/verify-wechat-mcp` with feature checklists and a live end-to-end verification harness aligned with `main` (#31, #36).
+
+### Changed
+- **Key management decomposition:** Decomposed `src/wechat_mcp/crypto/passphrase_keys.py` into `src/wechat_mcp/crypto/byok_import.py` and `src/wechat_mcp/platform/macos/shadow_bootstrap.py`, extracting the inline LLDB shadow script into lintable `src/wechat_mcp/platform/macos/lldb_shadow_script.py` (#35).
+- **Documentation:** Updated `README.md` and `README_CN.md` with honest Windows Phase 1 support boundaries and caveats, fail-closed `privacy_scope` coverage, and corrected `popcornnn-wechat-mcp[media]` install extra naming.
+
+### Security & Hardening
+- **Unified fail-closed `privacy_scope` & concurrency lock hardening:** Consolidated canonical privacy metadata resolution and filtering into `src/wechat_mcp/privacy_scope.py` across MCP (including `group_digest`), REST (returning HTTP `503` on unreadable privacy metadata), `open-loops`, and CLI `find`; hardened concurrency locks across `MultimodalIndex`, `SenderResolver`, and `RecallArchive` (#34, #37).
+
+### Fixed
+- **P1 privacy, shard, config, and CLI/doctor fixes:** Guarded `moments_cache_export` with privacy filtering, fixed `TimelineReader` to read overflow shards, redacted `summary_api_key` in `Config.to_dict()` (`summary_api_key_configured` boolean), moved `find_wechat_pid` into `platform/process.py` with Windows support, fixed `popcornnn-wechat-mcp[media]` hints in `doctor`, and hardened sync, triggers, and shard edge cases (#32, #33, #37).
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
@@ -141,6 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
+[Unreleased]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.0...v0.4.1
