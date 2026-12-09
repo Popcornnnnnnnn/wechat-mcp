@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -169,8 +171,12 @@ def test_sync_stable_src_detects_wal_mutation_and_retries_cleanly(
         if src == src_wal:
             wal_copy_calls += 1
             if wal_copy_calls == 1:
-                # Mutate WAL mid-copy on attempt 1 (without changing main DB)
-                src_wal.write_bytes(b"\x00" * 64)
+                # Mutate WAL mid-copy on attempt 1 (without changing main DB) using a valid empty 32-byte WAL header
+                # so Tier 3 pure-Python WAL replay on CI runners without libsqlcipher succeeds on attempt 2.
+                hdr_prefix = struct.pack(">IIIIII", 0x377F0682, 3007000, PAGE_SZ, 0, 0x11223344, 0x55667788)
+                s0, s1 = sync_mod._wal_checksum_bytes(hdr_prefix, little_endian_words=True)
+                valid_empty_wal = hdr_prefix + struct.pack(">II", s0, s1)
+                src_wal.write_bytes(valid_empty_wal)
                 st_cur = src_wal.stat()
                 os.utime(src_wal, ns=(st_cur.st_atime_ns, st_cur.st_mtime_ns + 5_000_000))
         return ok
@@ -191,7 +197,7 @@ def test_sync_stable_src_detects_wal_mutation_and_retries_cleanly(
     assert checkpoint_calls == 1
     assert (Path(str(dst_db) + ".syncstate.json")).is_file()
 
-    with sqlite3.connect(dst_db) as conn:
+    with contextlib.closing(sqlite3.connect(dst_db)) as conn:
         rows = conn.execute("SELECT body FROM msg").fetchall()
     assert rows == [("stable-after-retry",)]
 
@@ -203,7 +209,7 @@ def test_incremental_wal_sync_aborts_when_wal_mutates_mid_copy(
     key = b"\x52" * 32
     salt = b"\x19" * SALT_SZ
     plain_db = tmp_path / "plain.db"
-    with sqlite3.connect(plain_db) as conn:
+    with contextlib.closing(sqlite3.connect(plain_db)) as conn:
         conn.execute("PRAGMA page_size = 4096;")
         conn.executescript("CREATE TABLE t(id INT); INSERT INTO t VALUES(1);")
         conn.commit()
@@ -434,7 +440,7 @@ def test_safe_replace_coordinates_with_shard_manager_on_windows_sharing_violatio
     shard0 = msg_dir / "message_0.db"
 
     def _write_shard(path: Path, body: str) -> None:
-        with sqlite3.connect(path) as db:
+        with contextlib.closing(sqlite3.connect(path)) as db:
             db.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INT);")
             db.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_win_test', 0);")
             db.execute(f'CREATE TABLE "{tname}"(local_id INT, message_content TEXT);')
