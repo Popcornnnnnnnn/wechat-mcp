@@ -358,7 +358,7 @@ def decode_silk_to_wav(
         raise MediaDecodeError("Audio payload does not carry a valid SILK_V3 header")
     if pilk is None:
         raise AudioDecoderUnavailableError(
-            "SILK decoder (pilk) is not installed; install optional dependency wechat-mcp[media]"
+            "SILK decoder (pilk) is not installed; install optional dependency popcornnn-wechat-mcp[media]"
         )
 
     if isinstance(sample_rate, bool):

@@ -16,6 +16,7 @@
 """Tests for canonical privacy_scope parity (MCP/REST), pagination, fail-closed checks, and concurrency locks."""
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
@@ -27,10 +28,12 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import patch
 
+from click.testing import CliRunner
 import pytest
 
 from tests.conftest import TEST_API_TOKEN, authenticated_api_client
 from wechat_mcp.api.server import create_api_app
+from wechat_mcp.cli import main as cli_main
 from wechat_mcp.config import Config
 from wechat_mcp.db.multimodal_index import MultimodalIndex
 from wechat_mcp.db.reader import HistoryReader
@@ -773,3 +776,185 @@ def test_recall_archive_concurrent_scan_and_reads(tmp_path: Path) -> None:
     recalls = archive.list_recalls(limit=50, compact=True)
     assert len(recalls) == len(sessions)
     assert len({r["server_id"] for r in recalls}) == len(sessions)
+
+
+def test_prompt_group_digest_filters_excluded_contact_messages_in_allowed_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """prompt_group_digest strips messages from excluded contacts inside an allowed group."""
+    db_dir, cfg = _make_base_storage(tmp_path)
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_GROUPS", raising=False)
+    monkeypatch.delenv("WECHAT_EXCLUDED_TAGS", raising=False)
+
+    t_team = md5_table("team_work@chatroom")
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INTEGER);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(1710000100);")
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 1);",
+            [
+                (1, "wxid_alice"),
+                (2, "wxid_bob"),
+                (3, "wxid_test_hidden"),
+            ],
+        )
+        _create_msg_table(mdb, t_team)
+        mdb.executemany(
+            f'INSERT INTO "{t_team}" VALUES(?, ?, 1, ?, ?, ?, 2, "", ?, NULL, 0, 0);',
+            [
+                (1, 901, 1, 1, 1710000110, "Visible roadmap decision from Alice"),
+                (2, 902, 2, 3, 1710000120, "LEAKED private note from excluded contact"),
+                (3, 903, 3, 2, 1710000130, "Visible follow-up action from Bob"),
+            ],
+        )
+        mdb.commit()
+
+    reader = HistoryReader(db_dir)
+    try:
+        server = create_mcp_server(config=cfg, reader=reader)
+
+        async def _get_digest() -> str:
+            res = await server.get_prompt("group_digest", {"group": "Team Room", "limit": "20"})
+            return res.messages[0].content.text
+
+        digest_text = asyncio.run(_get_digest())
+        assert "Visible roadmap decision from Alice" in digest_text
+        assert "Visible follow-up action from Bob" in digest_text
+        assert "LEAKED private note from excluded contact" not in digest_text
+        assert "Secret Person" not in digest_text
+    finally:
+        reader.shards.close()
+
+
+def test_cli_find_json_enforces_privacy_scope_index_and_nested_favorites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI `find --json` enforces canonical is_index_hit_visible and nested filter_favorite."""
+    db_dir, _cfg = _make_base_storage(tmp_path)
+    # Add a contact-only user excluded solely by contact.db tag ('classified')
+    with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as cdb:
+        cdb.execute(
+            "INSERT INTO contact VALUES(6, 'wxid_tagged_only', 'tagged_only_a', 'Tagged Only', 'TagNick', 'classified');"
+        )
+        cdb.commit()
+
+    # Seed multimodal index with visible hit + hidden contact hit (via metadata.from_name)
+    # + tag-excluded contact hit (via contact.db tags, never in session.db)
+    idx = MultimodalIndex(db_dir)
+    idx._ensure_schema()
+    with contextlib.closing(sqlite3.connect(idx.index_path)) as ic:
+        idx._upsert_entry(
+            ic,
+            doc_key="fav:visible_plan",
+            source_kind="favorite",
+            session="wxid_alice",
+            source_id="f1",
+            title="LaunchAudit Visible Index",
+            text="LaunchAudit visible summary",
+            created_at=1710000200,
+            backend="test",
+            metadata={"from_user": "wxid_alice", "from_name": "Alice Boss"},
+        )
+        idx._upsert_entry(
+            ic,
+            doc_key="fav:hidden_by_name",
+            source_kind="favorite",
+            session="",
+            source_id="f2",
+            title="LaunchAudit Hidden Name Index",
+            text="LaunchAudit hidden summary",
+            created_at=1710000201,
+            backend="test",
+            metadata={"from_name": "Secret Person"},
+        )
+        idx._upsert_entry(
+            ic,
+            doc_key="fav:hidden_by_tag",
+            source_kind="favorite",
+            session="",
+            source_id="f3",
+            title="LaunchAudit Tagged Contact Index",
+            text="LaunchAudit tagged summary",
+            created_at=1710000202,
+            backend="test",
+            metadata={"from_user": "wxid_tagged_only", "from_name": "Tagged Only"},
+        )
+        ic.commit()
+
+    # Seed favorite.db so FavoritesReader.available() is True, and supply nested items
+    # (outer author is allowed Alice, nested item is from excluded wxid_test_hidden)
+    with contextlib.closing(sqlite3.connect(db_dir / "favorite" / "favorite.db")) as fdb:
+        fdb.execute(
+            "CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, fromusr TEXT, realchatname TEXT, source_id TEXT, content TEXT);"
+        )
+        fdb.execute(
+            "INSERT INTO fav_db_item VALUES(1, 701, 1, 1710000200, 'wxid_alice', 'wxid_alice', 's1', '<favitem><title>LaunchAudit Allowed Fav</title></favitem>');"
+        )
+        fdb.commit()
+
+    fake_favorites = [
+        {
+            "local_id": 1,
+            "from_user": "wxid_alice",
+            "from_name": "Alice Boss",
+            "chat": "wxid_alice",
+            "chat_name": "Alice Boss",
+            "title": "LaunchAudit Allowed Fav",
+            "description": "Clean favorite note",
+            "items": [{"title": "Sub note", "from_user": "wxid_bob", "from_name": "Bob Dev"}],
+        },
+        {
+            "local_id": 2,
+            "from_user": "wxid_alice",
+            "from_name": "Alice Boss",
+            "chat": "team_work@chatroom",
+            "chat_name": "Team Room",
+            "title": "LaunchAudit Nested Excluded Fav",
+            "description": "Forwarded bundle containing excluded contact",
+            "items": [
+                {
+                    "title": "Secret sub-item",
+                    "from_user": "wxid_test_hidden",
+                    "from_name": "Secret Person",
+                }
+            ],
+        },
+        {
+            "local_id": 3,
+            "from_user": "wxid_alice",
+            "from_name": "Alice Boss",
+            "chat": "wxid_alice",
+            "chat_name": "Alice Boss",
+            "title": "LaunchAudit Quoted Excluded Fav",
+            "description": "Reply note",
+            "quoted": {"sender_wxid": "wxid_test_hidden", "sender": "Secret Person", "content": "secret quote"},
+            "items": [],
+        },
+    ]
+
+    monkeypatch.setenv("WECHAT_EXCLUDED_CONTACTS", "wxid_test_hidden")
+    monkeypatch.setenv("WECHAT_EXCLUDED_GROUPS", "secret_ops@chatroom")
+    monkeypatch.setenv("WECHAT_EXCLUDED_TAGS", "classified")
+
+    with patch(
+        "wechat_mcp.db.favorites.FavoritesReader.search_favorites",
+        return_value={"favorites": fake_favorites, "total": len(fake_favorites)},
+    ):
+        res = CliRunner().invoke(
+            cli_main,
+            ["find", "LaunchAudit", "--db-dir", str(db_dir), "--json"],
+        )
+
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+
+    idx_titles = [h["title"] for h in data["index"]]
+    assert idx_titles == ["LaunchAudit Visible Index"]
+
+    fav_titles = [f["title"] for f in data["favorites"]]
+    assert "LaunchAudit Allowed Fav" in fav_titles
+    assert "LaunchAudit Nested Excluded Fav" not in fav_titles
+    quoted_fav = next(f for f in data["favorites"] if f["title"] == "LaunchAudit Quoted Excluded Fav")
+    assert "quoted" not in quoted_fav

@@ -39,6 +39,7 @@ from wechat_mcp.platform.paths import (
     get_user_home,
     get_wechat_search_roots,
 )
+from wechat_mcp.platform.process import find_wechat_pid
 from wechat_mcp.platform.secrets import (
     PASSPHRASE_KEYCHAIN_SERVICE,
     MacOSKeychainSecretStore,
@@ -68,6 +69,7 @@ __all__ = [
     "clear_saved_passphrase",
     "clone_or_copy",
     "delete_passphrase_keychain",
+    "find_wechat_pid",
     "get_app_dirs",
     "get_notifier",
     "get_user_home",

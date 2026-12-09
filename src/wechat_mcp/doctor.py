@@ -48,8 +48,8 @@ from wechat_mcp.crypto.image_keys import (
     discover_kvcomm_uins,
 )
 from wechat_mcp.crypto.kdf import _read_page1_safe, _resolve_contained_db
-from wechat_mcp.crypto.lldb_keys import find_wechat_pid
 from wechat_mcp.crypto.byok_import import discover_external_key_sources
+from wechat_mcp.platform.process import find_wechat_pid
 from wechat_mcp.platform.secrets import has_saved_passphrase
 from wechat_mcp.db.multimodal_index import MultimodalIndex, select_ocr_backend, select_transcriber
 from wechat_mcp.db.opus_audio import find_libopus
@@ -664,7 +664,7 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
             "Media Decoders",
             "warn",
             f"pilk and local OCR unavailable (libopus={opus_label})",
-            hint="Install `wechat-mcp[media]` for SILK voice decode; Apple Vision OCR requires macOS /usr/bin/swift.",
+            hint="Install `popcornnn-wechat-mcp[media]` for SILK voice decode; Apple Vision OCR requires macOS /usr/bin/swift.",
             details=details,
         )
     if not pilk_avail:
@@ -673,7 +673,7 @@ def _check_media_decoders(cfg: Optional[Config]) -> Dict[str, Any]:
             "Media Decoders",
             "warn",
             f"OCR={ocr.name}, pilk=missing (voice SILK->WAV disabled), libopus={opus_label}, STT={stt.name}",
-            hint="Upgrade via Homebrew (v0.2.1+ bundles pilk) or install `wechat-mcp[media]`.",
+            hint="Upgrade via Homebrew (v0.2.1+ bundles pilk) or install `popcornnn-wechat-mcp[media]`.",
             details=details,
         )
     return _make_check(

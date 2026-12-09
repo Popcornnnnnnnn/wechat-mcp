@@ -50,7 +50,7 @@ from wechat_mcp.crypto.kdf import (
     derive_db_key_from_passphrase as derive_db_key_from_passphrase,
     parse_passphrase_bytes as parse_passphrase_bytes,
 )
-from wechat_mcp.crypto.lldb_keys import find_wechat_pid
+from wechat_mcp.platform.process import find_wechat_pid as find_wechat_pid
 from wechat_mcp.platform import secrets as _platform_secrets
 from wechat_mcp.platform.macos import shadow_bootstrap as _shadow_bootstrap
 from wechat_mcp.platform.macos.shadow_bootstrap import (
@@ -186,6 +186,7 @@ __all__ = [
     "derive_all_db_keys_from_passphrase",
     "derive_db_key_from_passphrase",
     "discover_external_key_sources",
+    "find_wechat_pid",
     "has_passphrase_keychain",
     "has_saved_passphrase",
     "import_external_keys",

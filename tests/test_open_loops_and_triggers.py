@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -677,3 +678,153 @@ def test_review_hardening_4hex_wxid_new_session_recalls_and_index_privacy(
         assert "Confidential contact note" not in titles
     finally:
         reader.shards.close()
+
+
+def test_open_loops_privacy_scope_contact_tags_aliases_stub_and_cli_help(
+    tmp_path: Path,
+) -> None:
+    """OpenLoopsTracker uses SessionMetaIndex for contact.db tags/aliases, fails closed, and handles stubs."""
+    from wechat_mcp.privacy_scope import PrivacyMetadataError
+
+    now = int(time.time())
+    db_dir = tmp_path / "decrypted"
+    for sub in ("contact", "session", "message"):
+        (db_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    with contextlib.closing(sqlite3.connect(db_dir / "contact" / "contact.db")) as cdb:
+        cdb.execute(
+            "CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT, tags TEXT);"
+        )
+        cdb.executemany(
+            "INSERT INTO contact VALUES(?, ?, ?, ?, ?, ?);",
+            [
+                (1, "wxid_me", "me_alias", "Me", "Owner", ""),
+                (2, "wxid_alice", "alice_pub", "Alice Public", "Alice", "work"),
+                (3, "wxid_tagged", "tagged_a", "Dr Lee", "Lee", "private,medical"),
+                (4, "wxid_aliased", "vip_secret_alias", "Plain Name", "Plain", "work"),
+                (5, "room_eng@chatroom", "", "", "Eng Core", "work"),
+            ],
+        )
+        cdb.commit()
+
+    with contextlib.closing(sqlite3.connect(db_dir / "session" / "session.db")) as sdb:
+        sdb.execute(
+            "CREATE TABLE SessionTable(username TEXT, type INT, unread_count INT, summary TEXT, last_timestamp INT, last_msg_sender TEXT);"
+        )
+        sdb.executemany(
+            "INSERT INTO SessionTable VALUES(?, ?, ?, ?, ?, ?);",
+            [
+                ("wxid_alice", 1, 1, "Alice open question?", now - 120, "wxid_alice"),
+                ("wxid_tagged", 1, 1, "Medical test result?", now - 90, "wxid_tagged"),
+                ("wxid_aliased", 1, 1, "Alias private question?", now - 60, "wxid_aliased"),
+                ("room_eng@chatroom", 2, 1, "@Owner check group", now - 30, "wxid_tagged"),
+            ],
+        )
+        sdb.commit()
+
+    cols = (
+        "local_id INT, server_id INT, local_type INT, sort_seq INT, "
+        "real_sender_id INT, create_time INT, status INT, source TEXT, "
+        "message_content TEXT, compress_content TEXT, WCDB_CT_message_content INT, WCDB_CT_source INT"
+    )
+    with contextlib.closing(sqlite3.connect(db_dir / "message" / "message_0.db")) as mdb:
+        mdb.execute("CREATE TABLE TimeStamp(timestamp INT);")
+        mdb.execute("INSERT INTO TimeStamp VALUES(?);", (now - 3600,))
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.executemany(
+            "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(?, ?, 0);",
+            [
+                (1, "wxid_me"),
+                (2, "wxid_alice"),
+                (3, "wxid_tagged"),
+                (4, "wxid_aliased"),
+            ],
+        )
+        for sess_name in ("wxid_alice", "wxid_tagged", "wxid_aliased", "room_eng@chatroom"):
+            mdb.execute(f'CREATE TABLE "{md5_table(sess_name)}"({cols});')
+
+        mdb.execute(
+            f'INSERT INTO "{md5_table("wxid_alice")}" VALUES(1, 11, 1, 1, 2, ?, 3, "", "Alice open question?", NULL, 0, 0);',
+            (now - 120,),
+        )
+        mdb.execute(
+            f'INSERT INTO "{md5_table("wxid_tagged")}" VALUES(1, 12, 1, 1, 3, ?, 3, "", "Medical test result?", NULL, 0, 0);',
+            (now - 90,),
+        )
+        mdb.execute(
+            f'INSERT INTO "{md5_table("wxid_aliased")}" VALUES(1, 13, 1, 1, 4, ?, 3, "", "Alias private question?", NULL, 0, 0);',
+            (now - 60,),
+        )
+        src_at = "<msgsource><atuserlist><![CDATA[wxid_me]]></atuserlist></msgsource>"
+        mdb.execute(
+            f'INSERT INTO "{md5_table("room_eng@chatroom")}" VALUES(1, 14, 1, 1, 3, ?, 3, ?, "@Owner hidden tagged mention", NULL, 0, 0);',
+            (now - 50, src_at),
+        )
+        mdb.execute(
+            f'INSERT INTO "{md5_table("room_eng@chatroom")}" VALUES(2, 15, 1, 2, 4, ?, 3, ?, "@Owner hidden alias mention", NULL, 0, 0);',
+            (now - 40, src_at),
+        )
+        mdb.execute(
+            f'INSERT INTO "{md5_table("room_eng@chatroom")}" VALUES(3, 16, 1, 3, 2, ?, 3, ?, "@Owner visible Alice mention", NULL, 0, 0);',
+            (now - 30, src_at),
+        )
+        mdb.commit()
+
+    reader = HistoryReader(db_dir)
+    policy = PrivacyPolicy(
+        excluded_contacts=("vip_secret_alias",),
+        excluded_tags=("medical",),
+    )
+    try:
+        tracker = OpenLoopsTracker(reader, self_wxid="wxid_me", self_names=("Owner",))
+        res = tracker.scan(days=14, limit=20, privacy_policy=policy)
+        texts = [it["text"] for it in res["items"]]
+        assert any("Alice open question?" in t for t in texts)
+        assert any("visible Alice mention" in t for t in texts)
+        assert not any("Medical test result?" in t for t in texts)
+        assert not any("Alias private question?" in t for t in texts)
+        assert not any("hidden tagged mention" in t for t in texts)
+        assert not any("hidden alias mention" in t for t in texts)
+
+        # Corrupt contact.db fails closed with PrivacyMetadataError
+        (db_dir / "contact" / "contact.db").write_bytes(b"not a valid sqlite database")
+        with pytest.raises(PrivacyMetadataError):
+            tracker.scan(days=14, limit=20, privacy_policy=policy)
+    finally:
+        reader.shards.close()
+
+    # Minimal stub reader without contact_db continues to work cleanly under an active policy
+    class _StubReader:
+        wxid = "wxid_me"
+
+        def list_chats(self, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+            if offset > 0:
+                return []
+            return [
+                {"username": "wxid_ok", "display_name": "Ok User", "is_group": False, "last_timestamp": now - 10},
+                {"username": "wxid_block", "display_name": "Blocked User", "is_group": False, "last_timestamp": now - 5},
+            ][:limit]
+
+        def get_messages(self, session: str, **_kwargs: Any) -> Dict[str, Any]:
+            return {
+                "messages": [
+                    {
+                        "server_id": 1,
+                        "sender": session,
+                        "sender_wxid": session,
+                        "content": f"Question from {session}?",
+                        "create_time": now - 5,
+                    }
+                ]
+            }
+
+    stub_res = OpenLoopsTracker(_StubReader()).scan(
+        days=7,
+        privacy_policy=PrivacyPolicy(excluded_contacts=("wxid_block",)),
+    )
+    assert [it["session"] for it in stub_res["items"]] == ["wxid_ok"]
+
+    # CLI help text aligns with OpenLoopsTracker's 1-365 clamping
+    help_res = CliRunner().invoke(cli_main, ["open-loops", "--help"])
+    assert help_res.exit_code == 0, help_res.output
+    assert "Lookback window in days (1-365)" in help_res.output

@@ -28,6 +28,7 @@ from wechat_mcp.db.dossier import (
     _safe_int,
 )
 from wechat_mcp.privacy import PrivacyPolicy
+from wechat_mcp.privacy_scope import SessionMetaIndex, is_session_excluded
 
 _AT_USERLIST_RE = re.compile(
     r"<atuserlist>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</atuserlist>",
@@ -177,14 +178,6 @@ class OpenLoopsTracker:
             return True
         return False
 
-    def _collect_meta_map(self, chats: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Any]]:
-        meta: Dict[str, Dict[str, Any]] = {}
-        for chat in chats:
-            uname = str(chat.get("username") or "").strip()
-            if uname:
-                meta[uname] = dict(chat)
-        return meta
-
     def scan(
         self,
         *,
@@ -217,11 +210,33 @@ class OpenLoopsTracker:
                 or filt_cf in str(c.get("nick_name") or "").casefold()
             ]
 
-        meta_map = self._collect_meta_map(chats)
+        meta_map: Dict[str, Dict[str, Any]] = {}
         name_index: Dict[str, List[Mapping[str, Any]]] = {}
         if privacy_policy is not None and not privacy_policy.is_empty:
-            chats = privacy_policy.filter_sessions(chats, meta_map)
-            name_index = privacy_policy.build_name_meta_index(meta_map)
+            meta_index = SessionMetaIndex.build(
+                self.reader, include_chats=True, policy=privacy_policy
+            )
+            meta_map = meta_index.meta_map
+            name_index = meta_index.name_index
+            chats = [
+                c
+                for c in chats
+                if not is_session_excluded(
+                    privacy_policy,
+                    str(c.get("username") or "").strip(),
+                    meta_index,
+                    extra_display=str(c.get("display_name") or ""),
+                    extra_remark=str(c.get("remark") or ""),
+                    extra_nick=str(c.get("nick_name") or c.get("nickname") or ""),
+                    extra_alias=str(c.get("alias") or ""),
+                    extra_tags=(
+                        None
+                        if str(c.get("username") or "").strip() in meta_map
+                        else (c.get("tags") or None)
+                    ),
+                    is_group=c.get("is_group") if isinstance(c.get("is_group"), bool) else None,
+                )
+            ]
 
         items: List[Dict[str, Any]] = []
         scanned_sessions = 0
@@ -253,7 +268,11 @@ class OpenLoopsTracker:
 
             raw_msgs = list(resp.get("messages", []) if isinstance(resp, Mapping) else [])
             if privacy_policy is not None and not privacy_policy.is_empty:
-                raw_msgs = privacy_policy.filter_messages(raw_msgs, session_meta_map=meta_map)
+                raw_msgs = privacy_policy.filter_messages(
+                    raw_msgs,
+                    session_meta_map=meta_map,
+                    name_index=name_index,
+                )
             if not raw_msgs:
                 continue
 
