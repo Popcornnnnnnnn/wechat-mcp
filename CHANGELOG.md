@@ -5,6 +5,19 @@ All notable changes to `wechat-mcp` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- **Pure-offline loopback embeddings & RRF hybrid search:** Added stdlib-only `src/wechat_mcp/db/embeddings.py` supporting loopback-only (`127.0.0.1`, `localhost`, `[::1]`) Ollama (`/api/embed` + `/api/embeddings`) and OpenAI (`/v1/embeddings`) embedding servers with L2-normalized `float32` SQLite storage (`index_embeddings`), cosine search, Reciprocal Rank Fusion (`rrf_fuse`), and graceful lexical fallback, exposed via `wechat-mcp index --embed`, `find --mode/--semantic`, REST `/api/index/search?mode=`, and `wechat_core_search_all(semantic=True)` (#27).
+- **Cross-session Open Loops tracker & triage workflow:** Added `OpenLoopsTracker` (`src/wechat_mcp/db/open_loops.py`) with WeChat 4.x `_4hex` container `self_wxid` normalization (`wxid_xxx_f1a6` -> `wxid_xxx`), tracking unanswered DM questions, unaddressed group `@mentions` (`<atuserlist>` and `@name`), and open commitments with closure suppression; exposed via `wechat-mcp open-loops`, `GET /api/open-loops`, `wechat-core://open-loops` / `wechat-core://open-loops/{days}` MCP resources, and the `open_loops_triage` prompt while preserving the exact 48/38 MCP tool count (#28, #29).
+- **Config-driven read-only watch triggers:** Added `WatchTriggerEngine` (`src/wechat_mcp/watcher/triggers.py`) supporting keyword/regex/sender/session/`mentions_me` rules with cold-start cursor seeding, per-session cooldown/dedupe, strictly read-only `notify` / loopback `webhook` / `0600` `archive_file` / `log` actions, `wechat-mcp triggers check --dry-run`, and `wechat-mcp sync --watch --triggers` integration (#28, #29).
+- **Document text extraction & native MCP `ImageContent`:** Wired `doc_parser.py` into `msg/file/` disk fallback, `wechat_core_media_export(extract_text=True)`, and `wechat-mcp index --files` (Apple PDFKit, OOXML, plain text); added bounded macOS `sips` resize/transcode and native MCP `[TextContent, ImageContent]` return via `wechat_core_image_derive(return_image=True, max_dimension=1280)` (preserving `structured_output=False` across Python 3.10–3.13 FastMCP) (#26).
+- **REST parity & uniform `PrivacyPolicy`:** Added `GET /api/unread`, `GET /api/recalls` (supporting both `chatroom` and `session` filters without creating empty archive DBs, matching [wechat-send-bridge v0.3.0](https://github.com/Popcornnnnnnnn/wechat-send-bridge/releases/tag/v0.3.0) mobile commands), and enforced `PrivacyPolicy` consistently across all REST endpoints (#27, #28, #29).
+
+### Hardening & Fixes
+- Added `_is_valid_adhoc_signed_bundle()`, `inspect_shadow_bootstrap_risks()`, WeChat 4.2 OpenSSL/BoringSSL/SQLCipher `PKCS5_PBKDF2_HMAC` / `EVP_CipherInit_ex` / `sqlite3_key` / `sqlite3_key_v2` LLDB hooks, and shifted `codec_ctx` offset probing in `MachVMScanner.scan_codec_contexts()` (#26).
+- Hardened `WatchTriggerEngine` against historical alert storms on newly discovered sessions, verified symlink checks before `archive_file` directory creation, cached `PrivacyPolicy` name indices in `wechat_core_search_all`, and unified `_build_api_meta_map` + `has_more` saturation handling on `/api/index/search` (#29).
+
 ## [0.5.1] - 2026-12-08
 
 ### Added

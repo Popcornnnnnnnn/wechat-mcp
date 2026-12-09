@@ -35,13 +35,14 @@ flowchart LR
 - **持续增量同步与密钥自愈**：支持前台 `kqueue` 持续增量同步（`sync --watch` + 防抖 + 跨进程 `flock`）、内置 macOS LaunchAgent 守护管理（`daemon install|status|uninstall`）、MCP 查询前默认增量保鲜（`WECHAT_MCP_AUTO_SYNC`）、`doctor` 逐库 Page 1 HMAC 体检，以及可选 Keychain/`0600` 口令盐轮换自愈（`keys --save-passphrase`）。
 - **纯 Python 解密**：内置 AES-256-CBC + PBKDF2-HMAC-SHA512，无需原生 C 扩展；三级 WAL 快照不锁死微信主进程。
 - **多分片查询与媒体解码**：跨分片 `ATTACH`/`TEMP VIEW` 联合查询、`Name2Id` 映射、WCDB zstd/zlib 解压、SILK v3 与 `OPUS_RAW_V1` → WAV 音频、XOR/V1/V2 DAT 图片与文档/表情解析。
-- **48 个 FastMCP 工具（支持 `--core-only` 精简 38 工具）与 REST API**：38 个标准化核心工具（`wechat_core_*`，含 `wechat_core_resolve_session`、`wechat_core_context`、`wechat_core_unread`、`wechat_core_dossier`、`wechat_core_favorites`、`wechat_core_timeline`、`wechat_core_import_zip`、`wechat_core_imported_search`，以及按需单条 Apple Vision OCR / 本地语音转写 `wechat_core_image_derive(ocr=True)` 与 `wechat_core_audio_derive(transcribe=True)`）、10 个兼容别名、`wechat-core://events/{group}` 资源推送及 `:8300` HTTP 接口，可通过 `--core-only` 或 `WECHAT_MCP_CORE_ONLY=1` 隐藏旧别名。
+- **48 个 FastMCP 工具（支持 `--core-only` 精简 38 工具）与 REST API**：38 个标准化核心工具（`wechat_core_*`，含 `wechat_core_resolve_session`、`wechat_core_context`、`wechat_core_unread`、`wechat_core_dossier`、`wechat_core_favorites`、`wechat_core_timeline`、`wechat_core_import_zip`、`wechat_core_imported_search`、文档正文提取 `wechat_core_media_export(extract_text=True)`、原生 MCP 图片直出 `wechat_core_image_derive(return_image=True)` 及按需 OCR/STT）、10 个兼容别名、`wechat-core://events/{group}` 推送与 `:8300` HTTP 接口（含 `/api/open-loops`、`/api/unread`、`/api/recalls`、`/api/index/search?mode=hybrid` 及全端点 `PrivacyPolicy`）。
+- **未闭环追踪、只读触发器与本地混合语义检索**：跨会话扫描未回复提问、群内 `@我` 与承诺闭环（`open-loops`、`wechat-core://open-loops`、`open_loops_triage` 提示词）；支持 `sync --watch --triggers` / `triggers check` 只读条件通知与回环 Webhook；集成纯离线回环 Ollama/OpenAI 向量与 FTS5 RRF 混合检索（`index --files --embed` / `find --semantic` / `wechat_core_search_all(semantic=True)`）。
 - **免关 SIP 转发 ZIP 导入、交互式报表与私有导出**：支持微信 4.1.13+ 合并转发 ZIP 归档入库（`import-zip` / `wechat_core_import_zip`）、零外部依赖交互式 HTML 报表（`report daily|favorites|portrait|style`，支持 `EvidenceValidator` 引文核验）以及 `0600`/`0700` 私有导出（`export obsidian|html|csv|jsonl`），全链路执行 `PrivacyPolicy` 与 `--redact`。
 - **跨会话时间线、隐私隐藏名单与 Agent Skill**：内置 `timeline` CLI 与 `wechat_core_timeline` MCP 工具，全链路执行 `excluded_contacts` / `excluded_groups` / `excluded_tags`（`WECHAT_EXCLUDED_*`）与 `--redact` 敏感信息脱敏；支持免关 SIP 的 `--shadow-bootstrap`、BYOK 密钥探测/导入（`--discover-external` / `--import` / `--passphrase-hex`），并可通过 `npx skills add Popcornnnnnnnn/wechat-mcp` 安装 Agent Skill。
-- **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持聊天增量全文索引、Apple Vision 图片 OCR 与 Whisper/自定义本地语音转写索引（`index --chats --images --voice` / `find`）。
-- **原生 MCP 资源与提示词模板**：在保持 48 工具精简 Schema 的同时，提供 `wechat-core://dossier/{contact}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源、`wechat_core_search_all` 的 `include_index` 选项，以及 `pre_meeting_brief` 等 3 个提示词模板。
+- **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持聊天增量全文索引、Apple Vision 图片 OCR、PDFKit/Office 文档正文解析与 Whisper/自定义本地语音转写索引（`index --chats --images --voice --files` / `find`）。
+- **原生 MCP 资源与提示词模板**：在保持 48 工具精简 Schema 的同时，提供 `wechat-core://dossier/{contact}`、`wechat-core://open-loops`、`wechat-core://open-loops/{days}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源，以及 `pre_meeting_brief`、`open_loops_triage`、`search_multimodal_recall`、`group_digest` 等提示词模板。
 - **双信号防撤回与链接摘要**：结合 `sysmsg` 与消息消失对比留存撤回内容，并提供群聊链接 4 阶段摘要管线。
-- **开源发送配套桥接**：受控外发（`send` / `send --stage` 草稿暂存 / `reply` / `send-queue`，支持 `draft_only=True`）可搭配独立开源发送桥 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)，同时支持 4.0/4.1 桌面端 OCR 校验投递（`wxsend`）与 4.2+ 官方 1:1 `iLink / ClawBot` 通道。
+- **开源发送配套桥接**：受控外发（`send` / `send --stage` 草稿暂存 / `reply` / `send-queue`，支持 `draft_only=True`）可搭配独立开源发送桥 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)（`v0.3.0+`），支持 4.0/4.1 桌面端 OCR 校验投递（`wxsend`）与 4.2+ 官方 1:1 `iLink / ClawBot` 手机主人助手（`/unread`、`/open-loops`、`/summary`、`/find`、`/dossier`、`/recalls`）。
 
 ### 功能兼容性与使用前提（macOS 微信 4.0 / 4.1 / 4.2）
 
@@ -80,7 +81,7 @@ flowchart LR
    uv tool install popcornnn-wechat-mcp   # 或直接沙盒试用：uvx popcornnn-wechat-mcp mcp --demo
    pip install popcornnn-wechat-mcp
    # 或直接从 GitHub Release wheel 安装：
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.5.1/popcornnn_wechat_mcp-0.5.1-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.6.0/popcornnn_wechat_mcp-0.6.0-py3-none-any.whl
    # 或源码安装：
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # 或使用 uv: uv pip install -e ".[dev]"
@@ -117,9 +118,11 @@ wechat-mcp api                                           # 启动 REST API (127.
 wechat-mcp recall --interval 2.0                         # 持续防撤回监控
 wechat-mcp dossier "Alice"                               # 生成离线会前联系人简报
 wechat-mcp favorites -q "路线图"                         # 检索已解析的微信收藏
-wechat-mcp index --chats --images                        # 构建 FTS5 多模态索引（聊天 + 收藏 + Apple Vision OCR）
-wechat-mcp find "发票"                                   # 联合检索聊天记录、收藏与多模态索引
+wechat-mcp index --chats --images --files --embed     # 构建 FTS5 + 回环向量索引（含文档与苹果 Vision OCR）
+wechat-mcp find "报销" --semantic                        # 纯离线 RRF 混合语义检索
 wechat-mcp find "预算" --kind chat --index-only          # 仅筛选 FTS5 中已建索引的聊天记录
+wechat-mcp open-loops --days 14                          # 查看待回复提问、群聊 @我 与未闭环承诺
+wechat-mcp triggers check --dry-run                      # 只读空跑检查监听触发规则（不写入状态文件）
 wechat-mcp serve --mode all --port 8300 --mcp-port 8301  # 同时启动 REST (:8300) 与 SSE (:8301)
 ```
 

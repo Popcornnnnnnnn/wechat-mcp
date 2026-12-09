@@ -46,7 +46,7 @@ Ask **only** the questions still undecided after Phase 1:
 
 ### 1. Install or Upgrade Method *(only if missing or outdated)*
 - **Homebrew (`brew install Popcornnnnnnnn/tap/wechat-mcp`) (Recommended)** — Bundles `pilk` voice decoding cleanly and supports `wechat-mcp upgrade`.
-- **`uv tool` (`uv tool install popcornnn-wechat-mcp` from PyPI, or from a release wheel)** — Fast Python-isolated install (`~250 KB`). Release wheel example: `uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.5.1/popcornnn_wechat_mcp-0.5.1-py3-none-any.whl`.
+- **`uv tool` (`uv tool install popcornnn-wechat-mcp` from PyPI, or from a release wheel)** — Fast Python-isolated install (`~250 KB`). Release wheel example: `uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.6.0/popcornnn_wechat_mcp-0.6.0-py3-none-any.whl`.
 - **Source checkout / `.venv`** — Use only if contributing to a local clone.
 
 ### 2. Target Mode
@@ -86,7 +86,7 @@ Check WeChat version from Phase 1 (`recommendation.wechat_version` / `recommenda
 - **If WeChat is `4.0` / `4.1`:**
   Explain every `outbound-mode` choice plainly:
   1. **`stage` — Desktop Draft Only (Recommended for 4.0/4.1)** — Uses `wxsend` to verify the active chat header and paste your reply into the input box **without pressing Send**, leaving the final click to you.
-  2. **`ilink` — Official 1:1 iLink Bot** — Official Bot API via QR login (`BRIDGE_TRANSPORT=ilink`); never touches your desktop window, ideal for mobile owner queries (`/stats`, `/search`, `/dossier`, `/recalls`).
+  2. **`ilink` — Official 1:1 iLink Bot** — Official Bot API via QR login (`BRIDGE_TRANSPORT=ilink`); never touches your desktop window, ideal for mobile owner queries (`/unread`, `/open-loops`, `/summary`, `/find`, `/stats`, `/search`, `/dossier`, `/recalls`).
   3. **`send` — Direct Guarded Desktop Send** — Uses `wxsend` to send messages under allowlist, rate/quota, quiet-hours, dedupe, and approval guardrails.
 
 - **Approval Guardrail (`approval-mode`):**
