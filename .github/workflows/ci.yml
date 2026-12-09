@@ -139,12 +139,12 @@ jobs:
 
               subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
               scripts = venv_dir / "Scripts"
-              pip_exe = scripts / "pip.exe"
+              py_exe = scripts / "python.exe"
               cli_exe = scripts / "wechat-mcp.exe"
               alias_exe = scripts / "popcornnn-wechat-mcp.exe"
 
-              subprocess.run([str(pip_exe), "install", "--upgrade", "pip"], check=True)
-              subprocess.run([str(pip_exe), "install", str(whl)], check=True)
+              subprocess.run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip"], check=True)
+              subprocess.run([str(py_exe), "-m", "pip", "install", str(whl)], check=True)
 
               base_path = os.environ.get("PATH", "")
               env = {
@@ -160,6 +160,7 @@ jobs:
                   "HOMEPATH": str(blank_home)[len(blank_home.drive):],
                   "APPDATA": str(appdata),
                   "LOCALAPPDATA": str(localappdata),
+                  "WECHAT_MCP_NO_UPDATE_CHECK": "1",
                   "PYTHONUTF8": "1",
               }
 
