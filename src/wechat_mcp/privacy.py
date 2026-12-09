@@ -598,13 +598,21 @@ class PrivacyPolicy:
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         *,
         query: Optional[str] = None,
+        name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
     ) -> List[Dict[str, Any]]:
         """Filter message dictionaries using message fields and optional session_meta_map."""
-        name_index = self.build_name_meta_index(session_meta_map)
+        resolved_name_index = (
+            name_index
+            if name_index is not None
+            else self.build_name_meta_index(session_meta_map)
+        )
         kept: List[Dict[str, Any]] = []
         for msg in messages:
             filtered = self.filter_message(
-                msg, session_meta_map=session_meta_map, _name_index=name_index, query=query
+                msg,
+                session_meta_map=session_meta_map,
+                _name_index=resolved_name_index,
+                query=query,
             )
             if filtered is not None:
                 kept.append(filtered)

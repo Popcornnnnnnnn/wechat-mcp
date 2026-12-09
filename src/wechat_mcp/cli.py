@@ -2706,8 +2706,16 @@ def find_cmd(
     from wechat_mcp.db.embeddings import build_embedding_client
     from wechat_mcp.db.favorites import FavoritesReader
     from wechat_mcp.db.multimodal_index import MultimodalIndex
-    from wechat_mcp.db.timeline import TimelineReader
     from wechat_mcp.privacy import PrivacyPolicy
+    from wechat_mcp.privacy_scope import (
+        PrivacyMetadataError,
+        SessionMetaIndex,
+        filter_favorite,
+        is_index_hit_visible,
+        is_session_excluded,
+        is_target_excluded,
+        resolve_meta_matches_by_name,
+    )
 
     since_ts = _parse_timestamp_arg(since, name="since")
     until_ts = _parse_timestamp_arg(until, name="until")
@@ -2715,25 +2723,48 @@ def find_cmd(
     cfg, data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
-        meta_map: dict[str, dict[str, Any]] = {}
+        meta_index = SessionMetaIndex.empty()
         target_session = session
-        name_index: dict[str, list[Any]] = {}
         if not policy.is_empty:
-            tl = TimelineReader(reader, privacy_policy=policy)
-            if session:
-                resolved_sess, _, _, meta_map = _resolve_cli_session_target(
-                    reader, tl, session, policy, include_hidden=False
+            try:
+                meta_index = SessionMetaIndex.build(
+                    reader, include_chats=True, policy=policy
                 )
-                target_session = resolved_sess or session
-            else:
-                _, meta_map = _build_cli_meta_map(reader, tl)
-            name_index = policy.build_name_meta_index(meta_map)
+            except PrivacyMetadataError as exc:
+                raise click.ClickException(str(exc)) from exc
+            if session:
+                sess_arg = str(session).strip()
+                matched_entries = resolve_meta_matches_by_name(sess_arg, meta_index)
+                for entry in matched_entries:
+                    if is_session_excluded(
+                        policy, str(entry.get("username") or ""), meta_index
+                    ):
+                        raise click.ClickException(
+                            "Session is excluded by privacy policy (pass --include-hidden to override)."
+                        )
+                if not matched_entries and (
+                    is_session_excluded(
+                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=False
+                    )
+                    or is_session_excluded(
+                        policy, sess_arg, meta_index, extra_display=sess_arg, is_group=True
+                    )
+                ):
+                    raise click.ClickException(
+                        "Session is excluded by privacy policy (pass --include-hidden to override)."
+                    )
+                if matched_entries:
+                    target_session = str(matched_entries[0].get("username") or sess_arg)
+                else:
+                    target_session = sess_arg
 
         idx = MultimodalIndex(data_dir)
         fav_reader = FavoritesReader(data_dir, reader=reader)
         fetch_lim = min(500, max(limit * 4, limit)) if not policy.is_empty else limit
 
-        if not policy.is_empty and sender and policy._is_person_excluded("", sender, meta_map, name_index):
+        if not policy.is_empty and sender and is_target_excluded(
+            policy, sender, meta_index, is_group=False
+        ):
             chat_hits = []
         elif index_only:
             chat_hits = []
@@ -2750,7 +2781,10 @@ def find_cmd(
             raw_chats = reader.search_messages(query, **search_kw)
             if not policy.is_empty:
                 chat_hits = policy.filter_messages(
-                    raw_chats, session_meta_map=meta_map, query=query
+                    raw_chats,
+                    session_meta_map=meta_index.meta_map,
+                    query=query,
+                    name_index=meta_index.name_index,
                 )[:limit]
             else:
                 chat_hits = raw_chats[:limit]
@@ -2790,50 +2824,14 @@ def find_cmd(
             else []
         )
         if not policy.is_empty:
-            def _cli_entry_excluded(uid: str, disp: str, *, is_grp: Optional[bool]) -> bool:
-                if uid:
-                    meta = meta_map.get(uid) or {}
-                    if policy.is_excluded(
-                        uid,
-                        display_name=disp or str(meta.get("display_name") or ""),
-                        remark=str(meta.get("remark") or ""),
-                        tags=meta.get("tags"),
-                        nick_name=str(meta.get("nick_name") or ""),
-                        alias=str(meta.get("alias") or ""),
-                        is_group=is_grp,
-                    ):
-                        return True
-                if disp:
-                    if policy.is_excluded("", display_name=disp, is_group=is_grp):
-                        return True
-                    if is_grp is not True:
-                        if policy._is_person_excluded("", disp, meta_map, name_index):
-                            return True
-                    else:
-                        for entry in meta_map.values():
-                            if str(entry.get("display_name") or "").strip().casefold() == disp.casefold():
-                                if policy.is_excluded(
-                                    str(entry.get("username") or ""),
-                                    display_name=str(entry.get("display_name") or ""),
-                                    tags=entry.get("tags"),
-                                    is_group=True,
-                                ):
-                                    return True
-                return False
-
-            def _fav_cli_visible(fav: dict[str, Any]) -> bool:
-                c_id = str(fav.get("chat") or "").strip()
-                c_name = str(fav.get("chat_name") or "").strip()
-                if (c_id or c_name) and _cli_entry_excluded(c_id, c_name, is_grp=None):
-                    return False
-                f_id = str(fav.get("from_user") or "").strip()
-                f_name = str(fav.get("from_name") or "").strip()
-                if (f_id or f_name) and _cli_entry_excluded(f_id, f_name, is_grp=False):
-                    return False
-                return True
-
-            idx_hits = policy.filter_index_results(raw_idx, meta_map)[:limit]
-            fav_hits = [f for f in raw_favs if _fav_cli_visible(f)][:limit]
+            idx_hits = [
+                hit for hit in raw_idx if is_index_hit_visible(policy, hit, meta_index)
+            ][:limit]
+            fav_hits = [
+                cleaned
+                for cleaned in (filter_favorite(policy, fav, meta_index) for fav in raw_favs)
+                if cleaned is not None
+            ][:limit]
         else:
             idx_hits = raw_idx[:limit]
             fav_hits = raw_favs[:limit]
@@ -4851,7 +4849,7 @@ def daemon_status(
 
 
 @main.command("open-loops")
-@click.option("--days", type=int, default=14, show_default=True, help="Lookback window in days (1-90)")
+@click.option("--days", type=int, default=14, show_default=True, help="Lookback window in days (1-365)")
 @click.option("--limit", type=int, default=30, show_default=True, help="Maximum open loops returned")
 @click.option("--session", default=None, help="Restrict scan to one session name or wxid")
 @click.option("--no-groups", is_flag=True, default=False, help="Exclude group @mentions and group commitments")
@@ -4872,18 +4870,22 @@ def open_loops_cmd(
     """List pending DM questions, unaddressed group @mentions, and open commitments."""
     from wechat_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
     from wechat_mcp.privacy import PrivacyPolicy
+    from wechat_mcp.privacy_scope import PrivacyMetadataError
 
     cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
     try:
         policy = PrivacyPolicy.from_env_and_config(cfg)
         tracker = OpenLoopsTracker(reader, self_wxid=cfg.wxid if cfg else None)
-        res = tracker.scan(
-            days=days,
-            limit=limit,
-            include_groups=not no_groups,
-            privacy_policy=policy,
-            session_filter=session,
-        )
+        try:
+            res = tracker.scan(
+                days=days,
+                limit=limit,
+                include_groups=not no_groups,
+                privacy_policy=policy,
+                session_filter=session,
+            )
+        except PrivacyMetadataError as exc:
+            raise click.ClickException(str(exc)) from exc
     finally:
         if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
             reader.shards.close()

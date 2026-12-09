@@ -3274,6 +3274,7 @@ def create_mcp_server(
                         break
 
             policy = _get_privacy_policy()
+            meta_index: Optional[SessionMetaIndex] = None
             if not policy.is_empty:
                 meta_index = _build_session_meta_index(policy)
                 if matched_chat is None:
@@ -3328,6 +3329,12 @@ def create_mcp_server(
             total = int(probe.get("total") or 0)
             offset = max(0, total - max(1, min(int(limit), 200)))
             msgs = reader.get_messages(target, limit=limit, offset=offset).get("messages", [])
+            if not policy.is_empty and meta_index is not None:
+                msgs = policy.filter_messages(
+                    msgs,
+                    meta_index.meta_map,
+                    name_index=meta_index.name_index,
+                )
             lines = [f"# Group Digest Context: {group_name} (`{target}`)", ""]
             for m in msgs:
                 lines.append(f"- [{m.get('time') or m.get('create_time')}] {m.get('sender')}: {str(m.get('content') or '')[:240]}")

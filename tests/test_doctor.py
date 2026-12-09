@@ -418,3 +418,53 @@ def test_doctor_verifies_per_db_page1_hmac_pass_and_mismatch(
     assert kf_nul["status"] == "ok"
     assert kf_nul["details"]["checked_db_count"] == 1
     assert kf_nul["details"]["verified_db_count"] == 1
+
+
+def test_media_decoder_install_hints_use_published_package_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Doctor media_decoders hints and decode_silk_to_wav error cite popcornnn-wechat-mcp[media]."""
+    from wechat_mcp.doctor import _check_media_decoders
+
+    class _FakeBackend:
+        def __init__(self, name: str, avail: bool) -> None:
+            self.name = name
+            self._avail = avail
+
+        def available(self) -> bool:
+            return self._avail
+
+        def reason(self) -> str:
+            return "not configured"
+
+    monkeypatch.setattr("wechat_mcp.doctor.importlib.util.find_spec", lambda name: None)
+    monkeypatch.setattr("wechat_mcp.doctor.find_libopus", lambda: None)
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.select_transcriber",
+        lambda **_kw: _FakeBackend("none", False),
+    )
+
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.select_ocr_backend",
+        lambda: _FakeBackend("none", False),
+    )
+    chk_both_missing = _check_media_decoders(None)
+    assert "popcornnn-wechat-mcp[media]" in (chk_both_missing.get("hint") or "")
+    assert "`wechat-mcp[media]`" not in (chk_both_missing.get("hint") or "")
+
+    monkeypatch.setattr(
+        "wechat_mcp.doctor.select_ocr_backend",
+        lambda: _FakeBackend("apple_vision", True),
+    )
+    chk_pilk_missing = _check_media_decoders(None)
+    assert "popcornnn-wechat-mcp[media]" in (chk_pilk_missing.get("hint") or "")
+    assert "`wechat-mcp[media]`" not in (chk_pilk_missing.get("hint") or "")
+
+    monkeypatch.setattr(media_crypto, "pilk", None)
+    with pytest.raises(
+        media_crypto.AudioDecoderUnavailableError,
+        match=r"popcornnn-wechat-mcp\[media\]",
+    ):
+        media_crypto.decode_silk_to_wav(
+            b"\x02#!SILK_V3" + (b"\x00" * 32), tmp_path / "out.wav"
+        )

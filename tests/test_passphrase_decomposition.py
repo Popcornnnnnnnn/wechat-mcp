@@ -23,8 +23,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from wechat_mcp.crypto import byok_import, kdf, passphrase_keys
+from wechat_mcp.crypto import byok_import, kdf, lldb_keys, passphrase_keys
+from wechat_mcp import platform as platform_pkg
 from wechat_mcp.platform import macos as macos_platform
+from wechat_mcp.platform import process as platform_process
 from wechat_mcp.platform.macos import shadow_bootstrap
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -76,10 +78,13 @@ def test_byok_import_isolates_lldb_and_shadow_bootstrap() -> None:
     assert "wechat_mcp.platform.macos.shadow_bootstrap" not in loaded
 
 
-def test_doctor_imports_without_shadow_bootstrap() -> None:
-    """Importing wechat_mcp.doctor uses crypto.byok_import without pulling shadow_bootstrap."""
+def test_doctor_imports_without_shadow_bootstrap_or_lldb_keys() -> None:
+    """Importing wechat_mcp.doctor uses platform.process + byok_import without shadow_bootstrap or lldb_keys."""
     loaded = _run_import_probe("wechat_mcp.doctor")
     assert "wechat_mcp.crypto.byok_import" in loaded
+    assert "wechat_mcp.platform.process" in loaded
+    assert "wechat_mcp.crypto.lldb_keys" not in loaded
+    assert "wechat_mcp.platform.macos" not in loaded
     assert "wechat_mcp.platform.macos.shadow_bootstrap" not in loaded
 
 
@@ -133,3 +138,6 @@ def test_facade_reexports_match_decomposed_modules() -> None:
     assert passphrase_keys.SHADOW_SKIP_DIRS is shadow_bootstrap.SHADOW_SKIP_DIRS
     assert macos_platform.ShadowWeChatBootstrap is shadow_bootstrap.ShadowWeChatBootstrap
     assert macos_platform.render_lldb_shadow_script is shadow_bootstrap.render_lldb_shadow_script
+    assert platform_pkg.find_wechat_pid is platform_process.find_wechat_pid
+    assert lldb_keys.find_wechat_pid is platform_process.find_wechat_pid
+    assert passphrase_keys.find_wechat_pid is platform_process.find_wechat_pid

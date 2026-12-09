@@ -31,6 +31,7 @@ from wechat_mcp.crypto.kdf import (
     _read_page1_safe as _read_page1_safe,
     _resolve_contained_db as _resolve_contained_db,
 )
+from wechat_mcp.platform.process import find_wechat_pid as find_wechat_pid
 from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import (
     cross_process_file_lock,
@@ -320,28 +321,6 @@ def verify_keys_file(keys_file: Path, db_dir: Path) -> Dict[str, bool]:
         results[rel_path] = verify_page1_hmac(page1, key_bytes)
 
     return results
-
-
-def find_wechat_pid() -> Optional[int]:
-    """Find running WeChat PID via pgrep."""
-    geteuid = getattr(os, "geteuid", None)
-    if geteuid is None:
-        return None
-    owner = invoking_user_owner()
-    uid = owner[0] if owner is not None else geteuid()
-    try:
-        res = subprocess.run(
-            ["pgrep", "-u", str(uid), "-x", "WeChat"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            pids = res.stdout.strip().split()
-            return int(pids[0])
-    except Exception:
-        pass
-    return None
 
 
 def _validate_extracted_entries(raw: Any) -> Dict[str, Dict[str, str]]:
