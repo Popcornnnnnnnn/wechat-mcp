@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import heapq
 import json
 import logging
 import os
@@ -30,8 +29,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, Union
 
 from wechat_mcp.db.decompress import decompress_content
 from wechat_mcp.db.embeddings import (
@@ -47,6 +47,7 @@ from wechat_mcp.db.media_crypto import (
     MediaDecodeError,
 )
 from wechat_mcp.db.shards import md5_table
+from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import prepare_private_database
 
 logger = logging.getLogger("wechat_mcp.db.multimodal_index")
@@ -585,68 +586,104 @@ class MultimodalIndex:
     def __init__(self, decrypted_or_index_path: Union[str, Path]) -> None:
         p = Path(decrypted_or_index_path)
         self.index_path = p if p.suffix == ".sqlite" or p.name.endswith(".db") else p / INDEX_FILENAME
+        self._lock = threading.RLock()
 
     def exists(self) -> bool:
         return self.index_path.is_file()
 
+    def _connect_rw(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.index_path, timeout=15.0)
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        return conn
+
     def _ensure_schema(self) -> None:
-        prepare_private_database(self.index_path)
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS index_entries (
-                    doc_key TEXT PRIMARY KEY,
-                    source_kind TEXT NOT NULL,
-                    session TEXT NOT NULL DEFAULT '',
-                    source_id TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    text TEXT NOT NULL DEFAULT '',
-                    created_at INTEGER NOT NULL DEFAULT 0,
-                    indexed_at INTEGER NOT NULL DEFAULT 0,
-                    backend TEXT NOT NULL DEFAULT '',
-                    metadata_json TEXT NOT NULL DEFAULT '{}'
-                );
-                CREATE VIRTUAL TABLE IF NOT EXISTS index_fts USING fts5(
-                    doc_key UNINDEXED,
-                    source_kind UNINDEXED,
-                    session UNINDEXED,
-                    title,
-                    text,
-                    tokenize='trigram'
-                );
-                CREATE TABLE IF NOT EXISTS processed_assets (
-                    doc_key TEXT PRIMARY KEY,
-                    source_kind TEXT NOT NULL,
-                    processed_at INTEGER NOT NULL DEFAULT 0,
-                    status TEXT NOT NULL DEFAULT 'ok'
-                );
-                CREATE TABLE IF NOT EXISTS index_cursors (
-                    scope TEXT PRIMARY KEY,
-                    last_create_time INTEGER NOT NULL DEFAULT 0,
-                    last_local_id INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS index_embeddings (
-                    doc_key TEXT PRIMARY KEY,
-                    model TEXT NOT NULL,
-                    dim INTEGER NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    vector BLOB NOT NULL,
-                    updated_at INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS idx_index_embeddings_model
-                    ON index_embeddings(model, dim);
-                """
-            )
-            conn.commit()
+        with self._lock:
+            prepare_private_database(self.index_path)
+            with contextlib.closing(self._connect_rw()) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS index_entries (
+                        doc_key TEXT PRIMARY KEY,
+                        source_kind TEXT NOT NULL,
+                        session TEXT NOT NULL DEFAULT '',
+                        source_id TEXT NOT NULL DEFAULT '',
+                        title TEXT NOT NULL DEFAULT '',
+                        text TEXT NOT NULL DEFAULT '',
+                        created_at INTEGER NOT NULL DEFAULT 0,
+                        indexed_at INTEGER NOT NULL DEFAULT 0,
+                        backend TEXT NOT NULL DEFAULT '',
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    );
+                    CREATE VIRTUAL TABLE IF NOT EXISTS index_fts USING fts5(
+                        doc_key UNINDEXED,
+                        source_kind UNINDEXED,
+                        session UNINDEXED,
+                        title,
+                        text,
+                        tokenize='trigram'
+                    );
+                    CREATE TABLE IF NOT EXISTS processed_assets (
+                        doc_key TEXT PRIMARY KEY,
+                        source_kind TEXT NOT NULL,
+                        processed_at INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'ok'
+                    );
+                    CREATE TABLE IF NOT EXISTS index_cursors (
+                        scope TEXT PRIMARY KEY,
+                        last_create_time INTEGER NOT NULL DEFAULT 0,
+                        last_local_id INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS index_embeddings (
+                        doc_key TEXT PRIMARY KEY,
+                        model TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        vector BLOB NOT NULL,
+                        updated_at INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_index_embeddings_model
+                        ON index_embeddings(model, dim);
+                    """
+                )
+                conn.commit()
 
     def _connect_ro(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             f"{self.index_path.resolve().as_uri()}?mode=ro",
             uri=True,
+            timeout=15.0,
         )
+        conn.execute("PRAGMA busy_timeout = 15000;")
         conn.row_factory = sqlite3.Row
         return conn
+
+    @staticmethod
+    def _advance_cursor_monotonic(
+        conn: sqlite3.Connection,
+        scope: str,
+        high_ct: int,
+        high_lid: int,
+    ) -> None:
+        """Advance index_cursors monotonically so a slower writer can never regress it."""
+        conn.execute(
+            """
+            INSERT INTO index_cursors(scope, last_create_time, last_local_id, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(scope) DO UPDATE SET
+                last_create_time = excluded.last_create_time,
+                last_local_id = excluded.last_local_id,
+                updated_at = excluded.updated_at
+            WHERE excluded.last_create_time > index_cursors.last_create_time
+               OR (
+                   excluded.last_create_time = index_cursors.last_create_time
+                   AND excluded.last_local_id > index_cursors.last_local_id
+               );
+            """,
+            (scope, int(high_ct), int(high_lid), int(time.time())),
+        )
 
     def _upsert_entry(
         self,
@@ -781,8 +818,6 @@ class MultimodalIndex:
                     "last_indexed_at": last_indexed,
                 }
         except sqlite3.Error as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             logger.debug("Error reading multimodal index stats: %s", exc)
             return {
                 "schema": "wechat.core.v1",
@@ -907,8 +942,6 @@ class MultimodalIndex:
                         (*all_params, limit, offset),
                     ).fetchall()
         except sqlite3.Error as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             logger.debug("Multimodal index search failed: %s", exc)
             return {
                 "schema": "wechat.core.v1",
@@ -949,8 +982,6 @@ class MultimodalIndex:
         try:
             self._ensure_schema()
         except (sqlite3.Error, OSError) as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             return {
                 "status": "error",
                 "reason": redact_sensitive(str(exc)),
@@ -958,37 +989,38 @@ class MultimodalIndex:
             }
         indexed = 0
         scanned = 0
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            for item in favorites_reader.iter_all():
-                if limit is not None and scanned >= limit:
-                    break
-                scanned += 1
-                title = (item.get("title") or "").strip()
-                text = (item.get("text") or "").strip()
-                if not title and not text:
-                    continue
-                lid = item.get("local_id")
-                doc_key = f"fav:{lid}"
-                self._upsert_entry(
-                    conn,
-                    doc_key=doc_key,
-                    source_kind="favorite",
-                    session=item.get("chat") or item.get("from_user") or "",
-                    source_id=str(lid),
-                    title=title,
-                    text=text,
-                    created_at=int(item.get("update_time") or 0),
-                    backend="favorite_xml",
-                    metadata={
-                        "type_name": item.get("type_name"),
-                        "tags": item.get("tags", []),
-                        "url": item.get("url", ""),
-                        "from_user": item.get("from_user", ""),
-                        "from_name": item.get("from_name", ""),
-                    },
-                )
-                indexed += 1
-            conn.commit()
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                for item in favorites_reader.iter_all():
+                    if limit is not None and scanned >= limit:
+                        break
+                    scanned += 1
+                    title = (item.get("title") or "").strip()
+                    text = (item.get("text") or "").strip()
+                    if not title and not text:
+                        continue
+                    lid = item.get("local_id")
+                    doc_key = f"fav:{lid}"
+                    self._upsert_entry(
+                        conn,
+                        doc_key=doc_key,
+                        source_kind="favorite",
+                        session=item.get("chat") or item.get("from_user") or "",
+                        source_id=str(lid),
+                        title=title,
+                        text=text,
+                        created_at=int(item.get("update_time") or 0),
+                        backend="favorite_xml",
+                        metadata={
+                            "type_name": item.get("type_name"),
+                            "tags": item.get("tags", []),
+                            "url": item.get("url", ""),
+                            "from_user": item.get("from_user", ""),
+                            "from_name": item.get("from_name", ""),
+                        },
+                    )
+                    indexed += 1
+                conn.commit()
         return {"status": "ok", "scanned": scanned, "indexed": indexed}
 
     def index_images(
@@ -1022,8 +1054,6 @@ class MultimodalIndex:
         try:
             self._ensure_schema()
         except (sqlite3.Error, OSError) as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             return {
                 "status": "error",
                 "reason": redact_sensitive(str(exc)),
@@ -1037,58 +1067,62 @@ class MultimodalIndex:
             if int(m.get("type") or 0) == 3
         ]
 
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            already = self._load_processed_keys(conn, "image_ocr")
-            pending_items: List[Tuple[str, Dict[str, Any], Path]] = []
-            skipped_missing_key = 0
-            skipped_unavailable = 0
-            scanned = 0
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                already = self._load_processed_keys(conn, "image_ocr")
 
-            for m in msgs:
-                if scanned >= limit:
-                    break
-                sess = str(m.get("session") or "")
-                sid = str(m.get("server_id") or m.get("local_id") or "")
-                doc_key = f"image_ocr:{sess}:{sid}"
-                if doc_key in already:
-                    continue
-                scanned += 1
-                try:
-                    derived = media_manager.derive_image("default", sess, sid)
-                    img_path = Path(derived.get("image_path") or derived.get("path") or "")
-                    if img_path.is_file():
-                        pending_items.append((doc_key, m, img_path))
-                    else:
-                        skipped_unavailable += 1
-                except ImageKeyRequiredError:
-                    skipped_missing_key += 1
-                except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
-                    logger.debug("Image decode skipped for %s/%s: %s", sess, sid, exc)
-                    skipped_unavailable += 1
+        pending_items: List[Tuple[str, Dict[str, Any], Path]] = []
+        skipped_missing_key = 0
+        skipped_unavailable = 0
+        scanned = 0
 
-            ocr_map = backend.extract_batch([item[2] for item in pending_items])
-            indexed = 0
-            for doc_key, m, img_path in pending_items:
-                ocr_text = (ocr_map.get(str(img_path)) or "").strip()
-                if ocr_text:
-                    sess = str(m.get("session") or "")
-                    sid = str(m.get("server_id") or m.get("local_id") or "")
-                    self._upsert_entry(
-                        conn,
-                        doc_key=doc_key,
-                        source_kind="image_ocr",
-                        session=sess,
-                        source_id=sid,
-                        title=img_path.name,
-                        text=ocr_text,
-                        created_at=int(m.get("create_time") or 0),
-                        backend=backend.name,
-                        metadata={"file_name": img_path.name},
-                    )
-                    indexed += 1
+        for m in msgs:
+            if scanned >= limit:
+                break
+            sess = str(m.get("session") or "")
+            sid = str(m.get("server_id") or m.get("local_id") or "")
+            doc_key = f"image_ocr:{sess}:{sid}"
+            if doc_key in already:
+                continue
+            scanned += 1
+            try:
+                derived = media_manager.derive_image("default", sess, sid)
+                img_path = Path(derived.get("image_path") or derived.get("path") or "")
+                if img_path.is_file():
+                    pending_items.append((doc_key, m, img_path))
                 else:
-                    self._mark_processed(conn, doc_key, "image_ocr", "empty_ocr")
-            conn.commit()
+                    skipped_unavailable += 1
+            except ImageKeyRequiredError:
+                skipped_missing_key += 1
+            except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
+                logger.debug("Image decode skipped for %s/%s: %s", sess, sid, exc)
+                skipped_unavailable += 1
+
+        ocr_map = backend.extract_batch([item[2] for item in pending_items])
+        indexed = 0
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                for doc_key, m, img_path in pending_items:
+                    ocr_text = (ocr_map.get(str(img_path)) or "").strip()
+                    if ocr_text:
+                        sess = str(m.get("session") or "")
+                        sid = str(m.get("server_id") or m.get("local_id") or "")
+                        self._upsert_entry(
+                            conn,
+                            doc_key=doc_key,
+                            source_kind="image_ocr",
+                            session=sess,
+                            source_id=sid,
+                            title=img_path.name,
+                            text=ocr_text,
+                            created_at=int(m.get("create_time") or 0),
+                            backend=backend.name,
+                            metadata={"file_name": img_path.name},
+                        )
+                        indexed += 1
+                    else:
+                        self._mark_processed(conn, doc_key, "image_ocr", "empty_ocr")
+                conn.commit()
 
         return {
             "status": "ok",
@@ -1135,8 +1169,6 @@ class MultimodalIndex:
         try:
             self._ensure_schema()
         except (sqlite3.Error, OSError) as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             return {
                 "status": "error",
                 "reason": redact_sensitive(str(exc)),
@@ -1150,55 +1182,73 @@ class MultimodalIndex:
             if int(m.get("type") or 0) == 34
         ]
 
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            already = self._load_processed_keys(conn, "voice")
-            scanned = 0
-            indexed = 0
-            skipped_unavailable = 0
-            decoder_missing_reason: Optional[str] = None
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                already = self._load_processed_keys(conn, "voice")
 
-            for m in msgs:
-                if scanned >= limit:
-                    break
-                sess = str(m.get("session") or "")
-                sid = str(m.get("server_id") or m.get("local_id") or "")
-                doc_key = f"voice:{sess}:{sid}"
-                if doc_key in already:
-                    continue
-                scanned += 1
-                try:
-                    derived = media_manager.derive_audio("default", sess, sid)
-                except AudioDecoderUnavailableError as exc:
-                    decoder_missing_reason = str(exc)
-                    break
-                except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
-                    logger.debug("Audio decode skipped for %s/%s: %s", sess, sid, exc)
-                    skipped_unavailable += 1
-                    continue
+        scanned = 0
+        indexed = 0
+        skipped_unavailable = 0
+        decoder_missing_reason: Optional[str] = None
+        prepared_voice: List[Tuple[str, str, str, int, Optional[str], Dict[str, Any]]] = []
 
-                wav_path = Path(derived.get("wav_path") or derived.get("path") or "")
-                if not wav_path.is_file():
-                    skipped_unavailable += 1
-                    continue
+        for m in msgs:
+            if scanned >= limit:
+                break
+            sess = str(m.get("session") or "")
+            sid = str(m.get("server_id") or m.get("local_id") or "")
+            doc_key = f"voice:{sess}:{sid}"
+            if doc_key in already:
+                continue
+            scanned += 1
+            try:
+                derived = media_manager.derive_audio("default", sess, sid)
+            except AudioDecoderUnavailableError as exc:
+                decoder_missing_reason = str(exc)
+                break
+            except (FileNotFoundError, MediaDecodeError, OSError, ValueError) as exc:
+                logger.debug("Audio decode skipped for %s/%s: %s", sess, sid, exc)
+                skipped_unavailable += 1
+                continue
 
-                transcript = (stt.transcribe(wav_path) or "").strip()
-                if transcript:
-                    self._upsert_entry(
-                        conn,
-                        doc_key=doc_key,
-                        source_kind="voice",
-                        session=sess,
-                        source_id=sid,
-                        title=f"Voice {sid}",
-                        text=transcript,
-                        created_at=int(m.get("create_time") or 0),
-                        backend=stt.name,
-                        metadata={"duration_ms": derived.get("duration_ms")},
-                    )
-                    indexed += 1
-                else:
-                    self._mark_processed(conn, doc_key, "voice", "empty_transcript")
-            conn.commit()
+            wav_path = Path(derived.get("wav_path") or derived.get("path") or "")
+            if not wav_path.is_file():
+                skipped_unavailable += 1
+                continue
+
+            transcript = (stt.transcribe(wav_path) or "").strip()
+            prepared_voice.append(
+                (
+                    doc_key,
+                    sess,
+                    sid,
+                    int(m.get("create_time") or 0),
+                    transcript or None,
+                    {"duration_ms": derived.get("duration_ms")},
+                )
+            )
+
+        if prepared_voice:
+            with self._lock:
+                with contextlib.closing(self._connect_rw()) as conn:
+                    for doc_key, sess, sid, ct, transcript, meta in prepared_voice:
+                        if transcript:
+                            self._upsert_entry(
+                                conn,
+                                doc_key=doc_key,
+                                source_kind="voice",
+                                session=sess,
+                                source_id=sid,
+                                title=f"Voice {sid}",
+                                text=transcript,
+                                created_at=ct,
+                                backend=stt.name,
+                                metadata=meta,
+                            )
+                            indexed += 1
+                        else:
+                            self._mark_processed(conn, doc_key, "voice", "empty_transcript")
+                    conn.commit()
 
         if decoder_missing_reason:
             return {
@@ -1240,8 +1290,6 @@ class MultimodalIndex:
         try:
             self._ensure_schema()
         except (sqlite3.Error, OSError) as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             return {
                 "status": "error",
                 "reason": redact_sensitive(str(exc)),
@@ -1259,76 +1307,93 @@ class MultimodalIndex:
             and media_manager.parse_media_reference(m).get("media_type") == "file"
         ]
 
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            already = self._load_processed_keys(conn, "file")
-            scanned = 0
-            indexed = 0
-            skipped_unavailable = 0
-            skipped_unsupported = 0
-            skipped_error = 0
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                already = self._load_processed_keys(conn, "file")
 
-            for m in msgs:
-                if scanned >= eff_limit:
-                    break
-                sess = str(m.get("session") or "")
-                sid = str(m.get("server_id") or m.get("local_id") or "")
-                doc_key = f"file:{sess}:{sid}"
-                if doc_key in already:
-                    continue
-                scanned += 1
-                ref = media_manager.parse_media_reference(m)
-                fallback_title = str(ref.get("title") or sid)
+        scanned = 0
+        indexed = 0
+        skipped_unavailable = 0
+        skipped_unsupported = 0
+        skipped_error = 0
+        file_ops: List[Tuple[str, Any]] = []
 
-                try:
-                    res = media_manager.extract_file_text(
-                        "default",
-                        sess,
-                        sid,
-                        max_chars=eff_max_chars,
-                        page_start=1,
-                        page_limit=eff_page_limit,
-                    )
-                except FileNotFoundError:
-                    skipped_unavailable += 1
-                    continue
-                except (MediaDecodeError, OSError, ValueError) as exc:
-                    logger.debug("File extract skipped for %s/%s: %s", sess, sid, exc)
-                    skipped_error += 1
-                    continue
+        for m in msgs:
+            if scanned >= eff_limit:
+                break
+            sess = str(m.get("session") or "")
+            sid = str(m.get("server_id") or m.get("local_id") or "")
+            doc_key = f"file:{sess}:{sid}"
+            if doc_key in already:
+                continue
+            scanned += 1
+            ref = media_manager.parse_media_reference(m)
+            fallback_title = str(ref.get("title") or sid)
 
-                status = str(res.get("status") or "")
-                if status == "ok":
-                    doc_text = str(res.get("text") or "").strip()
-                    if doc_text:
-                        fname = str(res.get("file_name") or fallback_title)
-                        self._upsert_entry(
-                            conn,
-                            doc_key=doc_key,
-                            source_kind="file",
-                            session=sess,
-                            source_id=sid,
-                            title=fname,
-                            text=doc_text,
-                            created_at=int(m.get("create_time") or 0),
-                            backend=str(res.get("backend") or "doc_parser"),
-                            metadata={
-                                "file_name": fname,
-                                "format": str(res.get("format") or ""),
-                                "total_pages": int(res.get("total_pages") or 0),
-                                "truncated": bool(res.get("truncated", False)),
+            try:
+                res = media_manager.extract_file_text(
+                    "default",
+                    sess,
+                    sid,
+                    max_chars=eff_max_chars,
+                    page_start=1,
+                    page_limit=eff_page_limit,
+                )
+            except FileNotFoundError:
+                skipped_unavailable += 1
+                continue
+            except (MediaDecodeError, OSError, ValueError) as exc:
+                logger.debug("File extract skipped for %s/%s: %s", sess, sid, exc)
+                skipped_error += 1
+                continue
+
+            status = str(res.get("status") or "")
+            if status == "ok":
+                doc_text = str(res.get("text") or "").strip()
+                if doc_text:
+                    fname = str(res.get("file_name") or fallback_title)
+                    file_ops.append(
+                        (
+                            "upsert",
+                            {
+                                "doc_key": doc_key,
+                                "source_kind": "file",
+                                "session": sess,
+                                "source_id": sid,
+                                "title": fname,
+                                "text": doc_text,
+                                "created_at": int(m.get("create_time") or 0),
+                                "backend": str(res.get("backend") or "doc_parser"),
+                                "metadata": {
+                                    "file_name": fname,
+                                    "format": str(res.get("format") or ""),
+                                    "total_pages": int(res.get("total_pages") or 0),
+                                    "truncated": bool(res.get("truncated", False)),
+                                },
                             },
                         )
-                        indexed += 1
-                    else:
-                        self._mark_processed(conn, doc_key, "file", "empty_text")
-                elif status == "unsupported":
-                    self._mark_processed(conn, doc_key, "file", "unsupported")
-                    skipped_unsupported += 1
-                elif status == "unavailable":
-                    skipped_unavailable += 1
+                    )
                 else:
-                    skipped_error += 1
-            conn.commit()
+                    file_ops.append(("mark", (doc_key, "empty_text")))
+            elif status == "unsupported":
+                file_ops.append(("mark", (doc_key, "unsupported")))
+                skipped_unsupported += 1
+            elif status == "unavailable":
+                skipped_unavailable += 1
+            else:
+                skipped_error += 1
+
+        if file_ops:
+            with self._lock:
+                with contextlib.closing(self._connect_rw()) as conn:
+                    for op_kind, payload in file_ops:
+                        if op_kind == "upsert":
+                            self._upsert_entry(conn, **payload)
+                            indexed += 1
+                        else:
+                            dk, st = payload
+                            self._mark_processed(conn, dk, "file", st)
+                    conn.commit()
 
         return {
             "status": "ok",
@@ -1354,8 +1419,6 @@ class MultimodalIndex:
         try:
             self._ensure_schema()
         except (sqlite3.Error, OSError) as exc:
-            from wechat_mcp.mcp.errors import redact_sensitive
-
             return {
                 "status": "error",
                 "reason": redact_sensitive(str(exc)),
@@ -1382,43 +1445,32 @@ class MultimodalIndex:
                             sqlite3.connect(
                                 f"{Path(db_path).resolve().as_uri()}?mode=ro",
                                 uri=True,
+                                timeout=15.0,
                             )
                         ) as meta_conn:
+                            meta_conn.execute("PRAGMA busy_timeout = 15000;")
                             for (uname,) in meta_conn.execute(sql).fetchall():
                                 if uname:
                                     table_to_session.setdefault(md5_table(str(uname)), str(uname))
                     except sqlite3.Error:
                         pass
 
-        def _cursor_row_stream(
-            cur: sqlite3.Cursor,
-            forced_shard: Optional[str],
-            chunk_sz: int,
-        ) -> Iterator[Tuple[int, int, Any, Optional[str]]]:
-            while True:
-                batch = cur.fetchmany(chunk_sz)
-                if not batch:
-                    break
-                for r in batch:
-                    yield (int(r[3] or 0), int(r[0] or 0), r, forced_shard)
-
-        scanned = 0
-        indexed = 0
+        # Phase 1: discover target tables briefly under reader.shards._lock, then release.
         with reader.shards._lock:
             if not reader.shards.discover_shards():
                 return {"status": "ok", "tables": 0, "scanned": 0, "indexed": 0}
-
-            conn = reader.shards.get_connection()
-            attached_tables = set(reader.shards.list_chat_tables())
-            overflow_tables = reader.shards.get_overflow_tables()
-
             if session:
                 tname = md5_table(session)
                 target_tables = [tname] if reader.shards.table_exists_anywhere(tname) else []
             else:
-                target_tables = reader.shards.list_all_chat_tables()
+                target_tables = list(reader.shards.list_all_chat_tables())
 
-            with contextlib.closing(sqlite3.connect(self.index_path)) as idx_conn:
+        if not target_tables:
+            return {"status": "ok", "tables": 0, "scanned": 0, "indexed": 0}
+
+        # Load current cursors once under index lock.
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as idx_conn:
                 cursor_rows = idx_conn.execute(
                     "SELECT scope, last_create_time, last_local_id FROM index_cursors;"
                 ).fetchall()
@@ -1426,217 +1478,205 @@ class MultimodalIndex:
                     str(r[0]): (int(r[1]), int(r[2])) for r in cursor_rows
                 }
 
-                for tname in target_tables:
+        def _fetch_table_chunk(
+            tname: str,
+            after_ct: int,
+            after_lid: int,
+            chunk_limit: int,
+            *,
+            strict_cap: bool,
+        ) -> Tuple[List[Tuple[int, int, Tuple[Any, ...], Optional[str]]], bool]:
+            """Fetch one bounded chunk from shards under a short reader.shards._lock hold."""
+            safe_tname = tname.replace('"', '""')
+            where_sql = "WHERE (create_time > ?) OR (create_time = ? AND local_id > ?)"
+            order_sql = "ORDER BY create_time ASC, local_id ASC"
+            params = (after_ct, after_ct, after_lid, chunk_limit)
+
+            with reader.shards._lock:
+                conn = reader.shards.get_connection()
+                attached_tables = set(reader.shards.list_chat_tables())
+                overflow_tables = reader.shards.get_overflow_tables()
+                overflow_entries = overflow_tables.get(tname, ())
+                in_attached = tname in attached_tables and reader.shards.ensure_table_view(tname)
+
+                if not overflow_entries and in_attached:
+                    try:
+                        cur = conn.cursor()
+                        cur.row_factory = None
+                        cur.execute(
+                            f"""
+                            SELECT local_id, server_id, local_type, create_time,
+                                   message_content, compress_content, WCDB_CT_message_content,
+                                   _shard, real_sender_id
+                            FROM "v_{safe_tname}"
+                            {where_sql}
+                            {order_sql} LIMIT ?;
+                            """,
+                            params,
+                        )
+                        with contextlib.closing(cur):
+                            rows = cur.fetchall()
+                    except sqlite3.OperationalError:
+                        return [], False
+                    chunk = [(int(r[3] or 0), int(r[0] or 0), tuple(r), None) for r in rows]
+                    return chunk, len(rows) >= chunk_limit
+
+                merged: List[Tuple[int, int, Tuple[Any, ...], Optional[str]]] = []
+                any_source_full = False
+                if in_attached:
+                    try:
+                        cur = conn.cursor()
+                        cur.row_factory = None
+                        cur.execute(
+                            f"""
+                            SELECT local_id, server_id, local_type, create_time,
+                                   message_content, compress_content, WCDB_CT_message_content,
+                                   _shard, real_sender_id
+                            FROM "v_{safe_tname}"
+                            {where_sql}
+                            {order_sql} LIMIT ?;
+                            """,
+                            params,
+                        )
+                        with contextlib.closing(cur):
+                            a_rows = cur.fetchall()
+                        if len(a_rows) >= chunk_limit:
+                            any_source_full = True
+                        merged.extend(
+                            (int(r[3] or 0), int(r[0] or 0), tuple(r), None) for r in a_rows
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+
+                for shard_tag, oconn in overflow_entries:
+                    try:
+                        cur = oconn.cursor()
+                        cur.row_factory = None
+                        cur.execute(
+                            f"""
+                            SELECT local_id, server_id, local_type, create_time,
+                                   message_content, compress_content, WCDB_CT_message_content,
+                                   NULL, real_sender_id
+                            FROM "{safe_tname}"
+                            {where_sql}
+                            {order_sql} LIMIT ?;
+                            """,
+                            params,
+                        )
+                        with contextlib.closing(cur):
+                            o_rows = cur.fetchall()
+                        if len(o_rows) >= chunk_limit:
+                            any_source_full = True
+                        merged.extend(
+                            (int(r[3] or 0), int(r[0] or 0), tuple(r), shard_tag)
+                            for r in o_rows
+                        )
+                    except sqlite3.OperationalError:
+                        pass
+
+                if not merged:
+                    return [], False
+                merged.sort(key=lambda item: (item[0], item[1]))
+                if len(merged) <= chunk_limit:
+                    return merged, any_source_full
+                cut = chunk_limit
+                if not strict_cap:
+                    boundary_key = (merged[cut - 1][0], merged[cut - 1][1])
+                    while cut < len(merged) and (merged[cut][0], merged[cut][1]) == boundary_key:
+                        cut += 1
+                has_more = (cut < len(merged)) or any_source_full
+                return merged[:cut], has_more
+
+        scanned = 0
+        indexed = 0
+
+        # Phase 2: chunked per-table indexing releasing shard lock and committing incrementally.
+        for tname in target_tables:
+            if row_limit is not None and scanned >= row_limit:
+                break
+
+            scope = f"chat:{tname}"
+            cur_ct, cur_lid = cursors.get(scope, (0, 0))
+            sess_label = session or table_to_session.get(tname, tname)
+
+            while True:
+                if row_limit is not None and scanned >= row_limit:
+                    break
+                remaining = (row_limit - scanned) if row_limit is not None else None
+                chunk_limit = min(batch_size, remaining) if remaining is not None else batch_size
+
+                chunk, has_more = _fetch_table_chunk(
+                    tname,
+                    cur_ct,
+                    cur_lid,
+                    chunk_limit,
+                    strict_cap=(remaining is not None),
+                )
+                if not chunk:
+                    break
+
+                # Decompress and resolve senders outside both shard and index locks.
+                prepared_entries: List[Dict[str, Any]] = []
+                high_ct, high_lid = cur_ct, cur_lid
+                for ct, lid, r, forced_shard in chunk:
                     if row_limit is not None and scanned >= row_limit:
                         break
-
-                    scope = f"chat:{tname}"
-                    last_ct, last_lid = cursors.get(scope, (0, 0))
-                    high_ct, high_lid = last_ct, last_lid
-
-                    overflow_entries = overflow_tables.get(tname, ())
-                    in_attached = tname in attached_tables and reader.shards.ensure_table_view(tname)
-
-                    where_sql = "WHERE (create_time > ?) OR (create_time = ? AND local_id > ?)"
-                    order_sql = "ORDER BY create_time ASC, local_id ASC"
-                    remaining = (row_limit - scanned) if row_limit is not None else None
-                    limit_sql = " LIMIT ?" if remaining is not None else ""
-                    base_params: Tuple[Any, ...] = (
-                        (last_ct, last_ct, last_lid, remaining)
-                        if remaining is not None
-                        else (last_ct, last_ct, last_lid)
-                    )
-
-                    sess_label = session or table_to_session.get(tname, tname)
-                    safe_tname = tname.replace('"', '""')
-
-                    if not overflow_entries and in_attached:
-                        try:
-                            cur = conn.cursor()
-                            cur.row_factory = None
-                            cur.execute(
-                                f"""
-                                SELECT local_id, server_id, local_type, create_time,
-                                       message_content, compress_content, WCDB_CT_message_content,
-                                       _shard, real_sender_id
-                                FROM "v_{safe_tname}"
-                                {where_sql}
-                                {order_sql}{limit_sql};
-                                """,
-                                base_params,
-                            )
-                        except sqlite3.OperationalError:
-                            continue
-
-                        with contextlib.closing(cur):
-                            while True:
-                                if row_limit is not None and scanned >= row_limit:
-                                    break
-                                fetch_sz = (
-                                    min(batch_size, row_limit - scanned)
-                                    if row_limit is not None
-                                    else batch_size
-                                )
-                                raw_rows = cur.fetchmany(fetch_sz)
-                                if not raw_rows:
-                                    break
-                                for r in raw_rows:
-                                    if row_limit is not None and scanned >= row_limit:
-                                        break
-                                    scanned += 1
-                                    lid = int(r[0] or 0)
-                                    sid = r[1]
-                                    ct = int(r[3] or 0)
-                                    text = (decompress_content(r[4], r[6], r[5]) or "").strip()
-                                    if text:
-                                        shard_tag = r[7] or "main"
-                                        sender_wxid, sender_name = reader.sender.resolve(
-                                            shard_tag, r[8] or 0
-                                        )
-                                        raw_type = r[2] or 0
-                                        base_type = (
-                                            raw_type & 0xFFFFFFFF
-                                            if raw_type > 0xFFFFFFFF
-                                            else raw_type
-                                        )
-                                        doc_key = f"chat:{tname}:{shard_tag}:{lid}"
-                                        self._upsert_entry(
-                                            idx_conn,
-                                            doc_key=doc_key,
-                                            source_kind="chat",
-                                            session=sess_label,
-                                            source_id=str(sid or lid),
-                                            title=sender_name,
-                                            text=text,
-                                            created_at=ct,
-                                            backend="chat_history",
-                                            metadata={
-                                                "table": tname,
-                                                "local_id": lid,
-                                                "server_id": sid,
-                                                "shard": shard_tag,
-                                                "sender": sender_name,
-                                                "sender_wxid": sender_wxid,
-                                                "type": base_type,
-                                            },
-                                        )
-                                        indexed += 1
-                                    if (ct, lid) > (high_ct, high_lid):
-                                        high_ct, high_lid = ct, lid
-                    else:
-                        open_cursors: List[sqlite3.Cursor] = []
-                        streams: List[Iterator[Tuple[int, int, Any, Optional[str]]]] = []
-                        try:
-                            if in_attached:
-                                try:
-                                    cur = conn.cursor()
-                                    cur.row_factory = None
-                                    cur.execute(
-                                        f"""
-                                        SELECT local_id, server_id, local_type, create_time,
-                                               message_content, compress_content, WCDB_CT_message_content,
-                                               _shard, real_sender_id
-                                        FROM "v_{safe_tname}"
-                                        {where_sql}
-                                        {order_sql}{limit_sql};
-                                        """,
-                                        base_params,
-                                    )
-                                    open_cursors.append(cur)
-                                    streams.append(_cursor_row_stream(cur, None, batch_size))
-                                except sqlite3.OperationalError:
-                                    pass
-
-                            for shard_tag, oconn in overflow_entries:
-                                try:
-                                    cur = oconn.cursor()
-                                    cur.row_factory = None
-                                    cur.execute(
-                                        f"""
-                                        SELECT local_id, server_id, local_type, create_time,
-                                               message_content, compress_content, WCDB_CT_message_content,
-                                               NULL, real_sender_id
-                                        FROM "{safe_tname}"
-                                        {where_sql}
-                                        {order_sql}{limit_sql};
-                                        """,
-                                        base_params,
-                                    )
-                                    open_cursors.append(cur)
-                                    streams.append(_cursor_row_stream(cur, shard_tag, batch_size))
-                                except sqlite3.OperationalError:
-                                    pass
-
-                            if not streams:
-                                continue
-
-                            merged_iter = (
-                                streams[0]
-                                if len(streams) == 1
-                                else heapq.merge(*streams, key=lambda item: (item[0], item[1]))
-                            )
-                            for ct, lid, r, forced_shard in merged_iter:
-                                if row_limit is not None and scanned >= row_limit:
-                                    break
-                                scanned += 1
-                                sid = r[1]
-                                text = (decompress_content(r[4], r[6], r[5]) or "").strip()
-                                if text:
-                                    shard_tag = forced_shard or r[7] or "main"
-                                    sender_wxid, sender_name = reader.sender.resolve(
-                                        shard_tag, r[8] or 0
-                                    )
-                                    raw_type = r[2] or 0
-                                    base_type = (
-                                        raw_type & 0xFFFFFFFF
-                                        if raw_type > 0xFFFFFFFF
-                                        else raw_type
-                                    )
-                                    doc_key = f"chat:{tname}:{shard_tag}:{lid}"
-                                    self._upsert_entry(
-                                        idx_conn,
-                                        doc_key=doc_key,
-                                        source_kind="chat",
-                                        session=sess_label,
-                                        source_id=str(sid or lid),
-                                        title=sender_name,
-                                        text=text,
-                                        created_at=ct,
-                                        backend="chat_history",
-                                        metadata={
-                                            "table": tname,
-                                            "local_id": lid,
-                                            "server_id": sid,
-                                            "shard": shard_tag,
-                                            "sender": sender_name,
-                                            "sender_wxid": sender_wxid,
-                                            "type": base_type,
-                                        },
-                                    )
-                                    indexed += 1
-                                if (ct, lid) > (high_ct, high_lid):
-                                    high_ct, high_lid = ct, lid
-                        finally:
-                            for open_cur in open_cursors:
-                                try:
-                                    open_cur.close()
-                                except Exception:
-                                    pass
-
-                    if (high_ct, high_lid) > (last_ct, last_lid):
-                        idx_conn.execute(
-                            """
-                            INSERT INTO index_cursors(scope, last_create_time, last_local_id, updated_at)
-                            VALUES (?, ?, ?, ?)
-                            ON CONFLICT(scope) DO UPDATE SET
-                                last_create_time=excluded.last_create_time,
-                                last_local_id=excluded.last_local_id,
-                                updated_at=excluded.updated_at;
-                            """,
-                            (scope, high_ct, high_lid, int(time.time())),
+                    scanned += 1
+                    sid = r[1]
+                    text = (decompress_content(r[4], r[6], r[5]) or "").strip()
+                    if text:
+                        shard_tag = forced_shard or r[7] or "main"
+                        sender_wxid, sender_name = reader.sender.resolve(
+                            shard_tag, r[8] or 0
                         )
+                        raw_type = r[2] or 0
+                        base_type = (
+                            raw_type & 0xFFFFFFFF
+                            if raw_type > 0xFFFFFFFF
+                            else raw_type
+                        )
+                        doc_key = f"chat:{tname}:{shard_tag}:{lid}"
+                        prepared_entries.append(
+                            {
+                                "doc_key": doc_key,
+                                "source_kind": "chat",
+                                "session": sess_label,
+                                "source_id": str(sid or lid),
+                                "title": sender_name,
+                                "text": text,
+                                "created_at": ct,
+                                "backend": "chat_history",
+                                "metadata": {
+                                    "table": tname,
+                                    "local_id": lid,
+                                    "server_id": sid,
+                                    "shard": shard_tag,
+                                    "sender": sender_name,
+                                    "sender_wxid": sender_wxid,
+                                    "type": base_type,
+                                },
+                            }
+                        )
+                    if (ct, lid) > (high_ct, high_lid):
+                        high_ct, high_lid = ct, lid
 
-                idx_conn.commit()
+                # Commit chunk and advance cursor monotonically under self._lock only.
+                if prepared_entries or (high_ct, high_lid) > (cur_ct, cur_lid):
+                    with self._lock:
+                        with contextlib.closing(self._connect_rw()) as idx_conn:
+                            for entry in prepared_entries:
+                                self._upsert_entry(idx_conn, **entry)
+                            if (high_ct, high_lid) > (cur_ct, cur_lid):
+                                self._advance_cursor_monotonic(idx_conn, scope, high_ct, high_lid)
+                            idx_conn.commit()
+                    indexed += len(prepared_entries)
+
+                if (high_ct, high_lid) <= (cur_ct, cur_lid):
+                    break
+                cur_ct, cur_lid = high_ct, high_lid
+                cursors[scope] = (cur_ct, cur_lid)
+                if not has_more:
+                    break
 
         return {
             "status": "ok",
@@ -1667,8 +1707,6 @@ class MultimodalIndex:
                 "errors": 0,
             }
 
-        from wechat_mcp.mcp.errors import redact_sensitive
-
         self._ensure_schema()
         eff_batch = max(1, min(int(batch_size), 128))
         eff_limit = max(1, min(int(limit), 10000))
@@ -1690,53 +1728,58 @@ class MultimodalIndex:
         errors = 0
         last_error: Optional[str] = None
 
-        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
-            conn.row_factory = sqlite3.Row
-            existing = {
-                str(r["doc_key"]): (str(r["model"]), str(r["content_hash"]), int(r["dim"]))
-                for r in conn.execute(
-                    "SELECT doc_key, model, content_hash, dim FROM index_embeddings;"
+        with self._lock:
+            with contextlib.closing(self._connect_rw()) as conn:
+                conn.row_factory = sqlite3.Row
+                existing = {
+                    str(r["doc_key"]): (str(r["model"]), str(r["content_hash"]), int(r["dim"]))
+                    for r in conn.execute(
+                        "SELECT doc_key, model, content_hash, dim FROM index_embeddings;"
+                    ).fetchall()
+                }
+                rows = conn.execute(
+                    f"""
+                    SELECT doc_key, title, text
+                    FROM index_entries
+                    {where_sql}
+                    ORDER BY created_at DESC, indexed_at DESC
+                    LIMIT ?;
+                    """,
+                    (*params, eff_limit),
                 ).fetchall()
-            }
-            rows = conn.execute(
-                f"""
-                SELECT doc_key, title, text
-                FROM index_entries
-                {where_sql}
-                ORDER BY created_at DESC, indexed_at DESC
-                LIMIT ?;
-                """,
-                (*params, eff_limit),
-            ).fetchall()
 
-            for row in rows:
-                doc_key = str(row["doc_key"])
-                body = f"{row['title'] or ''}\n{row['text'] or ''}".strip()[:4000]
-                if not body:
-                    skipped += 1
-                    continue
-                content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-                prev = existing.get(doc_key)
-                if not force and prev and prev[0] == client.model and prev[1] == content_hash:
-                    dim_seen = dim_seen or prev[2]
-                    skipped += 1
-                    continue
-                pending.append((doc_key, body, content_hash))
+        for row in rows:
+            doc_key = str(row["doc_key"])
+            body = f"{row['title'] or ''}\n{row['text'] or ''}".strip()[:4000]
+            if not body:
+                skipped += 1
+                continue
+            content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            prev = existing.get(doc_key)
+            if not force and prev and prev[0] == client.model and prev[1] == content_hash:
+                dim_seen = dim_seen or prev[2]
+                skipped += 1
+                continue
+            pending.append((doc_key, body, content_hash))
 
-            now_ts = int(time.time())
-            for start in range(0, len(pending), eff_batch):
-                chunk = pending[start : start + eff_batch]
-                try:
-                    vectors = client.embed_texts([item[1] for item in chunk])
-                    if len(vectors) != len(chunk):
-                        raise ValueError(
-                            f"Embedding batch mismatch: expected {len(chunk)}, got {len(vectors)}"
-                        )
-                    for (doc_key, _, content_hash), vec in zip(chunk, vectors):
-                        blob = pack_vector(vec)
-                        dim = len(blob) // 4
-                        dim_seen = dim_seen or dim
-                        conn.execute(
+        now_ts = int(time.time())
+        for start in range(0, len(pending), eff_batch):
+            chunk = pending[start : start + eff_batch]
+            try:
+                vectors = client.embed_texts([item[1] for item in chunk])
+                if len(vectors) != len(chunk):
+                    raise ValueError(
+                        f"Embedding batch mismatch: expected {len(chunk)}, got {len(vectors)}"
+                    )
+                packed_rows = []
+                for (doc_key, _, content_hash), vec in zip(chunk, vectors):
+                    blob = pack_vector(vec)
+                    dim = len(blob) // 4
+                    dim_seen = dim_seen or dim
+                    packed_rows.append((doc_key, client.model, dim, content_hash, blob, now_ts))
+                with self._lock:
+                    with contextlib.closing(self._connect_rw()) as conn:
+                        conn.executemany(
                             """
                             INSERT INTO index_embeddings(
                                 doc_key, model, dim, content_hash, vector, updated_at
@@ -1749,14 +1792,14 @@ class MultimodalIndex:
                                 vector=excluded.vector,
                                 updated_at=excluded.updated_at;
                             """,
-                            (doc_key, client.model, dim, content_hash, blob, now_ts),
+                            packed_rows,
                         )
-                        embedded += 1
-                    conn.commit()
-                except Exception as exc:
-                    errors += len(chunk)
-                    last_error = redact_sensitive(str(exc))
-                    logger.debug("Embedding batch failed: %s", last_error)
+                        conn.commit()
+                embedded += len(packed_rows)
+            except Exception as exc:
+                errors += len(chunk)
+                last_error = redact_sensitive(str(exc))
+                logger.debug("Embedding batch failed: %s", last_error)
 
         status = "ok" if errors == 0 else ("partial" if embedded > 0 else "error")
         out: Dict[str, Any] = {
@@ -1800,8 +1843,6 @@ class MultimodalIndex:
                 "has_more": False,
                 **({"fallback_reason": "index_not_initialized"} if not self.exists() else {}),
             }
-
-        from wechat_mcp.mcp.errors import redact_sensitive
 
         where: List[str] = ["emb.model = ?"]
         params: List[Any] = [client.model]

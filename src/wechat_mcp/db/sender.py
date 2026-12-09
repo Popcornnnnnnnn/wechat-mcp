@@ -64,13 +64,14 @@ class SenderResolver:
         return tuple(fps)
 
     def reload(self) -> None:
-        """Invalidate and reload caches."""
+        """Reload contact and Name2Id caches via atomic dict swap under lock."""
         with self._lock:
-            self._name2id_cache.clear()
-            self._contact_cache.clear()
-            self._load_contacts()
-            self._load_all_name2id()
-            self._source_state = self._compute_source_state()
+            new_contacts = self._read_contacts()
+            new_name2id = self._read_all_name2id()
+            new_state = self._compute_source_state()
+            self._contact_cache = new_contacts
+            self._name2id_cache = new_name2id
+            self._source_state = new_state
             self._loaded = True
 
     def reload_if_changed(self) -> bool:
@@ -82,35 +83,54 @@ class SenderResolver:
             return False
 
     def _ensure_loaded(self) -> None:
-        if not self._loaded:
-            self.reload()
+        with self._lock:
+            if not self._loaded:
+                self.reload()
 
-    def _load_contacts(self) -> None:
+    def snapshot_contacts(self) -> Dict[str, Dict[str, str]]:
+        """Return a thread-safe shallow snapshot of the contact directory."""
+        with self._lock:
+            self.reload_if_changed()
+            return {uname: dict(info) for uname, info in self._contact_cache.items()}
+
+    def snapshot_name2id(self) -> Dict[str, Dict[int, str]]:
+        """Return a thread-safe shallow snapshot of per-shard Name2Id mappings."""
+        with self._lock:
+            self.reload_if_changed()
+            return {k: dict(v) for k, v in self._name2id_cache.items()}
+
+    def _read_contacts(self) -> Dict[str, Dict[str, str]]:
+        contacts: Dict[str, Dict[str, str]] = {}
         if not self.contact_db.exists():
-            return
+            return contacts
 
         try:
             with contextlib.closing(
                 sqlite3.connect(
-                    f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
+                    f"{self.contact_db.resolve().as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=15.0,
                 )
             ) as db:
+                db.execute("PRAGMA busy_timeout = 15000;")
                 db.row_factory = sqlite3.Row
                 cur = db.execute("SELECT username, nick_name, remark, alias FROM contact;")
                 for r in cur.fetchall():
                     uname = r["username"]
                     if uname:
-                        self._contact_cache[uname] = {
+                        contacts[uname] = {
                             "nick_name": r["nick_name"] or "",
                             "remark": r["remark"] or "",
                             "alias": r["alias"] or "",
                         }
         except Exception as e:
             logger.debug("Failed to load contact.db: %s", e)
+        return contacts
 
-    def _load_all_name2id(self) -> None:
+    def _read_all_name2id(self) -> Dict[str, Dict[int, str]]:
+        name2id: Dict[str, Dict[int, str]] = {}
         if not self.msg_dir.exists():
-            return
+            return name2id
 
         # Find and sort message_*.db
         shards = []
@@ -126,9 +146,12 @@ class SenderResolver:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"{shard_file.resolve().as_uri()}?mode=ro", uri=True
+                        f"{shard_file.resolve().as_uri()}?mode=ro",
+                        uri=True,
+                        timeout=15.0,
                     )
                 ) as db:
+                    db.execute("PRAGMA busy_timeout = 15000;")
                     cur = db.execute("SELECT rowid, user_name FROM Name2Id;")
                     for r in cur.fetchall():
                         shard_mapping[r[0]] = r[1]
@@ -138,38 +161,42 @@ class SenderResolver:
                 logger.debug("Error reading Name2Id from %s: %s", shard_file, e)
 
             # Map under both schema name ('main', 'shard_1') and filename ('message_0.db')
-            self._name2id_cache[schema_key] = shard_mapping
-            self._name2id_cache[shard_file.name] = shard_mapping
+            name2id[schema_key] = shard_mapping
+            name2id[shard_file.name] = shard_mapping
+        return name2id
 
     def resolve_sender_wxid(self, shard_tag: Optional[str], real_sender_id: int) -> str:
         """Map (shard, real_sender_id) to wxid. Fallback to str(real_sender_id)."""
-        self._ensure_loaded()
-        if not shard_tag or not isinstance(shard_tag, str):
-            shard_tag = "main"
-        mapping = self._name2id_cache.get(shard_tag, {})
-        # If not found directly, also try normalized keys
-        if real_sender_id in mapping:
-            return mapping[real_sender_id]
+        with self._lock:
+            self._ensure_loaded()
+            if not shard_tag or not isinstance(shard_tag, str):
+                shard_tag = "main"
+            mapping = self._name2id_cache.get(shard_tag, {})
+            # If not found directly, also try normalized keys
+            if real_sender_id in mapping:
+                return mapping[real_sender_id]
 
-        # Check if shard_tag is a filename or schema
-        for key in (shard_tag, shard_tag.replace("shard_", "message_") + ".db"):
-            if key in self._name2id_cache and real_sender_id in self._name2id_cache[key]:
-                return self._name2id_cache[key][real_sender_id]
+            # Check if shard_tag is a filename or schema
+            for key in (shard_tag, shard_tag.replace("shard_", "message_") + ".db"):
+                if key in self._name2id_cache and real_sender_id in self._name2id_cache[key]:
+                    return self._name2id_cache[key][real_sender_id]
 
-        return str(real_sender_id)
+            return str(real_sender_id)
 
     def resolve_display_name(self, username: str) -> str:
         """Resolve wxid to remark > nick_name > alias > username."""
-        self._ensure_loaded()
-        info = self._contact_cache.get(username)
-        if not info:
-            return username
-        return info["remark"] or info["nick_name"] or info["alias"] or username
+        with self._lock:
+            self._ensure_loaded()
+            info = self._contact_cache.get(username)
+            if not info:
+                return username
+            return info["remark"] or info["nick_name"] or info["alias"] or username
 
     def resolve(self, shard_tag: Optional[str], real_sender_id: int) -> Tuple[str, str]:
-        """Return tuple of (sender_wxid, display_name)."""
-        if not shard_tag or not isinstance(shard_tag, str):
-            shard_tag = "main"
-        wxid = self.resolve_sender_wxid(shard_tag, real_sender_id)
-        display = self.resolve_display_name(wxid)
-        return wxid, display
+        """Return tuple of (sender_wxid, display_name) from a consistent cache generation."""
+        with self._lock:
+            if not shard_tag or not isinstance(shard_tag, str):
+                shard_tag = "main"
+            wxid = self.resolve_sender_wxid(shard_tag, real_sender_id)
+            display = self.resolve_display_name(wxid)
+            return wxid, display
