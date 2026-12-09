@@ -79,8 +79,9 @@ config.*.json
 id_rsa*
 id_ed25519*
 
-# Agent and linter caches
-.agents/
+# Agent and linter caches (keep project-local verification skills tracked)
+.agents/*
+!.agents/skills/
 .mypy_cache/
 .ruff_cache/
 export/
