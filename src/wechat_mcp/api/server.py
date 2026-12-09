@@ -589,12 +589,7 @@ def create_api_app(
                 offset=offset,
             )
 
-        meta_rows = TimelineReader(reader, privacy_policy=policy)._collect_session_metadata()
-        meta_map = {
-            str(s.get("username") or ""): s
-            for s in meta_rows
-            if s.get("username")
-        }
+        meta_map, _ = _build_api_meta_map(policy)
         over_limit = min(200, max(limit + offset, 50) * 2)
         raw = multimodal_index.search_hybrid(
             q,
@@ -612,7 +607,9 @@ def create_api_app(
         out["total"] = len(filtered)
         out["offset"] = offset
         out["limit"] = limit
-        out["has_more"] = (offset + len(paged)) < len(filtered)
+        out["has_more"] = (offset + len(paged)) < len(filtered) or (
+            len(raw.get("results", [])) >= over_limit
+        )
         return out
 
     @app.get("/api/open-loops")
@@ -685,13 +682,15 @@ def create_api_app(
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0, le=_INT64_MAX),
         chatroom: Optional[str] = Query(None),
+        session: Optional[str] = Query(None),
         since: int = Query(0, ge=0, le=_INT64_MAX),
     ) -> Dict[str, Any]:
         """List archived recalled messages cleanly without auto-creating archive DB."""
+        chat_filter = chatroom or session
         policy = PrivacyPolicy.from_env_and_config(config)
         meta_map, name_index = _build_api_meta_map(policy)
-        if chatroom and not policy.is_empty and _is_target_excluded(
-            policy, chatroom, meta_map, name_index
+        if chat_filter and not policy.is_empty and _is_target_excluded(
+            policy, chat_filter, meta_map, name_index
         ):
             return {
                 "schema": "wechat.core.v1",
@@ -716,7 +715,7 @@ def create_api_app(
         fetch_off = 0 if not policy.is_empty else offset
         raw_recalls = arch.list_recalls(
             limit=fetch_lim,
-            chatroom=chatroom,
+            chatroom=chat_filter,
             since=since if since > 0 else None,
             offset=fetch_off,
             compact=True,
