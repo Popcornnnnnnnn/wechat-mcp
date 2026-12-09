@@ -583,3 +583,80 @@ def test_cli_index_chats_and_find_kind_chat(cli_runner: CliRunner, tmp_path: Pat
     assert len(found["index"]) == 1
     assert found["index"][0]["source_kind"] == "chat"
     assert "Beta budget signoff" in found["index"][0]["text"]
+
+
+def test_cli_index_files_and_find_kind_file(cli_runner: CliRunner, tmp_path: Path):
+    """CLI index --files extracts local file attachments and find --kind file searches them."""
+    import sqlite3
+    import zipfile
+    from wechat_mcp.db.shards import md5_table
+
+    db_dir = tmp_path / "decrypted"
+    msg_dir = db_dir / "message"
+    contact_dir = db_dir / "contact"
+    sess_dir = db_dir / "session"
+    for d in (msg_dir, contact_dir, sess_dir):
+        d.mkdir(parents=True)
+    with sqlite3.connect(contact_dir / "contact.db") as cdb:
+        cdb.execute("CREATE TABLE contact(id INT PRIMARY KEY, username TEXT, alias TEXT, remark TEXT, nick_name TEXT);")
+        cdb.execute("INSERT INTO contact VALUES(1, 'wxid_bob', '', 'Bob', 'Bob');")
+        cdb.commit()
+    with sqlite3.connect(sess_dir / "session.db") as sdb:
+        sdb.execute("CREATE TABLE SessionTable(username TEXT PRIMARY KEY, unread_count INT, summary TEXT, is_hidden INT, sort_timestamp INT, last_timestamp INT);")
+        sdb.execute("INSERT INTO SessionTable VALUES('wxid_bob', 0, '', 0, 1796700000, 1796700000);")
+        sdb.commit()
+    file_dir = tmp_path / "msg" / "file" / "2026-12"
+    file_dir.mkdir(parents=True)
+    xlsx_path = file_dir / "VendorMatrix.xlsx"
+    with zipfile.ZipFile(xlsx_path, "w") as zf:
+        zf.writestr(
+            "xl/sharedStrings.xml",
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Quarterly Cloud Invoice</t></si></sst>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>',
+        )
+
+    t_bob = md5_table("wxid_bob")
+    xml_msg = (
+        "<msg><appmsg><title>VendorMatrix.xlsx</title><type>6</type>"
+        "<appattach><totallen>512</totallen><fileext>xlsx</fileext></appattach></appmsg></msg>"
+    )
+    with sqlite3.connect(msg_dir / "message_0.db") as mdb:
+        mdb.execute("CREATE TABLE Name2Id(user_name TEXT PRIMARY KEY, is_session INTEGER);")
+        mdb.execute("INSERT INTO Name2Id(rowid, user_name, is_session) VALUES(1, 'wxid_bob', 0);")
+        mdb.execute(
+            f"""
+            CREATE TABLE "{t_bob}"(
+                local_id INT, server_id INT, local_type INT, sort_seq INT,
+                real_sender_id INT, create_time INT, status INT, source TEXT,
+                message_content TEXT, compress_content TEXT,
+                WCDB_CT_message_content INT, WCDB_CT_source INT
+            );
+            """
+        )
+        mdb.execute(
+            f'INSERT INTO "{t_bob}" VALUES(1, 700, 49, 1, 1, 1796700000, 3, "", ?, NULL, 0, 0);',
+            (xml_msg,),
+        )
+        mdb.commit()
+
+    r_idx = cli_runner.invoke(
+        main,
+        ["index", "--files", "--no-favorites", "--db-dir", str(db_dir), "--json"],
+    )
+    assert r_idx.exit_code == 0, r_idx.output
+    data = json.loads(r_idx.output)
+    assert data["files"]["indexed"] == 1
+    assert data["stats"]["by_kind"]["file"] == 1
+
+    r_find = cli_runner.invoke(
+        main,
+        ["find", "Invoice", "--kind", "file", "--index-only", "--db-dir", str(db_dir), "--json"],
+    )
+    assert r_find.exit_code == 0, r_find.output
+    found = json.loads(r_find.output)
+    assert len(found["index"]) == 1
+    assert found["index"][0]["source_kind"] == "file"
+    assert found["index"][0]["title"] == "VendorMatrix.xlsx"

@@ -585,3 +585,68 @@ def test_scan_process_keys_falls_back_to_codec_contexts_without_logging_key(
         scanner.return_value.scan_codec_contexts.assert_called_once_with({salt})
     assert "matched the key for message/message_0.db" in caplog.text
     assert synthetic_key.hex() not in caplog.text
+
+
+def test_vm_scan_codec_contexts_handles_shifted_42_offsets(synthetic_key: bytes):
+    fake_libc = MagicMock()
+    fake_libc.mach_task_self.return_value = 11
+
+    def fake_task_for_pid(_self_task, _pid, task_ptr):
+        ctypes.cast(task_ptr, ctypes.POINTER(ctypes.c_uint32))[0] = 77
+        return 0
+
+    fake_libc.task_for_pid.side_effect = fake_task_for_pid
+    fake_libc.mach_vm_deallocate.return_value = 0
+
+    salt = bytes(range(0xB0, 0xC0))
+    codec_buf = bytearray(256)
+    pos = 16
+    codec_buf[pos : pos + 32] = vm_scan._CODEC_CTX_SIG
+    struct.pack_into("<Q", codec_buf, pos + 64, 0x300000000)  # shifted salt offset (+64)
+    struct.pack_into("<Q", codec_buf, pos + 96, 0x400000000)  # shifted cipher_ctx offset (+96)
+
+    cipher_ctx_buf = bytearray(48)
+    struct.pack_into("<Q", cipher_ctx_buf, 8, 0x500000000)
+    struct.pack_into("<Q", cipher_ctx_buf, 32, 0x600000000)
+
+    mem_map = {
+        0x200000000: ctypes.create_string_buffer(bytes(codec_buf)),
+        0x300000000: ctypes.create_string_buffer(salt),
+        0x400000000: ctypes.create_string_buffer(bytes(cipher_ctx_buf)),
+        0x500000000: ctypes.create_string_buffer(synthetic_key),
+        0x600000000: ctypes.create_string_buffer(b"\x00" * 99),
+    }
+
+    def fake_recurse(_task, addr_p, size_p, depth_p, info_p, _cnt_p):
+        addr = ctypes.cast(addr_p, ctypes.POINTER(ctypes.c_uint64))
+        size = ctypes.cast(size_p, ctypes.POINTER(ctypes.c_uint64))
+        info = ctypes.cast(info_p, ctypes.POINTER(vm_scan._VMRegionSubmapInfo64))
+        if addr[0] == 0:
+            addr[0] = 0x200000000
+            size[0] = len(codec_buf)
+            info.contents.is_submap = 0
+            info.contents.protection = vm_scan.VM_PROT_READ | vm_scan.VM_PROT_WRITE
+            return 0
+        return 1
+
+    def fake_vm_read(_task, addr, length, data_ptr_p, data_cnt_p):
+        buf = mem_map.get(addr)
+        if buf is None:
+            return 1
+        dp = ctypes.cast(data_ptr_p, ctypes.POINTER(ctypes.c_size_t))
+        dc = ctypes.cast(data_cnt_p, ctypes.POINTER(ctypes.c_uint32))
+        dp[0] = ctypes.addressof(buf)
+        dc[0] = min(length, len(buf) - 1)
+        return 0
+
+    fake_libc.mach_vm_region_recurse.side_effect = fake_recurse
+    fake_libc.mach_vm_read.side_effect = fake_vm_read
+
+    with (
+        patch("wechat_mcp.crypto.vm_scan.sys.platform", "darwin"),
+        patch("wechat_mcp.crypto.vm_scan.ctypes.CDLL", return_value=fake_libc),
+    ):
+        with vm_scan.MachVMScanner(1234) as scanner:
+            found = scanner.scan_codec_contexts({salt})
+
+    assert (synthetic_key.hex(), salt.hex()) in found

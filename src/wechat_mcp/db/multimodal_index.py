@@ -1161,6 +1161,127 @@ class MultimodalIndex:
             "skipped_unavailable": skipped_unavailable,
         }
 
+    def index_files(
+        self,
+        reader: Any,
+        media_manager: Any,
+        *,
+        limit: int = 50,
+        session: str = "",
+        max_chars: int = 20000,
+        page_limit: int = 20,
+    ) -> Dict[str, Any]:
+        """Extract bounded text from local file attachments and index into FTS5."""
+        if reader is None or media_manager is None:
+            return {
+                "status": "skipped",
+                "reason": "Reader or MediaManager unavailable",
+                "scanned": 0,
+                "indexed": 0,
+            }
+
+        try:
+            self._ensure_schema()
+        except (sqlite3.Error, OSError) as exc:
+            from wechat_mcp.mcp.errors import redact_sensitive
+
+            return {
+                "status": "error",
+                "reason": redact_sensitive(str(exc)),
+                "scanned": 0,
+                "indexed": 0,
+            }
+
+        eff_limit = max(1, int(limit))
+        eff_max_chars = max(100, min(int(max_chars), 100_000))
+        eff_page_limit = max(1, min(int(page_limit), 50))
+        msgs = [
+            m
+            for m in reader.iter_media_messages(session=session, limit=max(eff_limit * 3, 50))
+            if int(m.get("type") or 0) == 49
+            and media_manager.parse_media_reference(m).get("media_type") == "file"
+        ]
+
+        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
+            already = self._load_processed_keys(conn, "file")
+            scanned = 0
+            indexed = 0
+            skipped_unavailable = 0
+            skipped_unsupported = 0
+            skipped_error = 0
+
+            for m in msgs:
+                if scanned >= eff_limit:
+                    break
+                sess = str(m.get("session") or "")
+                sid = str(m.get("server_id") or m.get("local_id") or "")
+                doc_key = f"file:{sess}:{sid}"
+                if doc_key in already:
+                    continue
+                scanned += 1
+                ref = media_manager.parse_media_reference(m)
+                fallback_title = str(ref.get("title") or sid)
+
+                try:
+                    res = media_manager.extract_file_text(
+                        "default",
+                        sess,
+                        sid,
+                        max_chars=eff_max_chars,
+                        page_start=1,
+                        page_limit=eff_page_limit,
+                    )
+                except FileNotFoundError:
+                    skipped_unavailable += 1
+                    continue
+                except (MediaDecodeError, OSError, ValueError) as exc:
+                    logger.debug("File extract skipped for %s/%s: %s", sess, sid, exc)
+                    skipped_error += 1
+                    continue
+
+                status = str(res.get("status") or "")
+                if status == "ok":
+                    doc_text = str(res.get("text") or "").strip()
+                    if doc_text:
+                        fname = str(res.get("file_name") or fallback_title)
+                        self._upsert_entry(
+                            conn,
+                            doc_key=doc_key,
+                            source_kind="file",
+                            session=sess,
+                            source_id=sid,
+                            title=fname,
+                            text=doc_text,
+                            created_at=int(m.get("create_time") or 0),
+                            backend=str(res.get("backend") or "doc_parser"),
+                            metadata={
+                                "file_name": fname,
+                                "format": str(res.get("format") or ""),
+                                "total_pages": int(res.get("total_pages") or 0),
+                                "truncated": bool(res.get("truncated", False)),
+                            },
+                        )
+                        indexed += 1
+                    else:
+                        self._mark_processed(conn, doc_key, "file", "empty_text")
+                elif status == "unsupported":
+                    self._mark_processed(conn, doc_key, "file", "unsupported")
+                    skipped_unsupported += 1
+                elif status == "unavailable":
+                    skipped_unavailable += 1
+                else:
+                    skipped_error += 1
+            conn.commit()
+
+        return {
+            "status": "ok",
+            "scanned": scanned,
+            "indexed": indexed,
+            "skipped_unavailable": skipped_unavailable,
+            "skipped_unsupported": skipped_unsupported,
+            "skipped_error": skipped_error,
+        }
+
     def index_chats(
         self,
         reader: Any,

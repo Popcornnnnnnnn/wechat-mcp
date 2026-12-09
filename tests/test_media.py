@@ -21,15 +21,18 @@ import math
 from pathlib import Path
 import sqlite3
 import struct
+import sys
 import tempfile
 import wave
+import zipfile
 
 from Crypto.Cipher import AES
 import pilk
 import pytest
 
 from wechat_mcp.db import media_crypto
-from wechat_mcp.db.media import MediaManager
+from wechat_mcp.db.media import MediaManager, prepare_inline_image
+from wechat_mcp.db.media_crypto import MediaDecodeError
 from wechat_mcp.db.reader import HistoryReader
 from wechat_mcp.db.shards import md5_table
 
@@ -483,4 +486,113 @@ def test_mcp_image_and_audio_derive_on_demand_ocr_and_transcribe(
     )
     assert blocked_aud["error_type"] == "PrivacyPolicyExcluded"
     assert blocked_aud["details"]["excluded"] is True
+
+
+def test_media_manager_file_fallback_and_prepare_inline_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MediaManager resolves msg/file/ attachments safely, extracts text, and prepares inline MCP images."""
+    account_dir = tmp_path / "xwechat_files" / "wxid_file_user"
+    db_dir = account_dir / "db_storage"
+    msg_dir = db_dir / "message"
+    msg_dir.mkdir(parents=True)
+
+    file_dir = account_dir / "msg" / "file" / "2026-12"
+    file_dir.mkdir(parents=True)
+    docx_path = file_dir / "ArchitectureSpec.docx"
+    with zipfile.ZipFile(docx_path, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/word/2006/main">'
+            "<w:body><w:p><w:r><w:t>Hybrid search design doc</w:t></w:r></w:p></w:body></w:document>",
+        )
+
+    session = "wxid_colleague01"
+    table = md5_table(session)
+    with sqlite3.connect(msg_dir / "message_0.db") as db:
+        db.execute(
+            "CREATE TABLE Name2Id (rowid INTEGER PRIMARY KEY, user_name TEXT);"
+        )
+        db.execute("INSERT INTO Name2Id(rowid, user_name) VALUES (1, ?)", (session,))
+        db.execute(
+            f"""
+            CREATE TABLE "{table}" (
+                local_id INTEGER PRIMARY KEY,
+                server_id INTEGER,
+                local_type INTEGER,
+                sort_seq INTEGER,
+                real_sender_id INTEGER,
+                create_time INTEGER,
+                status INTEGER,
+                upload_status INTEGER,
+                download_status INTEGER,
+                server_seq INTEGER,
+                origin_source INTEGER,
+                source TEXT,
+                message_content TEXT,
+                compress_content BLOB,
+                WCDB_CT_message_content INTEGER DEFAULT 0
+            );
+            """
+        )
+        xml_msg = (
+            "<msg><appmsg><title>ArchitectureSpec.docx</title><type>6</type>"
+            "<appattach><totallen>512</totallen><fileext>docx</fileext>"
+            "<md5>deadbeef1234567890abcdef12345678</md5></appattach></appmsg></msg>"
+        )
+        db.execute(
+            f'INSERT INTO "{table}" (local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content) '
+            "VALUES (1, 3003, 49, 1, 1, 1796700000, ?)",
+            (xml_msg,),
+        )
+        db.commit()
+
+    reader = HistoryReader(db_dir)
+    mgr = MediaManager(
+        reader=reader,
+        wechat_base_dir=account_dir,
+        media_export_dir=tmp_path / "export",
+        decoded_image_dir=tmp_path / "decoded_img",
+    )
+    try:
+        st = mgr.media_status(session, "3003")
+        assert st["found_message"] is True
+        assert st["media_type"] == "file"
+        assert st["media_bytes_available"] is True
+        assert st["resources"][0]["file_name"] == "ArchitectureSpec.docx"
+
+        extracted = mgr.extract_file_text("default", session, "3003")
+        assert extracted["status"] == "ok"
+        assert "Hybrid search design doc" in extracted["text"]
+    finally:
+        reader.shards.close()
+
+    # prepare_inline_image returns small PNG directly and rejects WXGF / oversized non-resizable
+    small_png = tmp_path / "small.png"
+    small_png.write_bytes(_make_png(320, 240))
+    payload, mime, w, h, resized = prepare_inline_image(small_png, max_dimension=1280)
+    assert mime == "image/png"
+    assert (w, h) == (320, 240)
+    assert resized is False
+
+    wxgf_file = tmp_path / "bad.wxgf"
+    wxgf_file.write_bytes(b"wxgf" + b"\x00" * 64)
+    with pytest.raises(MediaDecodeError):
+        prepare_inline_image(wxgf_file)
+
+    if sys.platform == "darwin" and Path("/usr/bin/sips").is_file():
+        large_png = tmp_path / "large.png"
+        large_png.write_bytes(_make_png(2400, 1600))
+        out_jpg_bytes = _make_jpeg(640, 427)
+
+        def _fake_sips(cmd, **_kw):
+            Path(cmd[-1]).write_bytes(out_jpg_bytes)
+            return type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        monkeypatch.setattr("wechat_mcp.db.media.subprocess.run", _fake_sips)
+        r_bytes, r_mime, r_w, r_h, r_resized = prepare_inline_image(large_png, max_dimension=640)
+        assert r_mime == "image/jpeg"
+        assert (r_w, r_h) == (640, 427)
+        assert r_resized is True
+        assert r_bytes == out_jpg_bytes
 

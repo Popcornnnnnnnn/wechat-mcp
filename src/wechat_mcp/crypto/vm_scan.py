@@ -397,15 +397,24 @@ class MachVMScanner:
                             if pos < 0:
                                 break
                             if pos + 112 <= len(search_buf):
-                                salt_ptr = struct.unpack_from("<Q", search_buf, pos + 60)[0]
-                                salt_bytes = self._read_memory(salt_ptr, SALT_SZ)
-                                if (
-                                    salt_bytes
-                                    and len(salt_bytes) == SALT_SZ
-                                    and (salt_set is None or salt_bytes in salt_set)
-                                ):
+                                salt_bytes: Optional[bytes] = None
+                                for salt_off in (60, 56, 64):
+                                    if pos + salt_off + 8 > len(search_buf):
+                                        continue
+                                    salt_ptr = struct.unpack_from("<Q", search_buf, pos + salt_off)[0]
+                                    cand_salt = self._read_memory(salt_ptr, SALT_SZ)
+                                    if (
+                                        cand_salt
+                                        and len(cand_salt) == SALT_SZ
+                                        and (salt_set is None or cand_salt in salt_set)
+                                    ):
+                                        salt_bytes = cand_salt
+                                        break
+                                if salt_bytes is not None:
                                     salt_hex = salt_bytes.hex().lower()
-                                    for ctx_off in (92, 100):
+                                    for ctx_off in (92, 100, 88, 96, 104, 108):
+                                        if pos + ctx_off + 8 > len(search_buf):
+                                            continue
                                         ctx_ptr = struct.unpack_from("<Q", search_buf, pos + ctx_off)[0]
                                         cipher_ctx = self._read_memory(ctx_ptr, 48)
                                         if not cipher_ctx or len(cipher_ctx) < 40:

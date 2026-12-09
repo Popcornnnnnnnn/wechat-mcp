@@ -25,7 +25,7 @@ import sys
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from mcp.types import TextContent
+from mcp.types import ImageContent, TextContent
 
 import pytest
 
@@ -862,5 +862,129 @@ def test_core_only_env_var_and_serve_flag_forwarding(
     res_all = CliRunner().invoke(main, ["serve", "--mode", "all", "--core-only"])
     assert res_all.exit_code == 0, res_all.output
     assert seen_core_only == [True, True]
+
+
+def test_mcp_media_export_extract_text_and_image_return_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """wechat_core_media_export(extract_text=True) and wechat_core_image_derive(return_image=True) return extracted text & native ImageContent."""
+    import struct
+    import zipfile
+
+    docx_file = tmp_path / "Contract.docx"
+    with zipfile.ZipFile(docx_file, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/word/2006/main">'
+            "<w:body><w:p><w:r><w:t>Signed milestone deliverables</w:t></w:r></w:p></w:body></w:document>",
+        )
+
+    ihdr = struct.pack(">IIBBBBB", 160, 120, 8, 2, 0, 0, 0)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", len(ihdr))
+        + b"IHDR"
+        + ihdr
+        + b"\x00\x00\x00\x00"
+        + b"\x00\x00\x00\x00IEND\xae\x42\x60\x82"
+    )
+    img_file = tmp_path / "small.png"
+    img_file.write_bytes(png_bytes)
+
+    class _FakeMediaMgr:
+        def export_media(self, resource_id: str, session: str, source_server_id: str):
+            if source_server_id == "10":
+                return {
+                    "schema": "wechat.core.media.export.v1",
+                    "exported_path": str(docx_file),
+                    "sha256": "abc",
+                    "size": docx_file.stat().st_size,
+                    "resource_id": resource_id,
+                    "media_type": "file",
+                }
+            return {
+                "schema": "wechat.core.media.export.v1",
+                "exported_path": str(img_file),
+                "sha256": "def",
+                "size": len(png_bytes),
+                "resource_id": resource_id,
+                "media_type": "image",
+            }
+
+        def derive_image(self, resource_id: str, session: str, source_server_id: str):
+            return {
+                "schema": "wechat.core.media.image-derivation.v1",
+                "image_path": str(img_file),
+                "format": "PNG",
+                "width": 160,
+                "height": 120,
+                "size": len(png_bytes),
+                "source_container": "plain",
+                "resource_id": resource_id,
+            }
+
+    class _MinReader:
+        shards = None
+        contact_db = None
+        session_db = None
+        db_dir = None
+
+        def list_chats(self, limit=100, offset=0):
+            return [{"username": "wxid_docuser", "display_name": "DocUser"}]
+
+    monkeypatch.delenv("WECHAT_EXCLUDED_CONTACTS", raising=False)
+    server = create_mcp_server(reader=_MinReader(), media_manager=_FakeMediaMgr(), core_only=True)
+
+    async def _exercise() -> None:
+        tools = await server.list_tools()
+        assert len(tools) == 38
+
+        exp_plain = server.call_tool_sync(
+            "wechat_core_media_export",
+            {"resource_id": "default", "session": "wxid_docuser", "source_server_id": "10"},
+        )
+        assert "document_text" not in exp_plain
+
+        exp_doc = server.call_tool_sync(
+            "wechat_core_media_export",
+            {
+                "resource_id": "default",
+                "session": "wxid_docuser",
+                "source_server_id": "10",
+                "extract_text": True,
+            },
+        )
+        assert exp_doc["document_text"]["status"] == "ok"
+        assert "Signed milestone deliverables" in exp_doc["document_text"]["text"]
+
+        exp_non_file = server.call_tool_sync(
+            "wechat_core_media_export",
+            {
+                "resource_id": "default",
+                "session": "wxid_docuser",
+                "source_server_id": "11",
+                "extract_text": True,
+            },
+        )
+        assert exp_non_file["document_text"]["status"] == "unsupported"
+
+        res_list = await server.call_tool(
+            "wechat_core_image_derive",
+            {
+                "resource_id": "default",
+                "session": "wxid_docuser",
+                "source_server_id": "11",
+                "return_image": True,
+            },
+        )
+        assert len(res_list) == 2
+        assert isinstance(res_list[0], TextContent)
+        assert isinstance(res_list[1], ImageContent)
+        meta = json.loads(res_list[0].text)
+        assert meta["inline_image"]["mime_type"] == "image/png"
+        assert meta["inline_image"]["resized"] is False
+        assert res_list[1].mimeType == "image/png"
+
+    asyncio.run(_exercise())
 
 

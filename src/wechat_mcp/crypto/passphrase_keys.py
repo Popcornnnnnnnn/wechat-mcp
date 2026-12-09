@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from wechat_mcp.config import get_user_home
 from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
-from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics
+from wechat_mcp.crypto.lldb_keys import _log_lldb_diagnostics, find_wechat_pid
 from wechat_mcp.privacy import redact_sensitive
 from wechat_mcp.private_files import (
     _make_private_directory,
@@ -348,6 +348,78 @@ def _clear_immutable_flags(root: Path) -> None:
             _clear_path(dp / fname)
 
 
+def _is_valid_adhoc_signed_bundle(app_path: Path) -> bool:
+    """Verify that *app_path* is validly ad-hoc signed without Tencent TeamID or Hardened Runtime."""
+    try:
+        verify_res = subprocess.run(
+            ["codesign", "-v", str(app_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if verify_res.returncode != 0:
+            return False
+        dv_res = subprocess.run(
+            ["codesign", "-dv", str(app_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return False
+    if dv_res.returncode != 0:
+        return False
+    dv_out = ((dv_res.stdout or "") + "\n" + (dv_res.stderr or "")).lower()
+    if "signature=adhoc" not in dv_out:
+        return False
+    if "(runtime)" in dv_out or "flags=0x10000(runtime)" in dv_out:
+        return False
+    if "teamidentifier=5a4re8sf68" in dv_out:
+        return False
+    return True
+
+
+def inspect_shadow_bootstrap_risks(source_app: Path = _DEFAULT_SOURCE_APP) -> List[str]:
+    """Return read-only preflight warnings before launching a shadow WeChat capture."""
+    warnings: List[str] = []
+    source = Path(source_app).expanduser()
+    uf_immutable = getattr(stat, "UF_IMMUTABLE", 0x2)
+
+    is_pinned = False
+    for probe in (source, source / "Contents" / "MacOS" / "WeChat"):
+        try:
+            st = os.lstat(probe)
+            if getattr(st, "st_flags", 0) & uf_immutable:
+                is_pinned = True
+                break
+        except OSError:
+            continue
+
+    short_ver = ""
+    try:
+        short_ver, _, _ = _validate_wechat_bundle(source)
+    except Exception:
+        pass
+
+    if is_pinned:
+        ver_note = f" (version {short_ver})" if short_ver else ""
+        warnings.append(
+            f"Source WeChat.app{ver_note} has the immutable flag (`uchg`) set. "
+            "The shadow copy clears `uchg` without modifying /Applications/WeChat.app, "
+            "but pinned older builds (such as 4.1.x) may be blocked by Tencent's App Store update gate during a fresh shadow QR login."
+        )
+
+    live_pid = find_wechat_pid()
+    if live_pid is not None:
+        warnings.append(
+            f"Desktop WeChat is currently running (pid {live_pid}). "
+            "Logging into a shadow copy on the same account may sign out the active desktop session; "
+            "consider `--import`, `--discover-external`, saved passphrase, or `--method vm` (with SIP off) first."
+        )
+
+    return warnings
+
+
 def _apfs_clone_path(src: Path, dst: Path) -> None:
     """Clone *src* to *dst* via APFS `cp -cR`, falling back to standard copy if unsupported."""
     try:
@@ -507,15 +579,8 @@ class ShadowWeChatBootstrap:
         if not force_rebuild and dest.is_dir() and not dest.is_symlink() and src_ver is not None:
             try:
                 dst_short, dst_build, _ = _validate_wechat_bundle(dest)
-                if (dst_short, dst_build) == src_ver:
-                    verify_res = subprocess.run(
-                        ["codesign", "-v", str(dest)],
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                    )
-                    if verify_res.returncode == 0:
-                        return dest
+                if (dst_short, dst_build) == src_ver and _is_valid_adhoc_signed_bundle(dest):
+                    return dest
             except (ValueError, OSError):
                 pass
 
@@ -770,6 +835,7 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
 capture_state = {{"passphrase_hex": None, "keys": {{}}}}
 seen_keys = set()
 seen_pairs = set()
+seen_sql_passphrases = set()
 complete = False
 output_path = Path({json.dumps(str(staged_capture))})
 
@@ -822,6 +888,50 @@ def _read_key_from_ptr(frame, key_ptr, key_len):
     except Exception:
         return False
 
+def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
+    pair = (pw_bytes, salt_bytes)
+    if pair in seen_pairs:
+        return False
+
+    def _remember_pair(item):
+        if len(seen_pairs) < 4096:
+            seen_pairs.add(item)
+
+    rels = salt_to_rels.get(salt_bytes, [])
+    if not rels:
+        for rel, p1 in db_pages.items():
+            mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
+            if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
+                _remember_pair(pair)
+                return _record_key_bytes(pw_bytes)
+        _remember_pair(pair)
+        if db_pages:
+            first_rel = next(iter(db_pages))
+            first_p1 = db_pages[first_rel]
+            first_salt = first_p1[:SALT_SZ]
+            probe_pair = (pw_bytes, first_salt)
+            if probe_pair not in seen_pairs:
+                derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, first_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
+                if verify_page1(first_p1, derived):
+                    capture_state["passphrase_hex"] = pw_bytes.hex()
+                    capture_state["keys"][first_rel] = derived.hex()
+                    _persist_capture()
+                    globals()["complete"] = True
+                    return True
+                _remember_pair(probe_pair)
+        return False
+
+    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
+    for rel in rels:
+        if verify_page1(db_pages[rel], derived):
+            capture_state["passphrase_hex"] = pw_bytes.hex()
+            capture_state["keys"][rel] = derived.hex()
+            _persist_capture()
+            globals()["complete"] = True
+            return True
+    _remember_pair(pair)
+    return False
+
 def bp_pbkdf_callback(frame, bp_loc, dict_):
     try:
         regs_pair = None
@@ -851,50 +961,128 @@ def bp_pbkdf_callback(frame, bp_loc, dict_):
         ):
             return False
 
-        pw_bytes = bytes(raw_pw)
-        salt_bytes = bytes(raw_salt)
-        pair = (pw_bytes, salt_bytes)
-        if pair in seen_pairs:
-            return False
-
-        def _remember_pair(item):
-            if len(seen_pairs) < 4096:
-                seen_pairs.add(item)
-
-        rels = salt_to_rels.get(salt_bytes, [])
-        if not rels:
-            for rel, p1 in db_pages.items():
-                mac_salt = bytes(b ^ 0x3A for b in p1[:SALT_SZ])
-                if salt_bytes == mac_salt and verify_page1(p1, pw_bytes):
-                    _remember_pair(pair)
-                    return _record_key_bytes(pw_bytes)
-            _remember_pair(pair)
-            if db_pages:
-                first_rel = next(iter(db_pages))
-                first_p1 = db_pages[first_rel]
-                first_salt = first_p1[:SALT_SZ]
-                probe_pair = (pw_bytes, first_salt)
-                if probe_pair not in seen_pairs:
-                    derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, first_salt, PBKDF2_ROUNDS, dklen=KEY_SZ)
-                    if verify_page1(first_p1, derived):
-                        capture_state["passphrase_hex"] = pw_bytes.hex()
-                        capture_state["keys"][first_rel] = derived.hex()
-                        _persist_capture()
-                        globals()["complete"] = True
-                        return True
-                    _remember_pair(probe_pair)
-            return False
-
-        derived = hashlib.pbkdf2_hmac("sha512", pw_bytes, salt_bytes, PBKDF2_ROUNDS, dklen=KEY_SZ)
-        for rel in rels:
-            if verify_page1(db_pages[rel], derived):
-                capture_state["passphrase_hex"] = pw_bytes.hex()
-                capture_state["keys"][rel] = derived.hex()
-                _persist_capture()
-                globals()["complete"] = True
-                return True
-        _remember_pair(pair)
+        return _handle_pbkdf_bytes(bytes(raw_pw), bytes(raw_salt))
+    except Exception:
         return False
+
+def bp_openssl_pbkdf_callback(frame, bp_loc, dict_):
+    try:
+        regs_pair = None
+        for names in (("x0", "x1", "x2", "x3"), ("rdi", "rsi", "rdx", "rcx")):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                regs_pair = [r.GetValueAsUnsigned() for r in regs]
+                break
+        if regs_pair is None:
+            return False
+        pw_ptr = regs_pair[0]
+        pw_len = regs_pair[1] & 0xFFFFFFFF
+        salt_ptr = regs_pair[2]
+        salt_len = regs_pair[3] & 0xFFFFFFFF
+        if not pw_ptr or pw_len not in (KEY_SZ, KEY_SZ * 2) or not salt_ptr or salt_len != SALT_SZ:
+            return False
+
+        process = frame.GetThread().GetProcess()
+        err_pw = lldb.SBError()
+        raw_pw = process.ReadMemory(pw_ptr, pw_len, err_pw)
+        err_salt = lldb.SBError()
+        raw_salt = process.ReadMemory(salt_ptr, SALT_SZ, err_salt)
+        if (
+            not err_pw.Success()
+            or not err_salt.Success()
+            or not isinstance(raw_pw, (bytes, bytearray))
+            or not isinstance(raw_salt, (bytes, bytearray))
+            or len(raw_pw) != pw_len
+            or len(raw_salt) != SALT_SZ
+        ):
+            return False
+
+        pw_bytes = bytes(raw_pw)
+        if pw_len == KEY_SZ * 2:
+            try:
+                pw_bytes = bytes.fromhex(pw_bytes.decode("ascii"))
+            except Exception:
+                return False
+        return _handle_pbkdf_bytes(pw_bytes, bytes(raw_salt))
+    except Exception:
+        return False
+
+def bp_evp_cipher_callback(frame, bp_loc, dict_):
+    try:
+        key_ptr = None
+        for rname in ("x3", "rcx"):
+            reg = frame.FindRegister(rname)
+            if reg and reg.IsValid():
+                key_ptr = reg.GetValueAsUnsigned()
+                break
+        if not key_ptr:
+            return False
+        return _read_key_from_ptr(frame, key_ptr, KEY_SZ)
+    except Exception:
+        return False
+
+def _handle_sqlite3_key_frame(frame, v2):
+    regs = None
+    pairs = (("x2", "x3"), ("rdx", "rcx")) if v2 else (("x1", "x2"), ("rsi", "rdx"))
+    for p_name, l_name in pairs:
+        rp = frame.FindRegister(p_name)
+        rl = frame.FindRegister(l_name)
+        if rp and rp.IsValid() and rl and rl.IsValid():
+            regs = (rp.GetValueAsUnsigned(), rl.GetValueAsUnsigned() & 0xFFFFFFFF)
+            break
+    if regs is None:
+        return False
+    key_ptr, key_len = regs
+    if not key_ptr or key_len not in (KEY_SZ, KEY_SZ * 2, 99):
+        return False
+    process = frame.GetThread().GetProcess()
+    err = lldb.SBError()
+    raw = process.ReadMemory(key_ptr, key_len, err)
+    if not err.Success() or not isinstance(raw, (bytes, bytearray)) or len(raw) != key_len:
+        return False
+    raw_b = bytes(raw)
+    if key_len == 99:
+        if not (raw_b.startswith(b"x'") and raw_b.endswith(b"'")):
+            return False
+        try:
+            cand = bytes.fromhex(raw_b[2:66].decode("ascii"))
+        except Exception:
+            return False
+        return _record_key_bytes(cand)
+    if key_len == KEY_SZ * 2:
+        try:
+            cand = bytes.fromhex(raw_b.decode("ascii"))
+        except Exception:
+            return False
+    else:
+        cand = raw_b
+    if _record_key_bytes(cand):
+        return True
+    if cand in seen_sql_passphrases:
+        return complete
+    if len(seen_sql_passphrases) < 1024:
+        seen_sql_passphrases.add(cand)
+    if db_pages:
+        first_rel = next(iter(db_pages))
+        first_p1 = db_pages[first_rel]
+        derived = hashlib.pbkdf2_hmac("sha512", cand, first_p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
+        if verify_page1(first_p1, derived):
+            capture_state["passphrase_hex"] = cand.hex()
+            capture_state["keys"][first_rel] = derived.hex()
+            _persist_capture()
+            globals()["complete"] = True
+            return True
+    return False
+
+def bp_sqlite3_key_callback(frame, bp_loc, dict_):
+    try:
+        return _handle_sqlite3_key_frame(frame, False)
+    except Exception:
+        return False
+
+def bp_sqlite3_key_v2_callback(frame, bp_loc, dict_):
+    try:
+        return _handle_sqlite3_key_frame(frame, True)
     except Exception:
         return False
 
@@ -989,6 +1177,22 @@ def run_until(timeout_s, kill_on_exit=False):
                 "breakpoint set -n CCCryptorCreateWithMode",
                 "-o",
                 f"breakpoint command add -F {script_mod}.bp_mode_callback",
+                "-o",
+                "breakpoint set -n PKCS5_PBKDF2_HMAC",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_openssl_pbkdf_callback",
+                "-o",
+                "breakpoint set -n EVP_CipherInit_ex",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_evp_cipher_callback",
+                "-o",
+                "breakpoint set -n sqlite3_key",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_sqlite3_key_callback",
+                "-o",
+                "breakpoint set -n sqlite3_key_v2",
+                "-o",
+                f"breakpoint command add -F {script_mod}.bp_sqlite3_key_v2_callback",
             ]
             if pid is not None:
                 lldb_cmd = [
