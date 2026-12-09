@@ -27,7 +27,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import sns_crypto
 from ..private_files import private_output
@@ -102,7 +102,13 @@ def _validate_http_url(url: str) -> str:
 def _read_regular_bounded(path: Path, max_bytes: int) -> bytes:
     if path.is_symlink():
         raise OSError("Symlink not permitted for Moments media cache")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0),
+    )
     try:
         fh = os.fdopen(fd, "rb")
     except BaseException:
@@ -339,7 +345,13 @@ class MomentsReader:
                     try:
                         if not path.resolve().is_relative_to(root_resolved):
                             continue
-                        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                        fd = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0),
+    )
                         try:
                             fh = os.fdopen(fd, "rb")
                         except BaseException:
@@ -379,13 +391,24 @@ class MomentsReader:
                         continue
         return items
 
-    def export_cache(self, output_dir: Path | str, limit: int = 20) -> Dict[str, Any]:
+    def export_cache(
+        self,
+        output_dir: Path | str,
+        limit: int = 20,
+        *,
+        item_filter: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    ) -> Dict[str, Any]:
         out_raw = Path(output_dir)
         if out_raw.is_symlink():
             raise ValueError("Symlink output directory not permitted")
         out = out_raw.resolve()
+        eff_limit = max(1, int(limit))
         exported: List[Dict[str, Any]] = []
-        for item in self.cache_media()[: max(1, int(limit))]:
+        for item in self.cache_media():
+            if len(exported) >= eff_limit:
+                break
+            if item_filter is not None and not item_filter(item):
+                continue
             source = Path(item["path"])
             if source.is_symlink() or not source.is_file():
                 continue

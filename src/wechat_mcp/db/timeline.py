@@ -124,7 +124,7 @@ def load_contact_tags(contact_db: Optional[Path]) -> Dict[str, List[str]]:
     tags_by_user: Dict[str, List[str]] = {}
     try:
         with contextlib.closing(
-            sqlite3.connect(f"file:{contact_db.resolve().as_posix()}?mode=ro", uri=True)
+            sqlite3.connect(f"{contact_db.resolve().as_uri()}?mode=ro", uri=True)
         ) as db:
             db.row_factory = sqlite3.Row
             cols = {r[1] for r in db.execute("PRAGMA table_info(contact);").fetchall()}
@@ -237,11 +237,16 @@ class TimelineReader:
                 uname = reverse_table_map[uname]
             _append_session(uname, chat)
 
-        # Include any Msg_<hash> tables present in shards that were absent from session.db
+        # Include any Msg_<hash> tables present in shards (attached + overflow) that were absent from session.db
         shards = getattr(self.reader, "shards", None)
         if shards is not None:
             try:
-                for tname in shards.list_chat_tables():
+                chat_tables = (
+                    shards.list_all_chat_tables()
+                    if hasattr(shards, "list_all_chat_tables")
+                    else shards.list_chat_tables()
+                )
+                for tname in chat_tables:
                     resolved = reverse_table_map.get(tname, tname)
                     if resolved not in seen_usernames:
                         _append_session(resolved)
@@ -273,10 +278,14 @@ class TimelineReader:
         session: str,
         session_display_name: str,
         is_group: bool,
+        forced_shard: Optional[str] = None,
     ) -> Dict[str, Any]:
         keys = set(row.keys())
-        raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
-        shard_tag = str(raw_shard or "main")
+        if forced_shard is not None:
+            shard_tag = forced_shard
+        else:
+            raw_shard = row["_shard"] if ("_shard" in keys and row["_shard"]) else None
+            shard_tag = str(raw_shard or "main")
         real_sender = row["real_sender_id"] or 0
         sender_wxid, sender_name = self.reader.sender.resolve(shard_tag, real_sender)
 
@@ -329,6 +338,7 @@ class TimelineReader:
         privacy_policy: Optional[PrivacyPolicy] = None,
         session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
         name_index: Optional[Mapping[str, List[Mapping[str, Any]]]] = None,
+        fixed_shard: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], bool]:
         """Fetch bounded slice of matching rows for one session using 4-part keyset seek."""
         if not _MSG_TABLE_NAME_RE.fullmatch(tname):
@@ -351,11 +361,18 @@ class TimelineReader:
                     base_params.append(c_ts)
                 elif session == c_sess:
                     if c_shard:
-                        base_clauses.append(
-                            "(create_time < ? OR (create_time = ? AND local_id < ?) "
-                            "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') < ?))"
-                        )
-                        base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
+                        if fixed_shard is not None:
+                            op_id = "<=" if fixed_shard < c_shard else "<"
+                            base_clauses.append(
+                                f"(create_time < ? OR (create_time = ? AND local_id {op_id} ?))"
+                            )
+                            base_params.extend([c_ts, c_ts, c_lid])
+                        else:
+                            base_clauses.append(
+                                "(create_time < ? OR (create_time = ? AND local_id < ?) "
+                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') < ?))"
+                            )
+                            base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
                     else:
                         base_clauses.append("(create_time < ? OR (create_time = ? AND local_id < ?))")
                         base_params.extend([c_ts, c_ts, c_lid])
@@ -368,11 +385,18 @@ class TimelineReader:
                     base_params.append(c_ts)
                 elif session == c_sess:
                     if c_shard:
-                        base_clauses.append(
-                            "(create_time > ? OR (create_time = ? AND local_id > ?) "
-                            "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') > ?))"
-                        )
-                        base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
+                        if fixed_shard is not None:
+                            op_id = ">=" if fixed_shard > c_shard else ">"
+                            base_clauses.append(
+                                f"(create_time > ? OR (create_time = ? AND local_id {op_id} ?))"
+                            )
+                            base_params.extend([c_ts, c_ts, c_lid])
+                        else:
+                            base_clauses.append(
+                                "(create_time > ? OR (create_time = ? AND local_id > ?) "
+                                "OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') > ?))"
+                            )
+                            base_params.extend([c_ts, c_ts, c_lid, c_ts, c_lid, c_shard])
                     else:
                         base_clauses.append("(create_time > ? OR (create_time = ? AND local_id > ?))")
                         base_params.extend([c_ts, c_ts, c_lid])
@@ -381,29 +405,42 @@ class TimelineReader:
                     base_params.append(c_ts)
 
         dir_sql = "DESC" if order == "desc" else "ASC"
-        order_sql = (
-            f"ORDER BY create_time {dir_sql}, local_id {dir_sql}, COALESCE(_shard, 'main') {dir_sql}"
-        )
-        cols_sql = (
-            "local_id, server_id, local_type, sort_seq, real_sender_id, "
-            "create_time, status, source, message_content, compress_content, "
-            "WCDB_CT_message_content, _shard"
-        )
+        from_table = f'"{tname}"' if fixed_shard is not None else f'"v_{tname}"'
+        if fixed_shard is not None:
+            order_sql = f"ORDER BY create_time {dir_sql}, local_id {dir_sql}"
+            cols_sql = (
+                "local_id, server_id, local_type, sort_seq, real_sender_id, "
+                "create_time, status, source, message_content, compress_content, "
+                "WCDB_CT_message_content"
+            )
+            fallback_cols = (
+                "local_id, server_id, local_type, sort_seq, real_sender_id, "
+                "create_time, status, source, message_content, compress_content"
+            )
+        else:
+            order_sql = (
+                f"ORDER BY create_time {dir_sql}, local_id {dir_sql}, COALESCE(_shard, 'main') {dir_sql}"
+            )
+            cols_sql = (
+                "local_id, server_id, local_type, sort_seq, real_sender_id, "
+                "create_time, status, source, message_content, compress_content, "
+                "WCDB_CT_message_content, _shard"
+            )
+            fallback_cols = (
+                "local_id, server_id, local_type, sort_seq, real_sender_id, "
+                "create_time, status, source, message_content, compress_content, _shard"
+            )
 
         def _run_select(where_clauses: List[str], params: List[Any], row_limit: int) -> List[sqlite3.Row]:
             where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
-            sql = f'SELECT {cols_sql} FROM "v_{tname}" {where_sql} {order_sql} LIMIT ?;'
+            sql = f"SELECT {cols_sql} FROM {from_table} {where_sql} {order_sql} LIMIT ?;"
             try:
                 return conn.execute(sql, (*params, row_limit)).fetchall()
             except sqlite3.OperationalError as exc:
                 if "WCDB_CT_message_content" not in str(exc):
                     raise
-                fallback_cols = (
-                    "local_id, server_id, local_type, sort_seq, real_sender_id, "
-                    "create_time, status, source, message_content, compress_content, _shard"
-                )
                 fallback_sql = (
-                    f'SELECT {fallback_cols} FROM "v_{tname}" {where_sql} {order_sql} LIMIT ?;'
+                    f"SELECT {fallback_cols} FROM {from_table} {where_sql} {order_sql} LIMIT ?;"
                 )
                 return conn.execute(fallback_sql, (*params, row_limit)).fetchall()
 
@@ -415,6 +452,7 @@ class TimelineReader:
                     session=session,
                     session_display_name=session_display_name,
                     is_group=is_group,
+                    forced_shard=fixed_shard,
                 )
                 for r in rows
             ]
@@ -434,11 +472,17 @@ class TimelineReader:
             if inner_cursor is not None:
                 i_ts, i_lid, i_shard = inner_cursor
                 op = "<" if order == "desc" else ">"
-                clauses.append(
-                    f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?) "
-                    f"OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') {op} ?))"
-                )
-                params.extend([i_ts, i_ts, i_lid, i_ts, i_lid, i_shard])
+                if fixed_shard is not None:
+                    clauses.append(
+                        f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?))"
+                    )
+                    params.extend([i_ts, i_ts, i_lid])
+                else:
+                    clauses.append(
+                        f"(create_time {op} ? OR (create_time = ? AND local_id {op} ?) "
+                        f"OR (create_time = ? AND local_id = ? AND COALESCE(_shard, 'main') {op} ?))"
+                    )
+                    params.extend([i_ts, i_ts, i_lid, i_ts, i_lid, i_shard])
 
             rows = _run_select(clauses, params, min(batch_size, max_scan - scanned_rows))
             if not rows:
@@ -451,6 +495,7 @@ class TimelineReader:
                     session=session,
                     session_display_name=session_display_name,
                     is_group=is_group,
+                    forced_shard=fixed_shard,
                 )
                 if privacy_policy is not None:
                     filtered_msg = privacy_policy.filter_message(
@@ -481,10 +526,14 @@ class TimelineReader:
                     break
 
             last_row = rows[-1]
-            last_shard = str(
-                last_row["_shard"]
-                if ("_shard" in last_row.keys() and last_row["_shard"])
-                else "main"
+            last_shard = (
+                fixed_shard
+                if fixed_shard is not None
+                else str(
+                    last_row["_shard"]
+                    if ("_shard" in last_row.keys() and last_row["_shard"])
+                    else "main"
+                )
             )
             inner_cursor = (
                 int(last_row["create_time"] or 0),
@@ -646,7 +695,24 @@ class TimelineReader:
                             sessions_errored = sessions_included
 
                         if conn is not None:
-                            shards_queried = len(discovered_shards)
+                            overflow_tables = (
+                                shards.get_overflow_tables()
+                                if hasattr(shards, "get_overflow_tables")
+                                else {}
+                            )
+                            attached_count = (
+                                len(shards.attached_schemas())
+                                if hasattr(shards, "attached_schemas")
+                                else len(discovered_shards)
+                            )
+                            overflow_conns_count = (
+                                len(list(shards.iter_overflow_connections()))
+                                if hasattr(shards, "iter_overflow_connections")
+                                else 0
+                            )
+                            shards_queried = attached_count + overflow_conns_count
+                            if shards_queried < len(discovered_shards):
+                                had_error = True
                             sender = getattr(self.reader, "sender", None)
                             contact_cache = (
                                 dict(getattr(sender, "_contact_cache", {}) or {})
@@ -707,38 +773,98 @@ class TimelineReader:
                                     sessions_errored += 1
                                     had_error = True
                                     continue
-                                if not shards.table_exists(tname):
+                                exists_anywhere = (
+                                    shards.table_exists_anywhere(tname)
+                                    if hasattr(shards, "table_exists_anywhere")
+                                    else shards.table_exists(tname)
+                                )
+                                if not exists_anywhere:
                                     sessions_skipped += 1
                                     continue
-                                try:
-                                    slice_msgs, capped = self._fetch_session_slice(
-                                        conn,
-                                        tname=tname,
-                                        session=uname,
-                                        session_display_name=sess["display_name"],
-                                        is_group=sess["is_group"],
-                                        since=since_val,
-                                        until=until_val,
-                                        order=norm_order,
-                                        cursor_key=cursor_key,
-                                        need_count=need_count,
-                                        sender_norm=sender_norm,
-                                        contact_cache=contact_cache,
-                                        query_norm=query_norm,
-                                        redact_for_query=bool(redact),
-                                        redact_urls=bool(redact_urls),
-                                        privacy_policy=active_policy,
-                                        session_meta_map=session_meta_map,
-                                        name_index=name_index,
-                                    )
-                                except (sqlite3.Error, ValueError) as exc:
-                                    logger.debug("Timeline slice query failed for %s: %s", uname, exc)
+                                in_attached = shards.table_exists(tname)
+                                overflow_entries = overflow_tables.get(tname, ())
+                                session_msgs: List[Dict[str, Any]] = []
+                                session_capped = False
+                                session_failed = False
+
+                                if in_attached:
+                                    try:
+                                        slice_msgs, capped = self._fetch_session_slice(
+                                            conn,
+                                            tname=tname,
+                                            session=uname,
+                                            session_display_name=sess["display_name"],
+                                            is_group=sess["is_group"],
+                                            since=since_val,
+                                            until=until_val,
+                                            order=norm_order,
+                                            cursor_key=cursor_key,
+                                            need_count=need_count,
+                                            sender_norm=sender_norm,
+                                            contact_cache=contact_cache,
+                                            query_norm=query_norm,
+                                            redact_for_query=bool(redact),
+                                            redact_urls=bool(redact_urls),
+                                            privacy_policy=active_policy,
+                                            session_meta_map=session_meta_map,
+                                            name_index=name_index,
+                                        )
+                                        session_msgs.extend(slice_msgs)
+                                        if capped:
+                                            session_capped = True
+                                    except (sqlite3.Error, ValueError) as exc:
+                                        logger.debug(
+                                            "Timeline slice query failed for %s: %s", uname, exc
+                                        )
+                                        session_failed = True
+
+                                for ov_label, oconn in overflow_entries:
+                                    try:
+                                        ov_msgs, ov_capped = self._fetch_session_slice(
+                                            oconn,
+                                            tname=tname,
+                                            session=uname,
+                                            session_display_name=sess["display_name"],
+                                            is_group=sess["is_group"],
+                                            since=since_val,
+                                            until=until_val,
+                                            order=norm_order,
+                                            cursor_key=cursor_key,
+                                            need_count=need_count,
+                                            sender_norm=sender_norm,
+                                            contact_cache=contact_cache,
+                                            query_norm=query_norm,
+                                            redact_for_query=bool(redact),
+                                            redact_urls=bool(redact_urls),
+                                            privacy_policy=active_policy,
+                                            session_meta_map=session_meta_map,
+                                            name_index=name_index,
+                                            fixed_shard=ov_label,
+                                        )
+                                        session_msgs.extend(ov_msgs)
+                                        if ov_capped:
+                                            session_capped = True
+                                    except (sqlite3.Error, ValueError) as exc:
+                                        logger.debug(
+                                            "Timeline overflow slice query failed for %s (%s): %s",
+                                            uname,
+                                            ov_label,
+                                            exc,
+                                        )
+                                        session_failed = True
+
+                                if session_failed:
                                     sessions_errored += 1
                                     had_error = True
+                                    if session_msgs:
+                                        collected.extend(session_msgs)
+                                    if session_capped:
+                                        scan_capped = True
                                     continue
+
                                 sessions_scanned += 1
-                                collected.extend(slice_msgs)
-                                if capped:
+                                collected.extend(session_msgs)
+                                if session_capped:
                                     scan_capped = True
 
         collected.sort(

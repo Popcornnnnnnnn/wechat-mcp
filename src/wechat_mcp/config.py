@@ -147,7 +147,7 @@ class Config:
             "recall_archive_path": str(self.recall_archive_path) if self.recall_archive_path else None,
             "imported_archive_path": str(self.imported_archive_path) if self.imported_archive_path else None,
             "summary_base_url": self.summary_base_url,
-            "summary_api_key": self.summary_api_key,
+            "summary_api_key_configured": bool(self.summary_api_key),
             "summary_model": self.summary_model,
             "summary_default_tone": self.summary_default_tone,
             "summary_default_template": self.summary_default_template,

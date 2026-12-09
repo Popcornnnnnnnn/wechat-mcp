@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import inspect
 import json
 import logging
@@ -2622,12 +2623,126 @@ def create_mcp_server(
     ) -> dict:
         """Export recently cached Moments photos/videos directly from the local cache to disk."""
         def _impl() -> dict:
+            if refresh:
+                reader.refresh()
             output = (
                 config.media_export_dir / "moments"
                 if (config is not None and config.media_export_dir is not None)
                 else Path.home() / ".local/share/wechat-mcp/moments_export"
             )
-            return moments_reader.export_cache(output, limit=limit)
+            policy = _get_privacy_policy()
+            if policy.is_empty:
+                return moments_reader.export_cache(output, limit=limit)
+
+            meta_map = _build_session_meta_map()
+            all_posts: List[Mapping[str, Any]] = []
+            all_fn = getattr(moments_reader, "_all", None)
+            if callable(all_fn):
+                try:
+                    all_posts = [p for p in (all_fn() or []) if isinstance(p, Mapping)]
+                except Exception as exc:
+                    logger.debug("Moments _all lookup note during cache export: %s", exc)
+            else:
+                scan_offset = 0
+                for _ in range(25):
+                    try:
+                        page = moments_reader.posts(limit=200, offset=scan_offset)
+                    except TypeError:
+                        page = moments_reader.posts(limit=200) if scan_offset == 0 else {}
+                    batch = page.get("posts", []) if isinstance(page, Mapping) else []
+                    if not batch:
+                        break
+                    all_posts.extend(p for p in batch if isinstance(p, Mapping))
+                    if len(batch) < 200:
+                        break
+                    scan_offset += len(batch)
+
+            token_to_posts: Dict[str, List[Mapping[str, Any]]] = {}
+
+            def _add_token(tok: Any, post_obj: Mapping[str, Any]) -> None:
+                s = str(tok or "").strip()
+                if not s:
+                    return
+                token_to_posts.setdefault(s.lower(), []).append(post_obj)
+
+            for post in all_posts:
+                _add_token(post.get("id"), post)
+                if post.get("tid") is not None:
+                    _add_token(post.get("tid"), post)
+                for media_item in post.get("media") or ():
+                    if isinstance(media_item, Mapping):
+                        _add_token(media_item.get("id"), post)
+                        _add_token(media_item.get("md5"), post)
+
+            known_users_by_token: Dict[str, List[str]] = {}
+            candidate_users = set(meta_map.keys()) | {
+                str(p.get("user_name") or "").strip() for p in all_posts if p.get("user_name")
+            }
+            for uname in candidate_users:
+                if not uname:
+                    continue
+                known_users_by_token.setdefault(uname.lower(), []).append(uname)
+                uname_md5 = hashlib.md5(uname.encode("utf-8")).hexdigest().lower()
+                known_users_by_token.setdefault(uname_md5, []).append(uname)
+
+            skipped_excluded = 0
+            skipped_unattributable = 0
+
+            def _allow_cache_item(item: Mapping[str, Any]) -> bool:
+                nonlocal skipped_excluded, skipped_unattributable
+                raw_path = item.get("path")
+                if not raw_path:
+                    skipped_unattributable += 1
+                    return False
+                p = Path(str(raw_path))
+                keys = {k for k in (p.name.lower(), p.stem.lower()) if k}
+                matched_posts: List[Mapping[str, Any]] = []
+                for k in keys:
+                    matched_posts.extend(token_to_posts.get(k, ()))
+                if matched_posts:
+                    if any(
+                        _is_moment_author_excluded(policy, post, meta_map)
+                        for post in matched_posts
+                    ):
+                        skipped_excluded += 1
+                        return False
+                    return True
+
+                matched_users: List[str] = []
+                for k in keys:
+                    matched_users.extend(known_users_by_token.get(k, ()))
+                if matched_users:
+                    if any(
+                        _is_session_excluded(policy, uname, meta_map, is_group=False)
+                        for uname in matched_users
+                    ):
+                        skipped_excluded += 1
+                        return False
+                    return True
+
+                skipped_unattributable += 1
+                return False
+
+            try:
+                res = moments_reader.export_cache(
+                    output, limit=limit, item_filter=_allow_cache_item
+                )
+            except TypeError:
+                return {
+                    "schema": "wechat.core.v1",
+                    "exported": [],
+                    "count": 0,
+                    "privacy_filtered": True,
+                    "excluded_count": 0,
+                    "skipped_unattributable": 0,
+                }
+            if isinstance(res, Mapping):
+                out_res = dict(res)
+                out_res["privacy_filtered"] = True
+                out_res["excluded_count"] = skipped_excluded
+                out_res["skipped_unattributable"] = skipped_unattributable
+                return out_res
+            return res
         return safe(_impl)
 
     @server.tool()
