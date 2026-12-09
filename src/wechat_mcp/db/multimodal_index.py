@@ -34,6 +34,13 @@ import time
 from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from wechat_mcp.db.decompress import decompress_content
+from wechat_mcp.db.embeddings import (
+    LocalEmbeddingClient,
+    cosine_similarity_unit,
+    pack_vector,
+    rrf_fuse,
+    unpack_vector,
+)
 from wechat_mcp.db.media_crypto import (
     AudioDecoderUnavailableError,
     ImageKeyRequiredError,
@@ -604,6 +611,16 @@ class MultimodalIndex:
                     last_local_id INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS index_embeddings (
+                    doc_key TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    vector BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_index_embeddings_model
+                    ON index_embeddings(model, dim);
                 """
             )
             conn.commit()
@@ -684,6 +701,7 @@ class MultimodalIndex:
 
     def stats(self) -> Dict[str, Any]:
         """Return index counts without creating index_path if missing."""
+        empty_emb = {"total": 0, "models": []}
         if not self.exists():
             return {
                 "schema": "wechat.core.v1",
@@ -692,6 +710,7 @@ class MultimodalIndex:
                 "index_name": self.index_path.name,
                 "total": 0,
                 "by_kind": {},
+                "embeddings": empty_emb,
                 "last_indexed_at": None,
             }
         try:
@@ -710,6 +729,7 @@ class MultimodalIndex:
                         "index_name": self.index_path.name,
                         "total": 0,
                         "by_kind": {},
+                        "embeddings": empty_emb,
                         "last_indexed_at": None,
                     }
                 rows = conn.execute(
@@ -718,6 +738,23 @@ class MultimodalIndex:
                 by_kind = {str(r["source_kind"]): int(r["cnt"]) for r in rows}
                 last_row = conn.execute("SELECT MAX(indexed_at) FROM index_entries;").fetchone()
                 last_indexed = int(last_row[0]) if last_row and last_row[0] is not None else None
+                emb_models: List[Dict[str, Any]] = []
+                emb_total = 0
+                if "index_embeddings" in tables:
+                    emb_rows = conn.execute(
+                        "SELECT model, dim, COUNT(*) AS cnt FROM index_embeddings "
+                        "GROUP BY model, dim ORDER BY cnt DESC, model ASC;"
+                    ).fetchall()
+                    for er in emb_rows:
+                        cnt = int(er["cnt"])
+                        emb_total += cnt
+                        emb_models.append(
+                            {
+                                "model": str(er["model"]),
+                                "dim": int(er["dim"]),
+                                "count": cnt,
+                            }
+                        )
                 return {
                     "schema": "wechat.core.v1",
                     "available": True,
@@ -725,6 +762,7 @@ class MultimodalIndex:
                     "index_name": self.index_path.name,
                     "total": sum(by_kind.values()),
                     "by_kind": by_kind,
+                    "embeddings": {"total": emb_total, "models": emb_models},
                     "last_indexed_at": last_indexed,
                 }
         except sqlite3.Error as exc:
@@ -738,9 +776,29 @@ class MultimodalIndex:
                 "index_name": self.index_path.name,
                 "total": 0,
                 "by_kind": {},
+                "embeddings": empty_emb,
                 "last_indexed_at": None,
                 "error": redact_sensitive(str(exc)),
             }
+
+    @staticmethod
+    def _row_to_entry(r: sqlite3.Row) -> Dict[str, Any]:
+        try:
+            meta = json.loads(r["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        return {
+            "doc_key": r["doc_key"],
+            "source_kind": r["source_kind"],
+            "session": r["session"],
+            "source_id": r["source_id"],
+            "title": r["title"],
+            "text": r["text"],
+            "created_at": r["created_at"],
+            "indexed_at": r["indexed_at"],
+            "backend": r["backend"],
+            "metadata": meta,
+        }
 
     def search(
         self,
@@ -759,6 +817,7 @@ class MultimodalIndex:
             return {
                 "schema": "wechat.core.v1",
                 "available": self.exists(),
+                "mode": "lexical",
                 "query": query,
                 "results": [],
                 "total": 0,
@@ -839,6 +898,7 @@ class MultimodalIndex:
             return {
                 "schema": "wechat.core.v1",
                 "available": False,
+                "mode": "lexical",
                 "query": query,
                 "results": [],
                 "total": 0,
@@ -848,29 +908,11 @@ class MultimodalIndex:
                 "error": redact_sensitive(str(exc)),
             }
 
-        results = []
-        for r in rows:
-            try:
-                meta = json.loads(r["metadata_json"] or "{}")
-            except json.JSONDecodeError:
-                meta = {}
-            results.append(
-                {
-                    "doc_key": r["doc_key"],
-                    "source_kind": r["source_kind"],
-                    "session": r["session"],
-                    "source_id": r["source_id"],
-                    "title": r["title"],
-                    "text": r["text"],
-                    "created_at": r["created_at"],
-                    "indexed_at": r["indexed_at"],
-                    "backend": r["backend"],
-                    "metadata": meta,
-                }
-            )
+        results = [self._row_to_entry(r) for r in rows]
         return {
             "schema": "wechat.core.v1",
             "available": True,
+            "mode": "lexical",
             "query": query,
             "results": results,
             "total": int(total),
@@ -1586,4 +1628,431 @@ class MultimodalIndex:
             "tables": len(target_tables),
             "scanned": scanned,
             "indexed": indexed,
+        }
+
+    def index_embeddings(
+        self,
+        client: LocalEmbeddingClient,
+        *,
+        kind: Optional[str] = None,
+        session: Optional[str] = None,
+        batch_size: int = 32,
+        limit: int = 500,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Compute and persist L2-normalized float32 embeddings for indexed entries."""
+        if not self.exists():
+            return {
+                "status": "skipped",
+                "reason": "index_not_initialized",
+                "model": client.model,
+                "dim": 0,
+                "embedded": 0,
+                "skipped": 0,
+                "errors": 0,
+            }
+
+        from wechat_mcp.mcp.errors import redact_sensitive
+
+        self._ensure_schema()
+        eff_batch = max(1, min(int(batch_size), 128))
+        eff_limit = max(1, min(int(limit), 10000))
+
+        where: List[str] = []
+        params: List[Any] = []
+        if kind:
+            where.append("source_kind = ?")
+            params.append(kind.strip())
+        if session:
+            where.append("session = ?")
+            params.append(session.strip())
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+        pending: List[Tuple[str, str, str]] = []
+        skipped = 0
+        dim_seen = 0
+        embedded = 0
+        errors = 0
+        last_error: Optional[str] = None
+
+        with contextlib.closing(sqlite3.connect(self.index_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            existing = {
+                str(r["doc_key"]): (str(r["model"]), str(r["content_hash"]), int(r["dim"]))
+                for r in conn.execute(
+                    "SELECT doc_key, model, content_hash, dim FROM index_embeddings;"
+                ).fetchall()
+            }
+            rows = conn.execute(
+                f"""
+                SELECT doc_key, title, text
+                FROM index_entries
+                {where_sql}
+                ORDER BY created_at DESC, indexed_at DESC
+                LIMIT ?;
+                """,
+                (*params, eff_limit),
+            ).fetchall()
+
+            for row in rows:
+                doc_key = str(row["doc_key"])
+                body = f"{row['title'] or ''}\n{row['text'] or ''}".strip()[:4000]
+                if not body:
+                    skipped += 1
+                    continue
+                content_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                prev = existing.get(doc_key)
+                if not force and prev and prev[0] == client.model and prev[1] == content_hash:
+                    dim_seen = dim_seen or prev[2]
+                    skipped += 1
+                    continue
+                pending.append((doc_key, body, content_hash))
+
+            now_ts = int(time.time())
+            for start in range(0, len(pending), eff_batch):
+                chunk = pending[start : start + eff_batch]
+                try:
+                    vectors = client.embed_texts([item[1] for item in chunk])
+                    if len(vectors) != len(chunk):
+                        raise ValueError(
+                            f"Embedding batch mismatch: expected {len(chunk)}, got {len(vectors)}"
+                        )
+                    for (doc_key, _, content_hash), vec in zip(chunk, vectors):
+                        blob = pack_vector(vec)
+                        dim = len(blob) // 4
+                        dim_seen = dim_seen or dim
+                        conn.execute(
+                            """
+                            INSERT INTO index_embeddings(
+                                doc_key, model, dim, content_hash, vector, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(doc_key) DO UPDATE SET
+                                model=excluded.model,
+                                dim=excluded.dim,
+                                content_hash=excluded.content_hash,
+                                vector=excluded.vector,
+                                updated_at=excluded.updated_at;
+                            """,
+                            (doc_key, client.model, dim, content_hash, blob, now_ts),
+                        )
+                        embedded += 1
+                    conn.commit()
+                except Exception as exc:
+                    errors += len(chunk)
+                    last_error = redact_sensitive(str(exc))
+                    logger.debug("Embedding batch failed: %s", last_error)
+
+        status = "ok" if errors == 0 else ("partial" if embedded > 0 else "error")
+        out: Dict[str, Any] = {
+            "status": status,
+            "model": client.model,
+            "dim": dim_seen,
+            "embedded": embedded,
+            "skipped": skipped,
+            "errors": errors,
+        }
+        if last_error:
+            out["error"] = last_error
+        return out
+
+    def search_semantic(
+        self,
+        query: str,
+        client: LocalEmbeddingClient,
+        *,
+        kind: Optional[str] = None,
+        session: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+        min_score: float = 0.15,
+    ) -> Dict[str, Any]:
+        """Perform dense cosine-similarity search against stored float32 embeddings."""
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        raw_q = (query or "").strip()
+        if not raw_q or not self.exists():
+            return {
+                "schema": "wechat.core.v1",
+                "available": self.exists(),
+                "mode": "semantic",
+                "model": client.model,
+                "query": query,
+                "results": [],
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                **({"fallback_reason": "index_not_initialized"} if not self.exists() else {}),
+            }
+
+        from wechat_mcp.mcp.errors import redact_sensitive
+
+        where: List[str] = ["emb.model = ?"]
+        params: List[Any] = [client.model]
+        if kind:
+            where.append("e.source_kind = ?")
+            params.append(kind.strip())
+        if session:
+            where.append("e.session = ?")
+            params.append(session.strip())
+        where_sql = "WHERE " + " AND ".join(where)
+
+        try:
+            with contextlib.closing(self._connect_ro()) as conn:
+                tables = {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                if "index_embeddings" not in tables or "index_entries" not in tables:
+                    return {
+                        "schema": "wechat.core.v1",
+                        "available": False,
+                        "mode": "semantic",
+                        "model": client.model,
+                        "query": query,
+                        "results": [],
+                        "total": 0,
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": False,
+                        "fallback_reason": "no_embeddings_table",
+                    }
+                cnt_row = conn.execute(
+                    f"SELECT COUNT(*) FROM index_embeddings emb JOIN index_entries e ON e.doc_key = emb.doc_key {where_sql};",
+                    params,
+                ).fetchone()
+                if not cnt_row or int(cnt_row[0]) == 0:
+                    return {
+                        "schema": "wechat.core.v1",
+                        "available": False,
+                        "mode": "semantic",
+                        "model": client.model,
+                        "query": query,
+                        "results": [],
+                        "total": 0,
+                        "offset": offset,
+                        "limit": limit,
+                        "has_more": False,
+                        "fallback_reason": "no_embeddings_for_model",
+                    }
+                rows = conn.execute(
+                    f"""
+                    SELECT e.doc_key, e.source_kind, e.session, e.source_id, e.title,
+                           e.text, e.created_at, e.indexed_at, e.backend, e.metadata_json,
+                           emb.dim, emb.vector
+                    FROM index_embeddings emb
+                    JOIN index_entries e ON e.doc_key = emb.doc_key
+                    {where_sql};
+                    """,
+                    params,
+                ).fetchall()
+        except sqlite3.Error as exc:
+            err = redact_sensitive(str(exc))
+            return {
+                "schema": "wechat.core.v1",
+                "available": False,
+                "mode": "semantic",
+                "model": client.model,
+                "query": query,
+                "results": [],
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "error": err,
+                "fallback_reason": "sqlite_error",
+            }
+
+        try:
+            q_vecs = client.embed_texts([raw_q])
+            if not q_vecs or not q_vecs[0]:
+                raise ValueError("Empty query embedding returned")
+            q_norm = unpack_vector(pack_vector(q_vecs[0]))
+        except Exception as exc:
+            err = redact_sensitive(str(exc))
+            return {
+                "schema": "wechat.core.v1",
+                "available": False,
+                "mode": "semantic",
+                "model": client.model,
+                "query": query,
+                "results": [],
+                "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+                "error": err,
+                "fallback_reason": "embedding_request_failed",
+            }
+
+        q_dim = len(q_norm)
+        scored: List[Tuple[float, int, int, str, Dict[str, Any]]] = []
+        eff_min = float(min_score)
+        for row in rows:
+            if int(row["dim"]) != q_dim:
+                continue
+            try:
+                vec = unpack_vector(bytes(row["vector"]))
+            except ValueError:
+                continue
+            score = cosine_similarity_unit(q_norm, vec)
+            if score < eff_min:
+                continue
+            entry = self._row_to_entry(row)
+            entry["semantic_score"] = round(score, 4)
+            scored.append(
+                (
+                    score,
+                    int(row["created_at"] or 0),
+                    int(row["indexed_at"] or 0),
+                    str(row["doc_key"]),
+                    entry,
+                )
+            )
+
+        scored.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        total = len(scored)
+        paged = [item[4] for item in scored[offset : offset + limit]]
+        return {
+            "schema": "wechat.core.v1",
+            "available": True,
+            "mode": "semantic",
+            "model": client.model,
+            "query": query,
+            "results": paged,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(paged)) < total,
+        }
+
+    def search_hybrid(
+        self,
+        query: str,
+        *,
+        client: Optional[LocalEmbeddingClient] = None,
+        mode: str = "hybrid",
+        kind: Optional[str] = None,
+        session: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+        min_score: float = 0.15,
+    ) -> Dict[str, Any]:
+        """Search the multimodal index in lexical, semantic, or RRF hybrid mode."""
+        norm_mode = (mode or "hybrid").strip().lower()
+        if norm_mode == "lexical":
+            return self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+
+        if norm_mode == "semantic":
+            if client is None:
+                return {
+                    "schema": "wechat.core.v1",
+                    "available": False,
+                    "mode": "semantic",
+                    "requested_mode": "semantic",
+                    "query": query,
+                    "results": [],
+                    "total": 0,
+                    "offset": offset,
+                    "limit": limit,
+                    "has_more": False,
+                    "fallback_reason": "embedding_client_unconfigured",
+                }
+            res = self.search_semantic(
+                query,
+                client,
+                kind=kind,
+                session=session,
+                limit=limit,
+                offset=offset,
+                min_score=min_score,
+            )
+            res["requested_mode"] = "semantic"
+            return res
+
+        # Hybrid: fuse lexical + semantic via RRF, falling back gracefully to lexical
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        raw_q = (query or "").strip()
+        if not raw_q or not self.exists():
+            res = self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+            res["requested_mode"] = "hybrid"
+            return res
+
+        def _lexical_fallback(reason: str, err: Optional[str] = None) -> Dict[str, Any]:
+            fb = self.search(query, kind=kind, session=session, limit=limit, offset=offset)
+            fb["requested_mode"] = "hybrid"
+            fb["fallback_reason"] = reason
+            if err:
+                fb["semantic_error"] = err
+            return fb
+
+        if client is None:
+            return _lexical_fallback("embedding_client_unconfigured")
+
+        cand_limit = min(200, max(limit + offset, 50))
+        lex_res = self.search(query, kind=kind, session=session, limit=cand_limit, offset=0)
+        sem_res = self.search_semantic(
+            query,
+            client,
+            kind=kind,
+            session=session,
+            limit=cand_limit,
+            offset=0,
+            min_score=min_score,
+        )
+        if not sem_res.get("available"):
+            return _lexical_fallback(
+                str(sem_res.get("fallback_reason") or "semantic_unavailable"),
+                err=sem_res.get("error"),
+            )
+
+        lex_items = list(lex_res.get("results") or [])
+        sem_items = list(sem_res.get("results") or [])
+        by_key: Dict[str, Dict[str, Any]] = {}
+        lex_rank_map: Dict[str, int] = {}
+        sem_score_map: Dict[str, float] = {}
+        lex_ids: List[str] = []
+        sem_ids: List[str] = []
+
+        for rank, item in enumerate(lex_items, start=1):
+            dk = str(item["doc_key"])
+            lex_ids.append(dk)
+            lex_rank_map.setdefault(dk, rank)
+            by_key.setdefault(dk, dict(item))
+        for item in sem_items:
+            dk = str(item["doc_key"])
+            sem_ids.append(dk)
+            if "semantic_score" in item:
+                sem_score_map[dk] = float(item["semantic_score"])
+            by_key.setdefault(dk, dict(item))
+
+        fused = rrf_fuse(lex_ids, sem_ids)
+        combined: List[Dict[str, Any]] = []
+        for dk, score in fused:
+            entry = dict(by_key[dk])
+            entry["rrf_score"] = round(score, 6)
+            if dk in lex_rank_map:
+                entry["lexical_rank"] = lex_rank_map[dk]
+            if dk in sem_score_map:
+                entry["semantic_score"] = sem_score_map[dk]
+            combined.append(entry)
+
+        total = len(combined)
+        paged = combined[offset : offset + limit]
+        return {
+            "schema": "wechat.core.v1",
+            "available": True,
+            "mode": "hybrid",
+            "requested_mode": "hybrid",
+            "model": client.model,
+            "query": query,
+            "results": paged,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(paged)) < total,
         }

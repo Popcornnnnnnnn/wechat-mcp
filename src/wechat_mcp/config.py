@@ -91,6 +91,10 @@ class Config:
     # Multimodal indexing settings (local-first transcription & OCR)
     whisper_model_path: Optional[Path] = None
     transcribe_cmd: Optional[str] = None
+    embed_url: Optional[str] = None
+    embed_model: Optional[str] = None
+    embed_provider: str = "auto"
+    embed_timeout_seconds: float = 15.0
     # Optional external outbound send adapter settings
     send_api_url: Optional[str] = None
     send_api_token: Optional[str] = None
@@ -152,6 +156,10 @@ class Config:
             "image_aes_key_configured": bool(self.image_aes_key),
             "whisper_model_path": str(self.whisper_model_path) if self.whisper_model_path else None,
             "transcribe_cmd": self.transcribe_cmd,
+            "embed_url": self.embed_url,
+            "embed_model": self.embed_model,
+            "embed_provider": self.embed_provider,
+            "embed_timeout_seconds": self.embed_timeout_seconds,
             "send_api_url": self.send_api_url,
             "send_api_token_configured": bool(self.send_api_token),
             "send_allowed_targets": list(self.send_allowed_targets),
@@ -467,6 +475,63 @@ def _parse_privacy_list(raw: Any, *, field_name: str) -> List[str]:
             f"Invalid {field_name} configuration: expected list or comma-separated string"
         )
     return list(_parse_entries(raw))
+
+
+def _extract_embed_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse loopback-only local embedding settings from env + config JSON."""
+    from wechat_mcp.db.embeddings import (
+        VALID_EMBED_PROVIDERS,
+        validate_loopback_embed_url,
+    )
+
+    raw_url = os.environ.get("WECHAT_EMBED_URL")
+    if raw_url is None:
+        raw_url = json_cfg.get("embed_url")
+    embed_url: Optional[str] = None
+    if raw_url is not None and str(raw_url).strip():
+        try:
+            embed_url = validate_loopback_embed_url(str(raw_url))
+        except ValueError as exc:
+            raise WeChatConfigError(str(exc)) from exc
+
+    raw_model = os.environ.get("WECHAT_EMBED_MODEL")
+    if raw_model is None:
+        raw_model = json_cfg.get("embed_model")
+    embed_model = (
+        str(raw_model).strip()
+        if raw_model is not None and str(raw_model).strip()
+        else None
+    )
+
+    raw_provider = (
+        os.environ.get("WECHAT_EMBED_PROVIDER")
+        or json_cfg.get("embed_provider")
+        or "auto"
+    )
+    embed_provider = str(raw_provider).strip().lower() or "auto"
+    if embed_provider not in VALID_EMBED_PROVIDERS:
+        raise WeChatConfigError(
+            f"Invalid embed_provider {embed_provider!r}: expected one of {VALID_EMBED_PROVIDERS}"
+        )
+
+    raw_timeout = os.environ.get("WECHAT_EMBED_TIMEOUT_SECONDS")
+    if raw_timeout is None or raw_timeout == "":
+        raw_timeout = json_cfg.get("embed_timeout_seconds", 15.0)
+    try:
+        embed_timeout = float(raw_timeout)
+        if embed_timeout <= 0:
+            raise ValueError("must be positive")
+    except (TypeError, ValueError) as exc:
+        raise WeChatConfigError(
+            f"Invalid embed_timeout_seconds configuration: {raw_timeout!r}"
+        ) from exc
+
+    return {
+        "embed_url": embed_url,
+        "embed_model": embed_model,
+        "embed_provider": embed_provider,
+        "embed_timeout_seconds": embed_timeout,
+    }
 
 
 def _extract_privacy_and_live_settings(json_cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -982,6 +1047,7 @@ def load_config(
 
     send_settings = _extract_send_settings(json_cfg)
     privacy_live_settings = _extract_privacy_and_live_settings(json_cfg)
+    embed_settings = _extract_embed_settings(json_cfg)
     imported_archive_path = _extract_imported_archive_path(json_cfg)
 
     return Config(
@@ -1015,6 +1081,7 @@ def load_config(
         image_xor_key=image_xor_key,
         whisper_model_path=resolved_whisper_model,
         transcribe_cmd=resolved_transcribe_cmd,
+        **embed_settings,
         **send_settings,
         **privacy_live_settings,
     )
