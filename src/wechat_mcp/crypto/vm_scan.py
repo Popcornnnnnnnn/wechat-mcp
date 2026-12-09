@@ -451,7 +451,13 @@ def _read_page1_no_follow(abs_p: Path) -> Optional[bytes]:
     if abs_p.is_symlink():
         return None
     try:
-        fd = os.open(abs_p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(
+            abs_p,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
     except OSError:
         return None
     try:

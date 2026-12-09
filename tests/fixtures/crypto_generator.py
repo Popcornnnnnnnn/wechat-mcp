@@ -22,12 +22,12 @@ Zero external sqlcipher CLI or broken dynamic library dependencies.
 """
 from __future__ import annotations
 
-import ctypes
-import ctypes.util
+import contextlib
 import hashlib
 import hmac
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import tempfile
 from typing import Optional, Union
@@ -76,35 +76,42 @@ def create_sqlite_db_with_reserve(
     page_size: int = 4096,
 ) -> None:
     """
-    Create a standard SQLite database with explicit reserve bytes per page using ctypes.
-    Uses sqlite3_file_control with SQLITE_FCNTL_RESERVE_BYTES (opcode 38) and VACUUM;.
+    Create a standard SQLite database with explicit reserve bytes per page in pure Python.
+    Writes a valid 1-page SQLite 3 header with reserve_bytes and executes sql_script via stdlib sqlite3.
     """
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    lib_name = ctypes.util.find_library("sqlite3") or "libsqlite3.dylib"
-    lib = ctypes.CDLL(lib_name)
-    db_ptr = ctypes.c_void_p()
+    usable_size = page_size - reserve_bytes
+    header = bytearray(page_size)
+    header[0:16] = SQLITE_HDR
+    header[16:18] = (1 if page_size == 65536 else page_size).to_bytes(2, "big")
+    header[18] = 1
+    header[19] = 1
+    header[20] = reserve_bytes
+    header[21] = 64
+    header[22] = 32
+    header[23] = 32
+    header[24:28] = (1).to_bytes(4, "big")
+    header[28:32] = (1).to_bytes(4, "big")
+    header[44:48] = (4).to_bytes(4, "big")
+    header[56:60] = (1).to_bytes(4, "big")
+    header[92:96] = (1).to_bytes(4, "big")
 
-    rc = lib.sqlite3_open(str(db_path).encode("utf-8"), ctypes.byref(db_ptr))
-    if rc != 0:
-        raise RuntimeError(f"sqlite3_open failed with error code: {rc}")
+    # Page 1 B-tree leaf table header (offset 100)
+    header[100] = 0x0D
+    header[101:103] = (0).to_bytes(2, "big")
+    header[103:105] = (0).to_bytes(2, "big")
+    header[105:107] = usable_size.to_bytes(2, "big")
+    header[107] = 0
 
-    try:
-        # SQLITE_FCNTL_RESERVE_BYTES = 38
-        n_bytes = ctypes.c_int(reserve_bytes)
-        res = lib.sqlite3_file_control(db_ptr, b"main", 38, ctypes.byref(n_bytes))
-        if res != 0:
-            raise RuntimeError(f"sqlite3_file_control(RESERVE_BYTES) failed: {res}")
+    with open(db_path, "wb") as f:
+        f.write(header)
 
-        lib.sqlite3_exec(
-            db_ptr, f"PRAGMA page_size = {page_size};".encode("utf-8"), None, None, None
-        )
-        lib.sqlite3_exec(db_ptr, b"VACUUM;", None, None, None)
-        if sql_script:
-            lib.sqlite3_exec(db_ptr, sql_script.encode("utf-8"), None, None, None)
-    finally:
-        lib.sqlite3_close(db_ptr)
+    if sql_script:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            conn.executescript(sql_script)
+            conn.commit()
 
 
 def encrypt_sqlite_db(

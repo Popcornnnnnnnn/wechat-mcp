@@ -114,7 +114,13 @@ def _safe_subpath(allowed_root: Path, *parts: str) -> Optional[Path]:
 def _read_file_safe(path: Path, max_bytes: int) -> bytes:
     if path.is_symlink():
         raise MediaDecodeError("Symlinked media file is not permitted")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0),
+    )
     try:
         fh = os.fdopen(fd, "rb")
     except BaseException:
@@ -135,7 +141,13 @@ def _read_file_safe(path: Path, max_bytes: int) -> bytes:
 def _peek_dat_header(path: Path) -> Tuple[int, str]:
     if path.is_symlink():
         raise OSError("Symlink not permitted")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(
+        path,
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0),
+    )
     try:
         fh = os.fdopen(fd, "rb")
     except BaseException:

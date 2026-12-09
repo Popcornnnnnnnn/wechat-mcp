@@ -205,7 +205,13 @@ def collect_v2_dat_samples(
             if fp.is_symlink():
                 continue
             try:
-                fd = os.open(fp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                fd = os.open(
+                    fp,
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_NONBLOCK", 0)
+                    | getattr(os, "O_BINARY", 0),
+                )
             except OSError:
                 continue
             try:
@@ -276,7 +282,13 @@ def _discover_crashinfo_uins(
         if ctx.is_symlink():
             continue
         try:
-            fd = os.open(ctx, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(
+                ctx,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0),
+            )
         except OSError:
             continue
         try:

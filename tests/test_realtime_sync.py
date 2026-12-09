@@ -16,7 +16,9 @@
 """Tests for continuous kqueue sync, pre-query auto-freshness, and stale handle invalidation."""
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 import os
 from pathlib import Path
 import sqlite3
@@ -64,7 +66,7 @@ def _seed_decrypted_snapshot(
     (root / "session").mkdir(exist_ok=True)
     (root / "message").mkdir(exist_ok=True)
 
-    with sqlite3.connect(root / "contact" / "contact.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "contact" / "contact.db")) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS contact("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE, nick_name TEXT, remark TEXT, alias TEXT);"
@@ -78,9 +80,10 @@ def _seed_decrypted_snapshot(
             "INSERT OR REPLACE INTO contact(username, nick_name, remark, alias) VALUES(?, 'RT Group', '', '');",
             (session,),
         )
+        db.commit()
 
     last_ts = max(ts for _, ts, _ in messages)
-    with sqlite3.connect(root / "session" / "session.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "session" / "session.db")) as db:
         db.execute(
             "CREATE TABLE IF NOT EXISTS SessionTable("
             "username TEXT PRIMARY KEY, unread_count INT, summary TEXT, last_timestamp INT);"
@@ -89,9 +92,10 @@ def _seed_decrypted_snapshot(
             "INSERT OR REPLACE INTO SessionTable VALUES(?, 1, ?, ?);",
             (session, messages[-1][2], last_ts),
         )
+        db.commit()
 
     tname = md5_table(session)
-    with sqlite3.connect(root / "message" / "message_0.db") as db:
+    with contextlib.closing(sqlite3.connect(root / "message" / "message_0.db")) as db:
         db.execute("CREATE TABLE IF NOT EXISTS Name2Id(row_id INT, user_name TEXT);")
         db.execute("INSERT OR IGNORE INTO Name2Id VALUES(1, 'wxid_rt_alice');")
         db.execute("CREATE TABLE IF NOT EXISTS TimeStamp(timestamp INT);")
@@ -120,8 +124,10 @@ def _seed_decrypted_snapshot(
                 f'INSERT INTO "{tname}" VALUES(NULL, ?, 1, ?, 1, ?, 2, "", ?, NULL, 0, 0);',
                 (sid, ts, ts, body),
             )
+        db.commit()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="kqueue EVFILT_VNODE watcher is macOS/BSD-only")
 def test_vnode_watch_wechat4_subdirectories_and_flat_compat(tmp_path: Path):
     db_storage = tmp_path / "db_storage"
     for sub in ("message", "session", "contact"):
@@ -223,6 +229,10 @@ def test_catalog_classifies_core_vs_auxiliary_and_full_sync_keeps_all(tmp_path: 
     assert (dec_dir / "message" / "message_resource.db").is_file()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX atomic os.replace over an open SQLite reader FD; Windows generation-swap lands in PR 2",
+)
 def test_reader_shard_manager_and_sender_auto_invalidate_on_replace(tmp_path: Path):
     live_dir = tmp_path / "decrypted"
     stage_dir = tmp_path / "stage"
@@ -711,7 +721,8 @@ def test_is_stale_ns_and_float_fallback_and_status_file_hardening(tmp_path: Path
 
     real_status = tmp_path / "sub" / "sync.status"
     write_sync_status_file(real_status, SyncSummary(total=2, synced=1, up_to_date=1), cli_exit=0)
-    assert (real_status.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (real_status.stat().st_mode & 0o777) == 0o600
     payload = real_status.read_text(encoding="utf-8")
     assert str(tmp_path) not in payload
     assert "wxid_" not in payload

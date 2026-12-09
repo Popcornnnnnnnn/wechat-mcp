@@ -122,7 +122,7 @@ def _open_zip_nofollow(zip_path: Path) -> BinaryIO:
     if not stat.S_ISREG(st.st_mode):
         raise ZipImportError(f"Refusing non-regular ZIP path: {zip_path.name}")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(zip_path, flags)
     except OSError as exc:
@@ -311,7 +311,8 @@ def _ensure_private_dir_tree(target_dir: Path, root_dir: Path) -> None:
         st = os.lstat(cur)
         if stat.S_ISLNK(st.st_mode):
             raise ZipImportError(f"Refusing symlink media directory: {cur.name}")
-        if st.st_uid == os.geteuid():
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and st.st_uid == geteuid():
             os.chmod(cur, 0o700)
 
 
@@ -790,7 +791,7 @@ class ImportedArchiveReader:
         ):
             raise ZipImportError(f"Refusing symlink archive path: {self.db_path.name}")
         conn = sqlite3.connect(
-            f"file:{self.db_path.resolve().as_posix()}?mode=ro",
+            f"{self.db_path.resolve().as_uri()}?mode=ro",
             uri=True,
         )
         conn.row_factory = sqlite3.Row

@@ -246,8 +246,8 @@ def detect_install_method(
     module_file: str | Path | None = None,
 ) -> str:
     candidates = [
-        str(Path(executable or sys.executable).resolve()),
-        str(Path(module_file or __file__).resolve()),
+        str(Path(executable or sys.executable).resolve()).replace("\\", "/"),
+        str(Path(module_file or __file__).resolve()).replace("\\", "/"),
     ]
     for path_str in candidates:
         if (

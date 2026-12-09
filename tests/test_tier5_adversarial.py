@@ -34,6 +34,7 @@ import concurrent.futures
 import errno
 import json
 import os
+import sys
 from pathlib import Path
 import sqlite3
 import struct
@@ -262,16 +263,17 @@ def test_crypto_unwritable_destination_graceful_failure(tmp_path: Path) -> None:
     res = decrypt_database(enc_db, invalid_dst, key)
     assert res is False
 
-    # 2. Output destination in read-only directory
-    ro_dir = tmp_path / "read_only_dir"
-    ro_dir.mkdir()
-    ro_dst = ro_dir / "target.db"
-    try:
-        ro_dir.chmod(0o444)
-        res = decrypt_database(enc_db, ro_dst, key)
-        assert res is False
-    finally:
-        ro_dir.chmod(0o755)
+    # 2. Output destination in read-only directory (POSIX directory write bits)
+    if sys.platform != "win32":
+        ro_dir = tmp_path / "read_only_dir"
+        ro_dir.mkdir()
+        ro_dst = ro_dir / "target.db"
+        try:
+            ro_dir.chmod(0o444)
+            res = decrypt_database(enc_db, ro_dst, key)
+            assert res is False
+        finally:
+            ro_dir.chmod(0o755)
 
 
 def test_crypto_wal_checkpoint_corrupted_and_truncated_frames(tmp_path: Path) -> None:
@@ -746,12 +748,11 @@ def test_cli_adversarial_invocations(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr("wechat_mcp.config.get_search_roots", lambda: [search_root])
     monkeypatch.delenv("WECHAT_DB_DIR", raising=False)
     monkeypatch.delenv("WECHAT_WXID", raising=False)
-    with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-        json.dump({"wxid": "nonexistent_account_wxid_xyz"}, f)
-        f.flush()
-        res4 = runner.invoke(main, ["sync", "--config", f.name])
-        assert res4.exit_code == 1
-        assert "not found" in res4.output
+    bad_wxid_cfg = tmp_path / "bad_wxid_config.json"
+    bad_wxid_cfg.write_text(json.dumps({"wxid": "nonexistent_account_wxid_xyz"}), encoding="utf-8")
+    res4 = runner.invoke(main, ["sync", "--config", str(bad_wxid_cfg)])
+    assert res4.exit_code == 1
+    assert "not found" in res4.output
 
     # 5. MCP command with invalid transport choice
     res5 = runner.invoke(main, ["mcp", "--transport", "websocket"])

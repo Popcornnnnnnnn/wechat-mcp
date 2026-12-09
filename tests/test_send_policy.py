@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import sqlite3
@@ -1064,7 +1065,7 @@ def test_p1_2_mcp_send_text_cold_start_zero_write_when_unconfigured(
 def test_p1_3_concurrent_legacy_sqlite_migration(tmp_path: Path):
     """P1-3: concurrent OutboundLedger initializations on a legacy DB serialize cleanly via BEGIN IMMEDIATE."""
     legacy_path = tmp_path / "concurrent_legacy.sqlite"
-    with sqlite3.connect(legacy_path) as conn:
+    with contextlib.closing(sqlite3.connect(legacy_path)) as conn:
         conn.execute(
             """
             CREATE TABLE outbound_ledger (

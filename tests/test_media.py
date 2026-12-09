@@ -27,7 +27,10 @@ import wave
 import zipfile
 
 from Crypto.Cipher import AES
-import pilk
+try:
+    import pilk
+except ImportError:  # pragma: no cover - optional [media] extra
+    pilk = None  # type: ignore[assignment]
 import pytest
 
 from wechat_mcp.db import media_crypto
@@ -136,6 +139,14 @@ def test_decode_dat_v2_missing_or_wrong_key_never_leaks_secret():
 
 
 def test_decode_silk_to_wav_real_roundtrip_and_unavailable_error(tmp_path: Path, monkeypatch):
+    with pytest.raises(media_crypto.MediaDecodeError):
+        media_crypto.decode_silk_to_wav(b"not-silk", tmp_path / "bad.wav")
+
+    if pilk is None:
+        with pytest.raises(media_crypto.AudioDecoderUnavailableError):
+            media_crypto.decode_silk_to_wav(b"\x02#!SILK_V3" + (b"\x00" * 64), tmp_path / "missing_pilk.wav")
+        pytest.skip("pilk optional dependency not installed for SILK roundtrip")
+
     # Generate real Tencent SILK_V3 stream from a short 440 Hz tone
     with tempfile.TemporaryDirectory() as td:
         pcm = Path(td) / "tone.pcm"
@@ -149,16 +160,14 @@ def test_decode_silk_to_wav_real_roundtrip_and_unavailable_error(tmp_path: Path,
     res = media_crypto.decode_silk_to_wav(silk_bytes, wav_out, sample_rate=16000)
     assert Path(res["wav_path"]) == wav_out
     assert wav_out.is_file()
-    assert (wav_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (wav_out.stat().st_mode & 0o777) == 0o600
     assert res["sample_rate"] == 16000
     assert res["duration_ms"] >= 150
     with wave.open(str(wav_out), "rb") as w:
         assert w.getframerate() == 16000
         assert w.getnchannels() == 1
         assert w.getsampwidth() == 2
-
-    with pytest.raises(media_crypto.MediaDecodeError):
-        media_crypto.decode_silk_to_wav(b"not-silk", tmp_path / "bad.wav")
 
     monkeypatch.setattr(media_crypto, "pilk", None)
     with pytest.raises(media_crypto.AudioDecoderUnavailableError):
@@ -195,14 +204,17 @@ def test_media_manager_end_to_end(tmp_path: Path):
 
     missing_md5 = "11111111111111111111111111111111"
 
-    # Real SILK bytes for VoiceInfo
-    with tempfile.TemporaryDirectory() as td:
-        pcm = Path(td) / "v.pcm"
-        silk = Path(td) / "v.silk"
-        samples = [int(8000 * math.sin(2 * math.pi * 330 * i / 16000)) for i in range(3200)]
-        pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
-        pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
-        silk_bytes = silk.read_bytes()
+    # Real SILK bytes for VoiceInfo (or valid header stub when optional pilk is absent)
+    if pilk is not None:
+        with tempfile.TemporaryDirectory() as td:
+            pcm = Path(td) / "v.pcm"
+            silk = Path(td) / "v.silk"
+            samples = [int(8000 * math.sin(2 * math.pi * 330 * i / 16000)) for i in range(3200)]
+            pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
+            pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
+            silk_bytes = silk.read_bytes()
+    else:
+        silk_bytes = b"\x02#!SILK_V3" + (b"\x00" * 64)
 
     # hardlink.db
     with sqlite3.connect(hl_dir / "hardlink.db") as hdb:
@@ -326,7 +338,8 @@ def test_media_manager_end_to_end(tmp_path: Path):
     assert exp_path.is_file()
     assert exp_path.suffix == ".pdf"
     assert exp_path.read_bytes() == pdf_bytes
-    assert (exp_path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (exp_path.stat().st_mode & 0o777) == 0o600
     assert exported["sha256"] == hashlib.sha256(pdf_bytes).hexdigest()
 
     # 4. derive_image (decodes V2 DAT -> PNG, leaves source DAT untouched)
@@ -337,16 +350,22 @@ def test_media_manager_end_to_end(tmp_path: Path):
     assert derived_img["height"] == 384
     assert derived_img["source_container"] == "dat_v2"
     assert img_out.read_bytes() == png_plain
-    assert (img_out.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (img_out.stat().st_mode & 0o777) == 0o600
     assert dat_path.read_bytes() == v2_bytes  # untouched
 
-    # 5. derive_audio (decodes SILK -> WAV, 0600 perms)
-    derived_wav = mgr.derive_audio("default", session, "2002")
-    wav_out = Path(derived_wav["wav_path"])
-    assert wav_out.is_file()
-    assert (wav_out.stat().st_mode & 0o777) == 0o600
-    assert derived_wav["sample_rate"] == 16000
-    assert derived_wav["duration_ms"] >= 150
+    # 5. derive_audio (decodes SILK -> WAV, 0600 perms; or cleanly reports unavailable without pilk)
+    if pilk is not None:
+        derived_wav = mgr.derive_audio("default", session, "2002")
+        wav_out = Path(derived_wav["wav_path"])
+        assert wav_out.is_file()
+        if sys.platform != "win32":
+            assert (wav_out.stat().st_mode & 0o777) == 0o600
+        assert derived_wav["sample_rate"] == 16000
+        assert derived_wav["duration_ms"] >= 150
+    else:
+        with pytest.raises(media_crypto.AudioDecoderUnavailableError):
+            mgr.derive_audio("default", session, "2002")
 
 
 def test_mcp_image_and_audio_derive_on_demand_ocr_and_transcribe(

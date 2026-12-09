@@ -98,11 +98,27 @@ def test_config_to_dict_serialization(tmp_path: Path):
     assert d["wxid"] == "wxid_serial"
     assert d["db_dir"] == str(db_dir)
     assert d["recall_archive_path"] == str(archive_path)
-    assert d["summary_api_key"] == "sk-test-key"
+    assert "summary_api_key" not in d
+    assert d["summary_api_key_configured"] is True
+    assert "sk-test-key" not in json.dumps(d)
     assert d["debounce_interval_ms"] == 500
     assert d["max_watches"] == 50
     assert d["recall_interval_seconds"] == 3
     assert d["summary_model"] == "gpt-4o-mini"
+
+    # Unset summary_api_key serializes as False without exposing raw field
+    cfg_no_key = Config(
+        db_dir=db_dir,
+        wechat_base_dir=tmp_path,
+        keys_file=tmp_path / "keys.json",
+        decrypted_dir=tmp_path / "decrypted",
+        decoded_image_dir=tmp_path / "images",
+        runtime_dir=tmp_path / "runtime",
+        wxid="wxid_serial",
+    )
+    d_no_key = cfg_no_key.to_dict()
+    assert "summary_api_key" not in d_no_key
+    assert d_no_key["summary_api_key_configured"] is False
 
     # Must be valid JSON string
     serialized = json.dumps(d)
@@ -371,7 +387,7 @@ def test_get_user_home_sudo_user(monkeypatch, tmp_path: Path):
 
     monkeypatch.setenv("SUDO_USER", "test_sudo_user")
     with patch("sys.platform", "darwin"):
-        with patch("pathlib.Path.is_dir", lambda p: str(p) == f"/Users/test_sudo_user"):
+        with patch("pathlib.Path.is_dir", lambda p: p == Path("/Users/test_sudo_user")):
             assert get_user_home() == Path("/Users/test_sudo_user")
 
 

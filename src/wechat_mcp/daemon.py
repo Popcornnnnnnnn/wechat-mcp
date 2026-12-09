@@ -62,7 +62,10 @@ def _resolve_status_file(status_file: Optional[Path] = None) -> Path:
 
 def _target_uid() -> int:
     owner = invoking_user_owner()
-    return owner[0] if owner is not None else os.geteuid()
+    if owner is not None:
+        return owner[0]
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid() if geteuid is not None else 0
 
 
 def resolve_daemon_command() -> List[str]:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import logging
 import os
 from pathlib import Path
@@ -338,7 +339,8 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
                 result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
                 assert result.exit_code == 0
                 assert "Successfully extracted 1 keys" in result.output
-                assert keys_out.stat().st_mode & 0o777 == 0o600
+                if sys.platform != "win32":
+                    assert keys_out.stat().st_mode & 0o777 == 0o600
                 assert "abcdef01" not in result.output
                 content = json.loads(keys_out.read_text(encoding="utf-8"))
                 assert "message/message_1.db" in content
@@ -476,7 +478,8 @@ def test_cli_keys_image_keys_only_preserves_db_keys_and_redacts_output(cli_runne
     assert stored["message/message_0.db"]["enc_key"] == "aa" * 32
     assert stored["_image_aes_key"] == expected_hex16
     assert stored["_image_xor_key"] == (int(uin) & 0xFF)
-    assert keys_out.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert keys_out.stat().st_mode & 0o777 == 0o600
 
     # Refusing to overwrite a corrupt keys.json
     corrupt_keys = tmp_path / "corrupt_keys.json"

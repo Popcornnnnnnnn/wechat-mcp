@@ -92,7 +92,7 @@ class SenderResolver:
         try:
             with contextlib.closing(
                 sqlite3.connect(
-                    f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                    f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                 )
             ) as db:
                 db.row_factory = sqlite3.Row
@@ -126,7 +126,7 @@ class SenderResolver:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"file:{shard_file.resolve().as_posix()}?mode=ro", uri=True
+                        f"{shard_file.resolve().as_uri()}?mode=ro", uri=True
                     )
                 ) as db:
                     cur = db.execute("SELECT rowid, user_name FROM Name2Id;")

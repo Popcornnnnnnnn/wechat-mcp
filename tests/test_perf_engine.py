@@ -20,9 +20,12 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from tests.fixtures.crypto_generator import generate_synthetic_encrypted_db
 from wechat_mcp.config import WeChatConfig
@@ -273,15 +276,16 @@ def test_overflow_shards_12_shards_end_to_end(tmp_path: Path):
     assert any(c["username"] == overflow_only_table for c in chats)
 
     # Closing releases all pooled + overflow handles cleanly without FD leaks
-    baseline_fds = len(os.listdir("/dev/fd"))
+    baseline_fds = len(os.listdir("/dev/fd")) if sys.platform != "win32" else 0
     reader.shards.close()
     assert len(reader.shards._overflow_conns) == 0
     assert len(reader.shards._shard_conns) == 0
     # Re-open and close once more to verify zero descriptor drift
     reader.get_stats()
     reader.shards.close()
-    after_fds = len(os.listdir("/dev/fd"))
-    assert after_fds <= baseline_fds
+    if sys.platform != "win32":
+        after_fds = len(os.listdir("/dev/fd"))
+        assert after_fds <= baseline_fds
 
 
 def test_search_messages_finds_matches_past_row_500(tmp_path: Path):
@@ -318,6 +322,7 @@ def test_search_messages_finds_matches_past_row_500(tmp_path: Path):
     reader.shards.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS Vision OCR requires POSIX uid/permissions")
 def test_vision_ocr_cached_compile_and_fallback(tmp_path: Path, monkeypatch):
     # 1. available() on blank/read-only HOME must write ZERO files
     blank_home = tmp_path / "blank_home"
@@ -466,6 +471,7 @@ def test_multimodal_index_chats_incremental_cursor(tmp_path: Path):
     reader.shards.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS Vision OCR requires POSIX uid/permissions")
 def test_vision_ocr_rejects_symlinks_and_nonzero_exit_fallback(tmp_path: Path):
     img1 = tmp_path / "img1.png"
     img2 = tmp_path / "img2.png"

@@ -201,6 +201,16 @@ class HistoryReader:
             }
         return None
 
+    def close(self) -> None:
+        """Close pooled SQLite shard connections."""
+        self.shards.close()
+
+    def __enter__(self) -> "HistoryReader":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
     def invalidate_caches(self) -> None:
         """Close pooled SQLite handles and clear cached contact/session maps."""
         with self.shards._lock:
@@ -269,7 +279,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         cur = db.execute(
@@ -325,7 +335,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM contact;").fetchone()
@@ -339,7 +349,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         row = db.execute("SELECT COUNT(*) FROM SessionTable;").fetchone()
@@ -448,7 +458,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -691,7 +701,7 @@ class HistoryReader:
                 try:
                     with contextlib.closing(
                         sqlite3.connect(
-                            f"file:{self.session_db.resolve().as_posix()}?mode=ro", uri=True
+                            f"{self.session_db.resolve().as_uri()}?mode=ro", uri=True
                         )
                     ) as db:
                         db.row_factory = sqlite3.Row
@@ -1552,7 +1562,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row
@@ -1622,7 +1632,7 @@ class HistoryReader:
             try:
                 with contextlib.closing(
                     sqlite3.connect(
-                        f"file:{self.contact_db.resolve().as_posix()}?mode=ro", uri=True
+                        f"{self.contact_db.resolve().as_uri()}?mode=ro", uri=True
                     )
                 ) as db:
                     db.row_factory = sqlite3.Row

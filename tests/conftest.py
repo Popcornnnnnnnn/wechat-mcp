@@ -24,12 +24,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntFlag
+import gc
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
 import time
 from typing import Any, Callable, Dict, Generator, List, Literal, Optional, Tuple, Union
@@ -169,6 +171,25 @@ def _clear_core_only_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("WECHAT_MCP_CORE_ONLY", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _sync_windows_home_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mirror HOME monkeypatches to USERPROFILE/HOMEDRIVE/HOMEPATH on Windows."""
+    if sys.platform != "win32":
+        return
+    orig_setenv = monkeypatch.setenv
+
+    def _setenv(name: str, value: str, prepend: Optional[str] = None) -> None:
+        orig_setenv(name, value, prepend=prepend)
+        if name == "HOME" and prepend is None:
+            orig_setenv("USERPROFILE", value)
+            drive = Path(value).drive
+            if drive:
+                orig_setenv("HOMEDRIVE", drive)
+                orig_setenv("HOMEPATH", value[len(drive):] or "\\")
+
+    monkeypatch.setenv = _setenv  # type: ignore[method-assign]
+
+
 @pytest.fixture
 def synthetic_wechat_environment() -> Generator[Path, None, None]:
     """Yields root path of a decrypted synthetic multi-shard WeChat directory."""
@@ -176,7 +197,11 @@ def synthetic_wechat_environment() -> Generator[Path, None, None]:
         root = Path(td)
         fix = SyntheticWeChatFixture(root)
         fix.build_default_dataset(with_reserve=False)
-        yield root
+        try:
+            yield root
+        finally:
+            if sys.platform == "win32":
+                gc.collect()
 
 
 @pytest.fixture
@@ -193,7 +218,11 @@ def synthetic_encrypted_wechat() -> Generator[Tuple[Path, bytes, Path], None, No
 
         key = os.urandom(KEY_SZ)
         fix.encrypt_all(key, enc_root)
-        yield enc_root, key, plain_root
+        try:
+            yield enc_root, key, plain_root
+        finally:
+            if sys.platform == "win32":
+                gc.collect()
 
 
 @pytest.fixture
@@ -205,7 +234,11 @@ def synthetic_sqlcipher_db() -> Generator[Tuple[Path, Path, bytes, bytes], None,
         enc_path = Path(td) / "test_encrypted.db"
         sql = "CREATE TABLE test(id INT, name TEXT); INSERT INTO test VALUES(1, 'Alice');"
         generate_synthetic_encrypted_db(key, sql_script=sql, output_path=enc_path, salt=salt)
-        yield enc_path, enc_path, key, salt
+        try:
+            yield enc_path, enc_path, key, salt
+        finally:
+            if sys.platform == "win32":
+                gc.collect()
 
 
 @pytest.fixture
@@ -215,13 +248,18 @@ def synthetic_decrypted_db(synthetic_wechat_environment: Path) -> Path:
 
 
 @pytest.fixture
-def mock_mcp_server(synthetic_wechat_environment: Path) -> MCPServerTestAdapter:
+def mock_mcp_server(
+    synthetic_wechat_environment: Path,
+) -> Generator[MCPServerTestAdapter, None, None]:
     """Yields an MCP handler instance configured with synthetic databases."""
     reader = HistoryReader(synthetic_wechat_environment)
     recall = RecallArchive(synthetic_wechat_environment, reader=reader)
     journal = EventJournal(synthetic_wechat_environment / "events.sqlite")
     server = create_mcp_server(reader=reader, recall_archive=recall, journal=journal)
-    return MCPServerTestAdapter(server)
+    try:
+        yield MCPServerTestAdapter(server)
+    finally:
+        reader.close()
 
 
 @pytest.fixture
@@ -229,8 +267,11 @@ def mock_api_client(synthetic_wechat_environment: Path) -> Generator[TestClient,
     """Yields FastAPI TestClient pointing to synthetic databases."""
     reader = HistoryReader(synthetic_wechat_environment)
     app = create_api_app(reader=reader, api_token=TEST_API_TOKEN)
-    with authenticated_api_client(app) as client:
-        yield client
+    try:
+        with authenticated_api_client(app) as client:
+            yield client
+    finally:
+        reader.close()
 
 
 @pytest.fixture

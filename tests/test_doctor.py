@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sqlite3
+import sys
 
 from click.testing import CliRunner
 import pytest
@@ -90,8 +91,9 @@ def test_doctor_cold_start_read_only_and_redacts_secrets(tmp_path: Path, monkeyp
         assert forbidden not in serialized
 
     by_id = {c["id"]: c for c in report["checks"]}
-    assert by_id["keys_file"]["status"] == "warn"
-    assert "0o644" in by_id["keys_file"]["summary"]
+    if sys.platform != "win32":
+        assert by_id["keys_file"]["status"] == "warn"
+        assert "0o644" in by_id["keys_file"]["summary"]
     assert by_id["keys_file"]["details"]["image_keys_available"] is True
     assert by_id["decrypted_snapshots"]["status"] == "ok"
     assert by_id["outbound_send"]["details"]["configured"] is True

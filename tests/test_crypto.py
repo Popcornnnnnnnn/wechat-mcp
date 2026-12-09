@@ -21,6 +21,7 @@ import json
 import os
 import sqlite3
 import struct
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -244,11 +245,13 @@ def test_database_catalog_and_sync(synthetic_storage_tree, tmp_path: Path):
     assert dec_file.is_file()
 
     # Second sync without changes should report up-to-date
-    assert dec_file.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert dec_file.stat().st_mode & 0o777 == 0o600
     dec_file.chmod(0o644)
     status_second = sync_one_database("contact/contact.db", db_storage, dec_dir, enc_key)
     assert status_second == "up-to-date"
-    assert dec_file.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert dec_file.stat().st_mode & 0o777 == 0o600
 
 
 def test_wal_checkpoint_pure_python(tmp_path: Path, synthetic_key: bytes):
@@ -440,9 +443,11 @@ def test_lldb_keys_publish_private_output(tmp_path: Path, synthetic_key: bytes):
     ):
         assert run_lldb_extraction(tmp_path, output, pid=1234) == {"chat.db": synthetic_key.hex()}
     assert json.loads(output.read_text()) == values
-    assert output.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert output.stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sudo/pwd/geteuid only")
 def test_sudo_key_default_owner(monkeypatch):
     monkeypatch.setenv("SUDO_UID", "501")
     with (

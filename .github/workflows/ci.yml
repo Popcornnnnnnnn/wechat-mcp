@@ -87,3 +87,117 @@ jobs:
           assert data["schema"] == "wechat.core.demo.v1"
           assert pathlib.Path(data["decrypted_dir"]).is_dir()
           ' "$SMOKE_DIR/demo.json"
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (with dev extra and build)
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" build
+
+      - name: Run pytest suite on Windows
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: pytest -q
+
+      - name: Build wheel
+        shell: pwsh
+        run: python -m build --wheel
+
+      - name: Smoke-test built wheel with blank USERPROFILE/HOME
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          import json, os, pathlib, shutil, subprocess, sys, tempfile
+
+          wheels = sorted(pathlib.Path("dist").glob("*.whl"))
+          assert wheels, "No wheel built in dist/"
+          whl = wheels[0].resolve()
+
+          smoke_dir = pathlib.Path(tempfile.mkdtemp(prefix="wechat-mcp-win-smoke-"))
+          try:
+              blank_home = smoke_dir / "blank_home"
+              blank_home.mkdir()
+              appdata = smoke_dir / "appdata"
+              appdata.mkdir()
+              localappdata = smoke_dir / "localappdata"
+              localappdata.mkdir()
+              tmp_demo = smoke_dir / "demo"
+              venv_dir = smoke_dir / "venv"
+
+              subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+              scripts = venv_dir / "Scripts"
+              py_exe = scripts / "python.exe"
+              cli_exe = scripts / "wechat-mcp.exe"
+              alias_exe = scripts / "popcornnn-wechat-mcp.exe"
+
+              subprocess.run([str(py_exe), "-m", "pip", "install", "--upgrade", "pip"], check=True)
+              subprocess.run([str(py_exe), "-m", "pip", "install", str(whl)], check=True)
+
+              base_path = os.environ.get("PATH", "")
+              env = {
+                  "PATH": f"{scripts}{os.pathsep}{base_path}",
+                  "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+                  "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+                  "PATHEXT": os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+                  "TEMP": str(smoke_dir),
+                  "TMP": str(smoke_dir),
+                  "USERPROFILE": str(blank_home),
+                  "HOME": str(blank_home),
+                  "HOMEDRIVE": blank_home.drive,
+                  "HOMEPATH": str(blank_home)[len(blank_home.drive):],
+                  "APPDATA": str(appdata),
+                  "LOCALAPPDATA": str(localappdata),
+                  "WECHAT_MCP_NO_UPDATE_CHECK": "1",
+                  "PYTHONUTF8": "1",
+              }
+
+              for exe in (cli_exe, alias_exe):
+                  res = subprocess.run(
+                      [str(exe), "--version"],
+                      env=env,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      check=True,
+                  )
+                  assert res.stdout.strip(), f"Empty --version from {exe.name}"
+
+              doc_res = subprocess.run(
+                  [str(cli_exe), "doctor", "--json"],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=True,
+              )
+              doc_data = json.loads(doc_res.stdout)
+              assert doc_data["schema"] == "wechat.core.doctor.v1"
+              entries = list(blank_home.iterdir())
+              assert entries == [], f"Unexpected files written to blank HOME: {entries}"
+
+              demo_res = subprocess.run(
+                  [str(cli_exe), "demo", "--dir", str(tmp_demo), "--json"],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=True,
+              )
+              demo_data = json.loads(demo_res.stdout)
+              assert demo_data["schema"] == "wechat.core.demo.v1"
+              assert pathlib.Path(demo_data["decrypted_dir"]).is_dir()
+          finally:
+              shutil.rmtree(smoke_dir, ignore_errors=True)

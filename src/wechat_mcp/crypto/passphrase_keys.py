@@ -21,7 +21,6 @@ import json
 import logging
 import os
 import plistlib
-import pwd
 import re
 import shutil
 import signal
@@ -31,6 +30,11 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+
+try:
+    import pwd
+except ImportError:  # pragma: no cover
+    pwd = None  # type: ignore[assignment]
 
 from wechat_mcp.config import get_user_home
 from wechat_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, SQLITE_HDR, verify_page1_hmac
@@ -162,7 +166,12 @@ def derive_all_db_keys_from_passphrase(
 
 def _read_regular_text(path: Path) -> str:
     """Read bounded UTF-8 text from a non-symlink regular file without mutating permissions."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as fh:
         info = os.fstat(fh.fileno())
@@ -844,7 +853,8 @@ def _persist_capture():
     try:
         with tempfile.NamedTemporaryFile("w", dir=output_path.parent, delete=False, encoding="utf-8") as out_f:
             tmp_name = out_f.name
-            os.fchmod(out_f.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(out_f.fileno(), 0o600)
             json.dump(capture_state, out_f, indent=2)
             out_f.flush()
         Path(tmp_name).replace(output_path)
@@ -1150,7 +1160,9 @@ def run_until(timeout_s, kill_on_exit=False):
         dbg.SetAsync(False)
 """
             with script_path.open("w", encoding="utf-8") as sf:
-                os.fchmod(sf.fileno(), 0o600)
+                fchmod = getattr(os, "fchmod", None)
+                if fchmod is not None:
+                    fchmod(sf.fileno(), 0o600)
                 sf.write(script_code)
 
             wait_seconds = max(1.0, float(timeout_seconds))
@@ -1851,12 +1863,18 @@ def _keychain_allowed(keys_file: Optional[Path] = None) -> bool:
     if os.environ.get("WECHAT_MCP_DISABLE_KEYCHAIN", "").strip().lower() in ("1", "true", "yes"):
         return False
 
+    getuid = getattr(os, "getuid", None)
+    geteuid = getattr(os, "geteuid", None)
     try:
-        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        real_home = (
+            Path(pwd.getpwuid(getuid()).pw_dir).resolve()
+            if (pwd is not None and getuid is not None)
+            else None
+        )
     except (KeyError, OSError):
         real_home = None
 
-    if os.geteuid() != 0 and real_home is not None:
+    if geteuid is not None and geteuid() != 0 and real_home is not None:
         env_home = os.environ.get("HOME")
         if env_home:
             try:
@@ -1885,7 +1903,7 @@ def _build_security_cmd(args: List[str]) -> Tuple[List[str], Optional[Dict[str, 
     if owner is not None and owner[0] != 0:
         uid, gid = owner
         try:
-            user_name = pwd.getpwuid(uid).pw_name
+            user_name = pwd.getpwuid(uid).pw_name if pwd is not None else os.environ.get("SUDO_USER", "")
         except (KeyError, ValueError, OverflowError):
             user_name = os.environ.get("SUDO_USER", "")
         env = {
@@ -2023,7 +2041,12 @@ def _has_valid_passphrase_file(path: Path) -> bool:
     """Strictly read-only check that *path* is an owner-valid non-symlink passphrase file with valid content."""
     if path.is_symlink():
         return False
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError:
@@ -2033,14 +2056,16 @@ def _has_valid_passphrase_file(path: Path) -> bool:
             info = os.fstat(fh.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return False
-            euid = os.geteuid()
-            allowed_uids = {euid}
-            if euid == 0:
-                sudo_owner = invoking_user_owner()
-                if sudo_owner is not None:
-                    allowed_uids.add(sudo_owner[0])
-            if info.st_uid not in allowed_uids:
-                return False
+            geteuid = getattr(os, "geteuid", None)
+            if geteuid is not None:
+                euid = geteuid()
+                allowed_uids = {euid}
+                if euid == 0:
+                    sudo_owner = invoking_user_owner()
+                    if sudo_owner is not None:
+                        allowed_uids.add(sudo_owner[0])
+                if info.st_uid not in allowed_uids:
+                    return False
             raw = fh.read(257)
         if len(raw) > 256:
             return False

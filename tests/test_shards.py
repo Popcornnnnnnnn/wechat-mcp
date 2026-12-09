@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import zlib
 
 import pytest
@@ -380,6 +381,7 @@ def test_cold_start_empty_storage_returns_zeroes(tmp_path: Path):
     reader.shards.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="/dev/fd inspection is POSIX-only")
 def test_connection_closing_and_no_fd_leakage(multi_shard_environment: Path):
     """Test contextlib.closing prevents file descriptor leaks over 50 queries."""
     reader = HistoryReader(multi_shard_environment)

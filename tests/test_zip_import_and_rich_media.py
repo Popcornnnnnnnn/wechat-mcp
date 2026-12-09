@@ -153,15 +153,19 @@ def test_import_forward_zip_cn_en_attachments_and_dedup(tmp_path: Path):
     assert res1["imported"] == 4
     assert res1["deduplicated"] == 0
     assert res1["attachments_extracted"] == 3
-    assert (archive_db.stat().st_mode & 0o777) == 0o600
-    assert (media_dir.stat().st_mode & 0o777) == 0o700
+    if sys.platform != "win32":
+        assert (archive_db.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (media_dir.stat().st_mode & 0o777) == 0o700
 
     board_file = media_dir / "Images" / "board.png"
     budget_file = media_dir / "Files" / "budget.txt"
     assert board_file.is_file()
     assert budget_file.is_file()
-    assert (board_file.parent.stat().st_mode & 0o777) == 0o700
-    assert (board_file.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (board_file.parent.stat().st_mode & 0o777) == 0o700
+    if sys.platform != "win32":
+        assert (board_file.stat().st_mode & 0o777) == 0o600
 
     reader = ImportedArchiveReader(archive_db)
     sessions = reader.list_sessions()
@@ -375,7 +379,8 @@ def test_opus_raw_v1_detection_and_mocked_decode(tmp_path: Path):
         assert res["sample_rate"] == 16000
         assert res["packet_count"] == 2
         assert res["duration_ms"] == 40
-        assert (wav_path.stat().st_mode & 0o777) == 0o600
+        if sys.platform != "win32":
+            assert (wav_path.stat().st_mode & 0o777) == 0o600
         with wave.open(str(wav_path), "rb") as w:
             assert w.getnchannels() == 1
             assert w.getsampwidth() == 2
@@ -454,7 +459,8 @@ def test_opus_raw_v1_real_libopus_if_installed(tmp_path: Path):
     res = opus_audio.decode_opus_raw_to_wav(stream, out_wav, sample_rate=16000)
     assert res["status"] == "ok"
     assert res["duration_ms"] == 40
-    assert (out_wav.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (out_wav.stat().st_mode & 0o777) == 0o600
     with wave.open(str(out_wav), "rb") as w:
         assert w.getframerate() == 16000
         assert w.getnchannels() == 1

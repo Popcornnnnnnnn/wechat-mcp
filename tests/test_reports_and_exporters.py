@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import sys
 import json
 from pathlib import Path
 import re
@@ -436,7 +437,8 @@ def test_exporters_obsidian_html_jsonl_and_safe_csv(tmp_path: Path):
     md_path = Path(res["path"])
     assert md_path.resolve().is_relative_to(vault_dir.resolve())
     assert ".." not in md_path.name
-    assert stat.S_IMODE(md_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(md_path.stat().st_mode) == 0o600
     md_text = md_path.read_text(encoding="utf-8")
     assert md_text.startswith("---\n")
     assert "title:" in md_text
@@ -449,7 +451,8 @@ def test_exporters_obsidian_html_jsonl_and_safe_csv(tmp_path: Path):
     assert len(res["copied_media"]) == 1
     copied_file = vault_dir / "attachments" / res["copied_media"][0]
     assert copied_file.is_file()
-    assert stat.S_IMODE(copied_file.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(copied_file.stat().st_mode) == 0o600
 
     # 2. Offline HTML transcript blocks unsafe audio_map paths
     html_out = export_offline_html_transcript(
@@ -461,14 +464,16 @@ def test_exporters_obsidian_html_jsonl_and_safe_csv(tmp_path: Path):
             "102": "audio/reply_102.wav",
         },
     )
-    assert stat.S_IMODE(html_out.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(html_out.stat().st_mode) == 0o600
     html_text = html_out.read_text(encoding="utf-8")
     assert "../secret.wav" not in html_text
     assert "audio/reply_102.wav" in html_text
 
     # 3. JSONL export
     jsonl_path = export_jsonl(msgs, tmp_path / "chat.jsonl")
-    assert stat.S_IMODE(jsonl_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(jsonl_path.stat().st_mode) == 0o600
     lines = jsonl_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert json.loads(lines[0])["server_id"] == 101
@@ -482,7 +487,8 @@ def test_exporters_obsidian_html_jsonl_and_safe_csv(tmp_path: Path):
         {"local_id": 5, "sender": "Eve", "content": "Normal text"},
     ]
     csv_path = export_safe_csv(csv_msgs, tmp_path / "safe.csv")
-    assert stat.S_IMODE(csv_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(csv_path.stat().st_mode) == 0o600
 
     with csv_path.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -741,8 +747,10 @@ def test_csv_newline_sanitization_jsonl_line_separators_and_string_type_resilien
     nested_vault = tmp_path / "deep" / "vault"
     obs_res = export_obsidian_markdown("Session", msgs, nested_vault, tags="ops")
     assert obs_res["tags"] == ["ops"]
-    assert stat.S_IMODE((tmp_path / "deep").stat().st_mode) == 0o700
-    assert stat.S_IMODE(nested_vault.stat().st_mode) == 0o700
+    if sys.platform != "win32":
+        assert stat.S_IMODE((tmp_path / "deep").stat().st_mode) == 0o700
+    if sys.platform != "win32":
+        assert stat.S_IMODE(nested_vault.stat().st_mode) == 0o700
 
     tr_path = export_offline_html_transcript(
         "Session",

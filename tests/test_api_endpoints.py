@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import sys
 from pathlib import Path
 import sqlite3
 
@@ -222,7 +223,8 @@ def test_generated_token_is_private_and_shared_by_concurrent_starts(tmp_path: Pa
         os.umask(previous_mask)
 
     assert len(set(tokens)) == 1
-    assert path.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o600
     assert load_api_token(path) == tokens[0]
 
 

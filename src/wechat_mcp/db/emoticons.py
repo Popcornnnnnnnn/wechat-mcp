@@ -109,7 +109,7 @@ class EmoticonResolver:
 
     def _connect_ro(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
-            f"file:{self.db_path.resolve().as_posix()}?mode=ro",
+            f"{self.db_path.resolve().as_uri()}?mode=ro",
             uri=True,
         )
         conn.row_factory = sqlite3.Row

@@ -90,7 +90,7 @@ class ShardManager:
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(
-                f"file:{shard_path.resolve().as_posix()}?mode=ro",
+                f"{shard_path.resolve().as_uri()}?mode=ro",
                 uri=True,
                 check_same_thread=False,
             )
@@ -143,7 +143,7 @@ class ShardManager:
         main_shard = shards[0]
         # Open in read-only URI mode to prevent journal/wal creation on main shard
         conn = sqlite3.connect(
-            f"file:{main_shard.resolve().as_posix()}?mode=ro",
+            f"{main_shard.resolve().as_uri()}?mode=ro",
             uri=True,
             check_same_thread=False,
         )
@@ -154,7 +154,8 @@ class ShardManager:
             schema_name = f"shard_{idx}"
             try:
                 conn.execute(
-                    f"ATTACH DATABASE 'file:{shard_path.resolve().as_posix()}?mode=ro' AS {schema_name};"
+                    f"ATTACH DATABASE ? AS {schema_name};",
+                    (f"{shard_path.resolve().as_uri()}?mode=ro",),
                 )
                 schemas.append(schema_name)
             except (sqlite3.OperationalError, sqlite3.DatabaseError) as e:
@@ -396,3 +397,9 @@ class ShardManager:
         """Close connection and release file descriptors."""
         with self._lock:
             self._close_internal()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass

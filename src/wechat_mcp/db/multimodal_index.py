@@ -155,9 +155,12 @@ class VisionOCRBackend:
         return base / f"vision-ocr-{_VISION_SCRIPT_HASH}"
 
     def _ensure_compiled_binary(self) -> Optional[Path]:
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is None:
+            return None
         target = self._cache_binary_path()
         cache_dir = target.parent
-        uid = os.geteuid()
+        uid = geteuid()
 
         # Verify cache_dir without following symlinks; create privately if absent
         try:
@@ -489,10 +492,22 @@ class CommandTranscriber:
         self.cmd_template = (cmd_template or "").strip()
         self.timeout_seconds = max(10, int(timeout_seconds))
 
+    @staticmethod
+    def _split_command(cmd_template: str) -> List[str]:
+        parts = shlex.split(cmd_template, posix=(os.name != "nt"))
+        if os.name == "nt":
+            cleaned: List[str] = []
+            for part in parts:
+                if len(part) >= 2 and part[0] == part[-1] and part[0] in ('"', "'"):
+                    part = part[1:-1]
+                cleaned.append(part)
+            return cleaned
+        return parts
+
     def available(self) -> bool:
         if not self.cmd_template:
             return False
-        parts = shlex.split(self.cmd_template)
+        parts = self._split_command(self.cmd_template)
         if not parts:
             return False
         exe = parts[0]
@@ -504,7 +519,7 @@ class CommandTranscriber:
     def transcribe(self, wav_path: Path) -> str:
         if not self.available() or not Path(wav_path).is_file():
             return ""
-        raw_parts = shlex.split(self.cmd_template)
+        raw_parts = self._split_command(self.cmd_template)
         has_placeholder = any("{wav}" in part for part in raw_parts)
         argv = [part.replace("{wav}", str(wav_path)) for part in raw_parts]
         if not has_placeholder:
@@ -627,7 +642,7 @@ class MultimodalIndex:
 
     def _connect_ro(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
-            f"file:{self.index_path.resolve().as_posix()}?mode=ro",
+            f"{self.index_path.resolve().as_uri()}?mode=ro",
             uri=True,
         )
         conn.row_factory = sqlite3.Row
@@ -1365,7 +1380,7 @@ class MultimodalIndex:
                     try:
                         with contextlib.closing(
                             sqlite3.connect(
-                                f"file:{Path(db_path).resolve().as_posix()}?mode=ro",
+                                f"{Path(db_path).resolve().as_uri()}?mode=ro",
                                 uri=True,
                             )
                         ) as meta_conn:

@@ -16,6 +16,7 @@
 """Security, boundary, resource-leak, and crash-resilience hardening tests."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import http.client
@@ -37,7 +38,10 @@ import zlib
 
 from Crypto.Cipher import AES
 from fastapi.testclient import TestClient
-import pilk
+try:
+    import pilk
+except ImportError:  # pragma: no cover - optional [media] extra
+    pilk = None  # type: ignore[assignment]
 import pytest
 
 from tests.conftest import TEST_API_TOKEN, authenticated_api_client
@@ -81,6 +85,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sudo/pwd/geteuid only")
 def test_invoking_user_owner_validation(monkeypatch):
     with patch("wechat_mcp.private_files.os.geteuid", return_value=0):
         for bad_uid in ("", "abc", "-1", "999999999999999999999999"):
@@ -108,6 +113,7 @@ def test_invoking_user_owner_validation(monkeypatch):
             assert private_files.invoking_user_owner() == (501, 20)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX sudo/pwd/fchown only")
 def test_sudo_open_private_input_and_lldb_merge_user_owned_keys(tmp_path: Path, monkeypatch):
     keys_file = tmp_path / "keys.json"
     keys_file.write_text(json.dumps({"_image_aes_key": "0123456789abcdef"}), encoding="utf-8")
@@ -187,7 +193,8 @@ def test_private_files_rejects_symlinks_and_never_chmods_shared_dirs(tmp_path: P
     os.chmod(leaf, 0o755)
     with private_files.private_output(leaf / "item.txt", "w") as out:
         out.write("hello")
-    assert (leaf.stat().st_mode & 0o777) == 0o700
+    if sys.platform != "win32":
+        assert (leaf.stat().st_mode & 0o777) == 0o700
 
     # Never chmod shared dirs (mock Path.home() to a controlled shared dir)
     fake_home = tmp_path / "fake_home"
@@ -196,7 +203,8 @@ def test_private_files_rejects_symlinks_and_never_chmods_shared_dirs(tmp_path: P
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     with private_files.private_output(fake_home / "top_level_note.txt", "w") as out:
         out.write("note")
-    assert (fake_home.stat().st_mode & 0o777) == 0o755
+    if sys.platform != "win32":
+        assert (fake_home.stat().st_mode & 0o777) == 0o755
 
 
 def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
@@ -207,7 +215,8 @@ def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
     # Extra bits (exec/group/other) masked to 0o600
     with private_files.open_private_input(target, require_owner=True) as fh:
         assert fh.read() == "data"
-    assert (target.stat().st_mode & 0o7777) == 0o600
+    if sys.platform != "win32":
+        assert (target.stat().st_mode & 0o7777) == 0o600
 
     # fd closed cleanly if os.fdopen raises
     closed_fds = []
@@ -227,13 +236,14 @@ def test_open_private_input_fd_leak_and_ownership_and_mode_mask(tmp_path: Path):
     assert len(closed_fds) == 1
 
     # restrict_existing_database enforces require_owner=True without leaking path
-    db_file = tmp_path / "db.sqlite"
-    db_file.write_bytes(b"")
-    fake_stat = MagicMock(st_mode=0o100600, st_uid=os.geteuid() + 1)
-    with patch("wechat_mcp.private_files.os.fstat", return_value=fake_stat):
-        with pytest.raises(PermissionError) as exc:
-            private_files.restrict_existing_database(db_file)
-    assert str(tmp_path) not in str(exc.value)
+    if sys.platform != "win32":
+        db_file = tmp_path / "db.sqlite"
+        db_file.write_bytes(b"")
+        fake_stat = MagicMock(st_mode=0o100600, st_uid=os.geteuid() + 1)
+        with patch("wechat_mcp.private_files.os.fstat", return_value=fake_stat):
+            with pytest.raises(PermissionError) as exc:
+                private_files.restrict_existing_database(db_file)
+        assert str(tmp_path) not in str(exc.value)
 
     # private_output rejects unsupported modes
     with pytest.raises(ValueError, match="Unsupported private output mode"):
@@ -335,7 +345,8 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
         # Verify LLDB python script was written inside work_dir, not TMPDIR
         scripts = list(staged.parent.glob("*.py"))
         assert len(scripts) == 1
-        assert (scripts[0].stat().st_mode & 0o777) == 0o600
+        if sys.platform != "win32":
+            assert (scripts[0].stat().st_mode & 0o777) == 0o600
         return MagicMock(returncode=0)
 
     with patch("wechat_mcp.crypto.lldb_keys.subprocess.run", side_effect=fake_run):
@@ -344,14 +355,15 @@ def test_lldb_capture_script_work_dir_and_pgrep_flags(tmp_path: Path):
     assert len(captured_cmds) == 1
     assert "process detach" in captured_cmds[0]
 
-    # find_wechat_pid passes -u <uid> and timeout=5
-    with patch("wechat_mcp.crypto.lldb_keys.subprocess.run") as run_mock:
-        run_mock.return_value = MagicMock(returncode=0, stdout="4321\n")
-        pid = lldb_keys.find_wechat_pid()
-        assert pid == 4321
-        args, kwargs = run_mock.call_args
-        assert "-u" in args[0]
-        assert kwargs["timeout"] == 5
+    # find_wechat_pid passes -u <uid> and timeout=5 (POSIX pgrep only)
+    if sys.platform != "win32":
+        with patch("wechat_mcp.crypto.lldb_keys.subprocess.run") as run_mock:
+            run_mock.return_value = MagicMock(returncode=0, stdout="4321\n")
+            pid = lldb_keys.find_wechat_pid()
+            assert pid == 4321
+            args, kwargs = run_mock.call_args
+            assert "-u" in args[0]
+            assert kwargs["timeout"] == 5
 
     # grab_key_from_frame handles None / empty key_bytes cleanly
     frame = MagicMock()
@@ -672,7 +684,7 @@ def test_moments_ssrf_redirect_gzip_and_malformed_rows(tmp_path: Path, monkeypat
     sns_dir = tmp_path / "sns"
     sns_dir.mkdir()
     real_db = tmp_path / "real_sns.db"
-    with sqlite3.connect(real_db) as db:
+    with contextlib.closing(sqlite3.connect(real_db)) as db:
         db.execute("CREATE TABLE SnsTimeLine(tid INTEGER PRIMARY KEY, user_name BLOB, content TEXT)")
         xml_bad_ts = (
             "<SnsDataItem><TimelineObject>"
@@ -751,21 +763,22 @@ def test_media_traversal_symlinks_and_media_crypto_bounds(tmp_path: Path, monkey
 
     assert media_crypto._xor_bytes(b"\x12\x34\x56", 0xAB) == bytes(b ^ 0xAB for b in b"\x12\x34\x56")
 
-    with tempfile.TemporaryDirectory() as td:
-        pcm = Path(td) / "v.pcm"
-        silk = Path(td) / "v.silk"
-        samples = [int(5000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(1600)]
-        pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
-        pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
-        silk_bytes = silk.read_bytes()
+    if pilk is not None:
+        with tempfile.TemporaryDirectory() as td:
+            pcm = Path(td) / "v.pcm"
+            silk = Path(td) / "v.silk"
+            samples = [int(5000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(1600)]
+            pcm.write_bytes(struct.pack("<" + "h" * len(samples), *samples))
+            pilk.encode(str(pcm), str(silk), pcm_rate=16000, tencent=True)
+            silk_bytes = silk.read_bytes()
 
-    for bad_rate in (0, -1, 7999, 192001, True):
-        with pytest.raises(ValueError):
-            media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "x.wav", sample_rate=bad_rate)  # type: ignore[arg-type]
+        for bad_rate in (0, -1, 7999, 192001, True):
+            with pytest.raises(ValueError):
+                media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "x.wav", sample_rate=bad_rate)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(media_crypto, "MAX_PCM_BYTES", 100)
-    with pytest.raises(media_crypto.MediaDecodeError, match="maximum allowed size"):
-        media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "too_big.wav", sample_rate=16000)
+        monkeypatch.setattr(media_crypto, "MAX_PCM_BYTES", 100)
+        with pytest.raises(media_crypto.MediaDecodeError, match="maximum allowed size"):
+            media_crypto.decode_silk_to_wav(silk_bytes, tmp_path / "too_big.wav", sample_rate=16000)
 
 
 # ---------------------------------------------------------------------------
@@ -859,7 +872,7 @@ def test_favorites_and_dossier_bytes_recursion_symlinks_and_malformed(tmp_path: 
     deep_xml = ("<a>" * 2000) + "deep" + ("</a>" * 2000)
     group_xml = b"wxid_alice:\n<favitem><title>Group Fav</title><fromusr>wxid_alice</fromusr></favitem>"
 
-    with sqlite3.connect(real_fav) as db:
+    with contextlib.closing(sqlite3.connect(real_fav)) as db:
         db.execute(
             "CREATE TABLE fav_db_item(local_id INT, server_id INT, type INT, update_time INT, content BLOB, source_id TEXT, fromusr BLOB, realchatname TEXT, star INT);"
         )

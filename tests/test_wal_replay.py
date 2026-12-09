@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 import os
 import sqlite3
 import struct
+import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 from unittest.mock import MagicMock, patch
@@ -94,7 +96,7 @@ def _make_plain_wal_pages(tmp_path: Path, sql_batches: List[str]) -> Tuple[bytes
     """Create a real SQLite WAL database and return (initial_db_bytes, [(pgno, plain_page, db_size)])."""
     db_path = tmp_path / "wal_gen.db"
     create_empty_sqlite_db_with_reserve(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA wal_autocheckpoint=0;")
         conn.executescript(sql_batches[0])
@@ -103,7 +105,7 @@ def _make_plain_wal_pages(tmp_path: Path, sql_batches: List[str]) -> Tuple[bytes
 
     base_bytes = db_path.read_bytes()
 
-    with sqlite3.connect(db_path) as conn:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
         conn.execute("PRAGMA wal_autocheckpoint=0;")
         for stmt in sql_batches[1:]:
             conn.executescript(stmt)
@@ -274,7 +276,8 @@ def test_incremental_wal_sync_equivalence_growth_and_fallback(tmp_path: Path):
     assert res1.status == SyncStatus.SYNCED
     state_file = Path(str(dst_db) + ".syncstate.json")
     assert state_file.is_file()
-    assert state_file.stat().st_mode & 0o777 == 0o600
+    if sys.platform != "win32":
+        assert state_file.stat().st_mode & 0o777 == 0o600
 
     # 2. Encrypt WAL frames with same DB salt/mac_key and attach -wal
     mac_key = derive_mac_key(key, salt)
@@ -319,9 +322,10 @@ def test_incremental_wal_sync_equivalence_growth_and_fallback(tmp_path: Path):
     full_dst = full_dec_dir / "chat.db"
     assert sync_database_file(entry_wal, full_dst, key, force=True).status == SyncStatus.SYNCED
 
-    with sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True) as inc_conn, sqlite3.connect(
-        f"file:{full_dst}?mode=ro", uri=True
-    ) as full_conn:
+    with (
+        contextlib.closing(sqlite3.connect(f"{dst_db.resolve().as_uri()}?mode=ro", uri=True)) as inc_conn,
+        contextlib.closing(sqlite3.connect(f"{full_dst.resolve().as_uri()}?mode=ro", uri=True)) as full_conn,
+    ):
         assert inc_conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
         assert inc_conn.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM items;").fetchone() == (
             full_conn.execute("SELECT COUNT(*), MIN(id), MAX(id) FROM items;").fetchone()
@@ -360,7 +364,8 @@ def test_crypto_custom_page_size_reserve_and_strict_checks(tmp_path: Path):
 
         enc = tmp_path / f"enc_{page_size}_{reserve}.db"
         encrypt_database(plain, enc, key, salt=salt, page_size=page_size, reserve=reserve)
-        assert enc.stat().st_mode & 0o777 == 0o600
+        if sys.platform != "win32":
+            assert enc.stat().st_mode & 0o777 == 0o600
 
         raw = enc.read_bytes()
         assert verify_page1_hmac(raw[:page_size], key, page_size=page_size, reserve=reserve) is True
@@ -409,6 +414,7 @@ def test_sync_audit_hardening(tmp_path: Path):
         setattr(ptr_ref._obj, "value", 0x1234) or 1
     )
     with (
+        patch("wechat_mcp.crypto.sync._SQLCIPHER_LIB_PATHS", (str(tmp_path / "libsqlcipher.dylib"),)),
         patch("wechat_mcp.crypto.sync.Path.is_file", return_value=True),
         patch("wechat_mcp.crypto.sync.ctypes.CDLL", return_value=mock_lib),
     ):
@@ -523,8 +529,9 @@ def test_concurrent_sync_same_destination_target_lock(tmp_path: Path):
 
     assert all(r.status in (SyncStatus.SYNCED, SyncStatus.UP_TO_DATE) for r in results)
     assert dst_db.is_file()
-    assert Path(str(dst_db) + ".syncstate.json").stat().st_mode & 0o777 == 0o600
-    with sqlite3.connect(f"file:{dst_db}?mode=ro", uri=True) as conn:
+    if sys.platform != "win32":
+        assert Path(str(dst_db) + ".syncstate.json").stat().st_mode & 0o777 == 0o600
+    with contextlib.closing(sqlite3.connect(f"{dst_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
         assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
         assert conn.execute("SELECT v FROM t;").fetchall() == [("concurrent",)]
     assert list(dst_db.parent.glob(".wxmcp_sync_*")) == []

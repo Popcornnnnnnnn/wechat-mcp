@@ -278,7 +278,12 @@ def _open_regular_nofollow(path: Path, max_bytes: int = MAX_DOC_BYTES) -> Tuple[
             f"Document exceeds maximum allowed size ({st_link.st_size} > {max_bytes} bytes)"
         )
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:

@@ -192,13 +192,13 @@ def test_f1_05_all_keys_json_atomic_write_and_merge(tmp_path: Path):
 
     # New key to merge
     new_data = {"message/message_1.db": "b" * 64}
-    with open(keys_file, "r+", encoding="utf-8") as f:
+    with open(keys_file, "r", encoding="utf-8") as f:
         existing = json.load(f)
-        existing.update(new_data)
-        # Atomic replace via temp file
-        tmp_keys = keys_file.with_suffix(".tmp")
-        tmp_keys.write_text(json.dumps(existing, indent=2), encoding="utf-8")
-        tmp_keys.replace(keys_file)
+    existing.update(new_data)
+    # Atomic replace via temp file after closing the source handle
+    tmp_keys = keys_file.with_suffix(".tmp")
+    tmp_keys.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    tmp_keys.replace(keys_file)
 
     loaded = json.loads(keys_file.read_text(encoding="utf-8"))
     assert len(loaded) == 2
@@ -1105,6 +1105,10 @@ def test_f12_02_mcp_client_config_updater(tmp_path: Path):
     assert updated["mcpServers"]["wechat"]["args"] == ["mcp"]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX SIGTERM graceful handler test; Windows TerminateProcess exits immediately",
+)
 def test_f12_03_legacy_service_graceful_stop():
     """F12-3: Graceful service termination via SIGTERM signal handler."""
     import signal

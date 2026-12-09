@@ -407,7 +407,13 @@ def decode_silk_to_wav(
                         wav_writer.writeframesraw(chunk)
                         remaining -= len(chunk)
 
-    fd = os.open(output_wav, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(
+        output_wav,
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0),
+    )
     try:
         fh = os.fdopen(fd, "rb")
     except BaseException:
