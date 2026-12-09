@@ -743,6 +743,8 @@ def keys(
 @click.option("--debounce-ms", type=int, default=300, show_default=True, help="Coalesce window (ms) for WAL write bursts in --watch mode")
 @click.option("--fallback-interval", type=float, default=15.0, show_default=True, help="Fallback stat/rescan check interval (seconds) in --watch mode")
 @click.option("--full-sync-interval", type=float, default=300.0, show_default=True, help="Periodic full sync interval (seconds) in --watch mode")
+@click.option("--triggers/--no-triggers", default=False, show_default=True, help="Evaluate config-driven read-only triggers after each watch sync cycle")
+@click.option("--triggers-file", type=click.Path(dir_okay=False), default=None, help="Optional JSON file containing read-only trigger rules")
 @click.option("--status-file", type=click.Path(dir_okay=False), default=None, help="Optional atomic status file path for aggregate sync counts")
 @click.option("--db-dir", type=click.Path(), default=None, help="Source db_storage directory")
 @click.option("--keys", "-k", type=click.Path(), default=None, help="Path to keys.json")
@@ -758,6 +760,8 @@ def sync(
     debounce_ms: int,
     fallback_interval: float,
     full_sync_interval: float,
+    triggers: bool,
+    triggers_file: str | None,
     status_file: str | None,
     db_dir: str | None,
     keys: str | None,
@@ -789,12 +793,47 @@ def sync(
             except (ValueError, OSError):
                 pass
 
+        trigger_engine = None
+        trigger_reader = None
+        if triggers or triggers_file:
+            from wechat_mcp.db.reader import HistoryReader
+            from wechat_mcp.privacy import PrivacyPolicy
+            from wechat_mcp.watcher.triggers import WatchTriggerEngine, load_trigger_rules
+
+            rule_src = (
+                Path(triggers_file).expanduser()
+                if triggers_file
+                else (cfg.config_file or (Path.home() / ".config/wechat-mcp/config.json"))
+            )
+            try:
+                loaded_rules = load_trigger_rules(rule_src)
+                if loaded_rules:
+                    trigger_reader = HistoryReader(cfg.decrypted_dir)
+                    trigger_engine = WatchTriggerEngine(
+                        trigger_reader,
+                        loaded_rules,
+                        self_wxid=cfg.wxid,
+                        privacy_policy=PrivacyPolicy.from_env_and_config(cfg),
+                    )
+            except Exception as exc:
+                click.secho(f"  Warning: could not initialize watch triggers: {exc}", fg="yellow")
+
         def _on_cycle(cycle_summary: Any, reason: str) -> None:
             click.echo(
                 f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {reason}: "
                 f"synced={cycle_summary.synced} up_to_date={cycle_summary.up_to_date} "
                 f"skipped={cycle_summary.skipped} failed={cycle_summary.failed}"
             )
+            if trigger_engine is not None and trigger_reader is not None:
+                try:
+                    trigger_reader.refresh()
+                    t_res = trigger_engine.evaluate_once()
+                    if t_res.get("fired"):
+                        click.echo(
+                            f"  triggers: matched={t_res['matched']} fired={t_res['fired']}"
+                        )
+                except Exception as exc:
+                    click.echo(f"  triggers warning: {exc}", err=True)
 
         click.echo(
             f"Starting continuous incremental sync watcher (core_only={core_only}, "
@@ -813,6 +852,8 @@ def sync(
                 on_cycle=_on_cycle,
             )
         finally:
+            if trigger_reader is not None and hasattr(trigger_reader, "shards"):
+                trigger_reader.shards.close()
             for sig, prev in prev_handlers.items():
                 if prev is None:
                     continue
@@ -4807,6 +4848,120 @@ def daemon_status(
             f"(total={last_sync.get('total')}, synced={last_sync.get('synced')}, "
             f"up_to_date={last_sync.get('up_to_date')}, failed={last_sync.get('failed')})"
         )
+
+
+@main.command("open-loops")
+@click.option("--days", type=int, default=14, show_default=True, help="Lookback window in days (1-90)")
+@click.option("--limit", type=int, default=30, show_default=True, help="Maximum open loops returned")
+@click.option("--session", default=None, help="Restrict scan to one session name or wxid")
+@click.option("--no-groups", is_flag=True, default=False, help="Exclude group @mentions and group commitments")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def open_loops_cmd(
+    ctx: click.Context,
+    days: int,
+    limit: int,
+    session: Optional[str],
+    no_groups: bool,
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """List pending DM questions, unaddressed group @mentions, and open commitments."""
+    from wechat_mcp.db.open_loops import OpenLoopsTracker, format_open_loops_markdown
+    from wechat_mcp.privacy import PrivacyPolicy
+
+    cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        tracker = OpenLoopsTracker(reader, self_wxid=cfg.wxid if cfg else None)
+        res = tracker.scan(
+            days=days,
+            limit=limit,
+            include_groups=not no_groups,
+            privacy_policy=policy,
+            session_filter=session,
+        )
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(format_open_loops_markdown(res))
+
+
+@main.group("triggers")
+def triggers_group() -> None:
+    """Inspect and evaluate config-driven read-only watch triggers."""
+    pass
+
+
+@triggers_group.command("check")
+@click.option("--rules", "rules_file", type=click.Path(dir_okay=False), default=None, help="JSON file with 'triggers' list (defaults to config.json)")
+@click.option("--dry-run", is_flag=True, default=False, help="Evaluate without dispatching actions or mutating trigger-state.json")
+@click.option("--backfill-seconds", type=int, default=0, show_default=True, help="On cold start, scan this many trailing seconds instead of seeding")
+@click.option("--state-file", type=click.Path(dir_okay=False), default=None, help="Path to persistent trigger cursor/cooldown JSON")
+@click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
+@click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
+@click.pass_context
+def triggers_check_cmd(
+    ctx: click.Context,
+    rules_file: Optional[str],
+    dry_run: bool,
+    backfill_seconds: int,
+    state_file: Optional[str],
+    db_dir: Optional[str],
+    config: Optional[str],
+    as_json: bool,
+) -> None:
+    """Evaluate read-only watch triggers once against decrypted messages."""
+    from wechat_mcp.privacy import PrivacyPolicy
+    from wechat_mcp.watcher.triggers import WatchTriggerEngine, load_trigger_rules
+
+    cfg, _data_dir, reader = _load_reader_context(ctx, db_dir, config=config)
+    try:
+        src = (
+            Path(rules_file).expanduser()
+            if rules_file
+            else ((cfg.config_file if cfg else None) or (Path.home() / ".config/wechat-mcp/config.json"))
+        )
+        rules = load_trigger_rules(src)
+        policy = PrivacyPolicy.from_env_and_config(cfg)
+        engine = WatchTriggerEngine(
+            reader,
+            rules,
+            state_path=state_file,
+            self_wxid=cfg.wxid if cfg else None,
+            privacy_policy=policy,
+            dry_run=dry_run,
+            backfill_seconds=backfill_seconds,
+        )
+        res = engine.evaluate_once()
+        res["rules_loaded"] = len(rules)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    finally:
+        if hasattr(reader, "shards") and hasattr(reader.shards, "close"):
+            reader.shards.close()
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"Triggers (rules={res['rules_loaded']}, seeded={res['seeded']}, "
+        f"scanned={res['scanned_sessions']}, matched={res['matched']}, fired={res['fired']})"
+    )
+    for ev in res.get("events", []):
+        click.echo(
+            f"  [{ev['rule']} -> {ev['outcome']}] ({ev['session_display_name']}) "
+            f"{ev['sender']}: {ev['preview']}"
+        )
+
 
 
 if __name__ == "__main__":
