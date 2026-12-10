@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **CI:** Pull requests and `main` run macOS tests on Python 3.10 and 3.13. Python 3.11 and 3.12 run daily. Lint and packaging run on Ubuntu. Tagged releases check the version, build, and publish without repeating the full pytest suite.
+- **WeChat 4.2.1 read path:** Document a local read-only check of WeChat 4.2.1 build 270604. `doctor` passed, and Moments cache paths `business/sns/bkg` and `cache/.../Sns/Video` are still present.
+- **4.2+ outbound default:** Document official iLink plus `send --stage` as the default send path. Desktop `wxsend` stays on 4.0/4.1.
 
 ## [0.7.0] - 2026-12-10
 
