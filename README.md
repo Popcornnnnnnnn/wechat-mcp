@@ -91,7 +91,7 @@ macOS (WeChat 4.0 / 4.1 / 4.2) remains the primary full-featured platform. **Win
    uv tool install popcornnn-wechat-mcp   # or: uvx popcornnn-wechat-mcp mcp --demo
    pip install popcornnn-wechat-mcp
    # or directly from the GitHub Release wheel:
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.6.0/popcornnn_wechat_mcp-0.6.0-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.7.0/popcornnn_wechat_mcp-0.7.0-py3-none-any.whl
    # or from source:
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # or: uv pip install -e ".[dev]"
