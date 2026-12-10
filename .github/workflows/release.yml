@@ -23,7 +23,9 @@ permissions:
 
 jobs:
   build-and-verify:
-    runs-on: macos-15
+    # Pure-Python wheel. Keep this off macos-15 so a tag is not stuck behind the test matrix.
+    # The full pytest suite stays on pull-request CI.
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,16 +35,13 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build, lint, and test dependencies
+      - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev,media]" ruff
+          pip install -e . ruff build
 
       - name: Run Ruff lint gate
         run: ruff check src tests
-
-      - name: Run full pytest suite
-        run: pytest -q
 
       - name: Verify pyproject.toml, server.json, package version, and release tag
         run: |
