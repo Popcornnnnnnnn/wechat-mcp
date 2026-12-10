@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **CI:** Pull requests and `main` run macOS tests on Python 3.10 and 3.13. Python 3.11 and 3.12 run daily. Lint and packaging run on Ubuntu. Tagged releases check the version, build, and publish without repeating the full pytest suite.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

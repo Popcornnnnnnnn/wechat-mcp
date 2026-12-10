@@ -4,7 +4,7 @@ Thank you for helping improve `wechat-mcp`. All contributions are licensed under
 
 ## Development Setup
 
-Requirements: macOS (CI targets `macos-15`), Python `>=3.10` (tested on `3.10`–`3.13`), and `uv` or `pip`.
+Requirements: macOS (CI targets `macos-15`), Python `>=3.10` (pull requests test `3.10` and `3.13`; `3.11` and `3.12` run daily), and `uv` or `pip`.
 
 ```bash
 git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git
