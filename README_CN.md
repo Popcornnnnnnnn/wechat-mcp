@@ -42,7 +42,7 @@ flowchart LR
 - **会前人物简报、收藏解析与多模态 FTS5 检索**：本地离线整合私聊、共群、朋友圈、共享文件、撤回记录与未闭环事项（`dossier`）；安全解析 `favorite.db` 收藏（`favorites`）；支持聊天增量全文索引、Apple Vision 图片 OCR、PDFKit/Office 文档正文解析与 Whisper/自定义本地语音转写索引（`index --chats --images --voice --files` / `find`）。
 - **原生 MCP 资源与提示词模板**：在保持 48 工具精简 Schema 的同时，提供 `wechat-core://dossier/{contact}`、`wechat-core://open-loops`、`wechat-core://open-loops/{days}`、`wechat-core://favorites`、`wechat-core://index/stats` 等只读资源，以及 `pre_meeting_brief`、`open_loops_triage`、`search_multimodal_recall`、`group_digest` 等提示词模板。
 - **双信号防撤回与链接摘要**：结合 `sysmsg` 与消息消失对比留存撤回内容，并提供群聊链接 4 阶段摘要管线。
-- **开源发送配套桥接**：受控外发（`send` / `send --stage` 草稿暂存 / `reply` / `send-queue`，支持 `draft_only=True`）可搭配独立开源发送桥 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)（`v0.3.0+`），支持 4.0/4.1 桌面端 OCR 校验投递（`wxsend`）与 4.2+ 官方 1:1 `iLink / ClawBot` 手机主人助手（`/unread`、`/open-loops`、`/summary`、`/find`、`/dossier`、`/recalls`）。
+- **开源发送配套桥接**：外发默认关闭，配好适配器后才启用。微信 4.2+ 的默认路径是官方 1:1 iLink Bot（`wechat-mcp setup --outbound --outbound-mode ilink`，也是安装向导的默认值）加上 `wechat-mcp send <target> "..." --stage`，只把草稿放进输入框，不代按发送。桌面 `wxsend` 留在 4.0/4.1。配套桥为 [Popcornnnnnnnn/wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)（`v0.3.0+`）。
 
 ### 功能兼容性与使用前提（macOS 微信 4.0 / 4.1 / 4.2）
 
@@ -50,11 +50,11 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | **聊天记录、通讯录、群成员、收藏、人物简报、防撤回** | 支持 | 支持 | 支持 | 需授予终端/IDE **完全磁盘访问权限**，并先通过 `keys.json` 提供 SQLCipher 4 数据库密钥（`wechat_mcp.crypto.decrypt`）。 |
 | **数据库密钥提取（`keys`）** | Mach VM / LLDB / Shadow / BYOK | Mach VM / LLDB / Shadow / BYOK | LLDB / Shadow / BYOK | 官方签名版微信启用了 **Hardened Runtime**（无 `get-task-allow`），在默认开启 SIP 的系统上无法直接挂载 LLDB；放宽 SIP 调试限制后，微信 4.1 现已支持 `keys --method vm` 直接从已登录进程活体扫描 WCDB 2.x 32 字节 XOR 掩码 `codec_ctx` 密钥，**无需重启或重登**。在开启 SIP 的机器上，可使用 `keys --shadow-bootstrap`（APFS 影子副本取钥，注：锁定旧版 4.1 在冷启动新登录时可能遇到服务端旧版本弹窗拦截）、`keys --passphrase-hex` 或 `keys --discover-external` / `keys --import`（兼容 `wxkey`、`wechat-cli`、`wcdb-key-tool`、`greenbubbles`）验证并导入密钥。 |
-| **朋友圈（`sns.db` 读取与 ISAAC-64 解密）** | 若存在 `sns.db` | 已实测（4.1.12） | 表结构兼容 | `sync --refresh` 通过 macOS 辅助功能发送 **`Cmd+4`** 刷新时间线；`moments_cache_export` 使用的本地缓存路径（`business/sns/bkg`、`cache/.../Sns/Video`）已在 4.1.12 验证，新版 4.2.x 若调整缓存目录可能需适配。 |
+| **朋友圈（`sns.db` 读取与 ISAAC-64 解密）** | 若存在 `sns.db` | 已实测（4.1.12） | 已实测（4.2.1 build 270604） | `sync --refresh` 通过 macOS 辅助功能发送 **`Cmd+4`** 刷新时间线。`moments_cache_export` 的 `business/sns/bkg` 与 `cache/.../Sns/Video` 已在 4.1.12 验证，并在微信 4.2.1 build 270604 上仍然存在。 |
 | **聊天图片（`image_derive` 与 Apple Vision OCR）** | 自动（`V1` 固定密钥） | 自动（`V2` 离线推导） | 自动（`V2` 离线推导） | 仅处理本地已缓存文件（不从腾讯服务器拉取）。明文 / V1 / XOR 自动解码；4.1/4.2 **V2 `.dat`** 可直接依据本地 `kvcomm` 元数据离线推导并校验 AES/XOR 密钥（`wechat-mcp keys --image-keys-only`），也支持通过 `WECHAT_IMAGE_AES_KEY` 手动覆盖。 |
 | **聊天语音（`audio_derive` 与本地转文字）** | 支持 | 支持 | 支持 | SILK v3→WAV 解码依赖可选扩展 `popcornnn-wechat-mcp[media]`（`pilk`，**自 `v0.2.1` 起已随 Homebrew Bottle 内置**；Windows 默认无预编译 wheel）；`OPUS_RAW_V1` 语音流可通过系统 `libopus` 解码为 WAV；语音索引需配置本地 Whisper `ggml-*.bin` 模型（`WECHAT_WHISPER_MODEL`）或自定义 `WECHAT_TRANSCRIBE_CMD`。 |
 | **聊天视频（`media_export`）** | 支持 | 支持 | 支持 | 将本地 `msg/video/` 中已下载的 `.mp4` 原样导出为私有文件（`0600`）供 Agent 读取。需先在微信中打开/缓存视频；`wechat-mcp index` 暂不自动抽取视频帧或音轨建索引。 |
-| **发消息与自动回复（`send` / `reply` / `send-queue`）** | 外置适配器 | 外置适配器 | 外置适配器 | **默认严格只读；启用后默认开启发送护栏。** 外发必须显式配置外部适配器（可配合开源发送桥 [wechat-send-bridge](https://github.com/Popcornnnnnnnn/wechat-send-bridge)），并默认启用白名单限制（仅允许 `filehelper` 与显式配置的 `WECHAT_SEND_ALLOWED_TARGETS`）、禁止群聊与 XML 载荷、正文 ≤500 字、SQLite 原子限流配额（单会话 `10s`、全局 `3s`、`3/分钟`、`25/小时`、`120/天`）、重复/群发去重、可选静默时段与人工审批队列（`send-queue`）及连续 2 次失败自动熔断暂停。护栏旨在降低误发、突发流量与失控循环风险，**并不承诺完全规避平台风控**；详见 [docs/REPLY.md](docs/REPLY.md)。 |
+| **发消息与自动回复（`send` / `reply` / `send-queue`）** | 桌面 `wxsend` | 桌面 `wxsend` | iLink + 草稿 | **未配置前只读。** 4.2+ 走官方 iLink（`setup --outbound --outbound-mode ilink`）和 `send --stage`：草稿进入输入框，由人按下发送。`wxsend` 是 4.0/4.1 的路径；微信 4.2 的窗口共享限制使它不可用。白名单仅 `filehelper` 与 `WECHAT_SEND_ALLOWED_TARGETS`，默认禁群、禁 XML，正文 ≤500 字，原子配额（单会话 `10s`、全局 `3s`、`3/分钟`、`25/小时`、`120/天`），去重、可选静默时段、`send-queue` 审批，以及连续 2 次失败暂停。这些限制减少误发，不能消除平台风险。详见 [docs/REPLY.md](docs/REPLY.md)。 |
 
 ### Windows Phase 1 支持与限制
 
@@ -103,7 +103,7 @@ macOS（微信 4.0 / 4.1 / 4.2）仍是主支持的全功能平台。**Windows P
 wechat-mcp doctor                                        # 一键检查完全磁盘访问权限、SIP/LLDB、逐库 Page 1 HMAC、4.2+ 与桥接健康
 wechat-mcp setup --interactive                           # 交互式冷启动向导（密钥/沙盒/客户端 + 可选 iLink 桥接）
 wechat-mcp setup --verify                                # 只读数据可读性冒烟校验
-wechat-mcp setup --outbound --outbound-mode ilink        # 配置本地回环外发桥与白名单（WeChat 4.2+ 推荐 iLink Bot）
+wechat-mcp setup --outbound --outbound-mode ilink        # 4.2+ 默认：本机官方 iLink Bot
 wechat-mcp setup --client claude-desktop --demo --write  # 可选：30 秒免 SIP / 免真实数据试用内置沙盒
 wechat-mcp setup --client claude-desktop --write         # 自动写入 Claude Desktop / Cursor / Antigravity 配置
 wechat-mcp info                                          # 识别当前微信账号与存储路径
@@ -121,7 +121,7 @@ wechat-mcp timeline --limit 50 --redact                  # 跨会话统一时间
 wechat-mcp import-zip ./wechat-export.zip --json         # 导入合并转发 ZIP 到私有 SQLite + FTS5
 wechat-mcp report daily --days 7 --redact -o digest.html # 生成零依赖交互式 HTML 日报
 wechat-mcp export obsidian --session wxid_alice -o vault # 私有导出 Obsidian Markdown (0600/0700)
-wechat-mcp send filehelper "草稿预览" --stage            # 仅暂存草稿或进入审批队列，不直接发出
+wechat-mcp send filehelper "草稿预览" --stage            # 4.2+ 默认发送：只暂存草稿，不代按发送
 wechat-mcp mcp --transport stdio                         # 启动 FastMCP stdio 服务（可加 --demo / --core-only）
 wechat-mcp api                                           # 启动 REST API (127.0.0.1:8300)
 wechat-mcp recall --interval 2.0                         # 持续防撤回监控
