@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 - **Windows Phase 1 portability & `windows-latest` CI:** Guarded POSIX-only calls and permissions, adopted SQLite URI file paths, added Windows `Documents\xwechat_files` and registry storage discovery, guarded optional `pilk` imports, and enabled `windows-latest` CI testing covering pure-Python SQLCipher 4 decryption, BYOK key import, multi-shard queries, REST API, MCP server, `demo`, and wheel smoke checks (#32, #33).
 - **Cross-platform `platform/` seams & `crypto/kdf.py`:** Extracted `src/wechat_mcp/platform/` (`paths.py`, `fs.py`, `secrets.py`, `notifier.py`, `process.py`) and standalone `src/wechat_mcp/crypto/kdf.py`, cut reverse module dependencies, and added interruptible polling fallback when `kqueue` is unavailable (#33, #37).
@@ -21,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **P1 privacy, shard, config, and CLI/doctor fixes:** Guarded `moments_cache_export` with privacy filtering, fixed `TimelineReader` to read overflow shards, redacted `summary_api_key` in `Config.to_dict()` (`summary_api_key_configured` boolean), moved `find_wechat_pid` into `platform/process.py` (Windows-safe, returns `None` on Windows), fixed `popcornnn-wechat-mcp[media]` hints in `doctor`, and hardened sync, triggers, and shard edge cases (#32, #33, #37).
+- **Recall watcher:** `sync --watch` waits the full `debounce_ms` instead of capping that sleep at 1 second, and recall scans skip databases whose file signature has not changed. `Tuple` is imported for those signature annotations so Ruff F821 passes (#39).
 
 ## [0.6.0] - 2026-12-09
 
@@ -158,7 +161,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FastMCP server (40 tools: 30 `wechat_core_*` + 10 legacy aliases) with `wechat.core.v1` envelopes, PII redaction, and `wechat-core://events/{group}` push subscriptions.
 - FastAPI REST service (`:8300`), `kqueue` vnode file watcher with `EventJournal`, dual-signal anti-recall archive, 4-stage group link summary pipeline, and automated sanitization test suite.
 
-[Unreleased]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Popcornnnnnnnn/wechat-mcp/compare/v0.4.1...v0.5.0

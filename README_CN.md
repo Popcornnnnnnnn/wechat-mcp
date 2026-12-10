@@ -90,7 +90,7 @@ macOS（微信 4.0 / 4.1 / 4.2）仍是主支持的全功能平台。**Windows P
    uv tool install popcornnn-wechat-mcp   # 或直接沙盒试用：uvx popcornnn-wechat-mcp mcp --demo
    pip install popcornnn-wechat-mcp
    # 或直接从 GitHub Release wheel 安装：
-   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.6.0/popcornnn_wechat_mcp-0.6.0-py3-none-any.whl
+   uv tool install https://github.com/Popcornnnnnnnn/wechat-mcp/releases/download/v0.7.0/popcornnn_wechat_mcp-0.7.0-py3-none-any.whl
    # 或源码安装：
    git clone https://github.com/Popcornnnnnnnn/wechat-mcp.git && cd wechat-mcp
    pip install .                # 或使用 uv: uv pip install -e ".[dev]"
