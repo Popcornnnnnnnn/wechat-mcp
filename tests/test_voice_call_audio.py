@@ -1476,6 +1476,21 @@ def test_live_failure_redacts_restores_and_closes(live_call, scenario):
         assert not payload["usage_finalized"]
 
 
+def test_live_transcript_groups_overlapping_speech_by_speaker():
+    backend = live.LiveBackend(None, "bailin", print, False)
+    for role, text, start, end in (
+        ("caller", "你是真", 1000, 1400), ("assistant", "我不是", 1300, 1600),
+        ("caller", "人吗", 1400, 1800), ("assistant", "真人", 1700, 2000),
+        ("caller", " ", 5000, 5100), ("caller", "好的", 5100, 5400),
+    ):
+        backend._add_text(role, {"delta": text, "start_ms": start, "end_ms": end}, "key")
+    assert backend.transcript == [
+        {"role": "caller", "text": "你是真人吗"},
+        {"role": "assistant", "text": "我不是真人"},
+        {"role": "caller", "text": "好的"},
+    ]
+
+
 def test_live_error_event_does_not_end_the_call(live_call):
     live_call.scenario = "server_error"
     result, payload = live_call.invoke()

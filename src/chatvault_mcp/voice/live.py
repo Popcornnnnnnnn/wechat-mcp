@@ -38,6 +38,7 @@ RATE = 24000
 _FRAME_SECONDS = 0.05
 _FRAME_BYTES = 2400  # 50 ms, mono PCM16
 _CLOSE_TIMEOUT = 3.0
+_TURN_GAP_MS = 1200
 GREETING = "喂，你好，我是机主的 AI 助理，请问有什么事？"
 _PROMPT = """你是机主的 AI 语音助理，正在替机主接一通微信语音电话。全程说自然、口语化的普通话，像一个干练亲切的年轻同事，不要播音腔，不要客服腔。每次只说一两句短话。
 
@@ -129,6 +130,7 @@ class LiveBackend:
         self._socket = None
         self._receiver = None
         self._queue = bytearray()
+        self._turns = {}  # role -> (transcript item, end_ms)
         self._ready = False
 
     def result(self) -> dict:
@@ -172,7 +174,7 @@ class LiveBackend:
         self.caller_utterances = [m["text"] for m in self.transcript if m["role"] == "caller"]
         self.assistant_replies = [m["text"] for m in self.transcript if m["role"] == "assistant"]
         outcome.transcript = "\n".join(f"{m['role']}: {m['text']}" for m in self.transcript)
-        raw = "；".join(self.caller_utterances).strip()
+        raw = "；".join(text.strip() for text in self.caller_utterances)
         if raw:
             self.urgent = classify_urgency(raw)
             self.summary_text = ("紧急：" if self.urgent else "非紧急：") + raw[:180] + "（原始转写，可能有误）"
@@ -291,10 +293,7 @@ class LiveBackend:
                 self._queue.extend(base64.b64decode(event["delta"], validate=True))
             elif kind in ("session.input_transcript.delta", "session.output_transcript.delta"):
                 role = "caller" if kind.startswith("session.input") else "assistant"
-                if not self.transcript or self.transcript[-1]["role"] != role:
-                    self.transcript.append({"role": role, "text": ""})
-                item = self.transcript[-1]
-                item["text"] = (item["text"] + event["delta"]).replace(key, "[redacted]")
+                self._add_text(role, event, key)
             elif kind in ("session.usage.updated", "session.closed"):
                 if isinstance(event.get("usage"), dict):
                     self.usage = _scrub(event["usage"], key)
@@ -302,6 +301,23 @@ class LiveBackend:
                     self.finalized = True
                     self.server_reason = str(event.get("reason", "unknown")).replace(key, "[redacted]")
                     return
+
+    def _add_text(self, role, event, key):
+        """Group by each speaker's own pauses, because both can talk at once."""
+        start, end = event.get("start_ms"), event.get("end_ms")
+        timed = isinstance(start, (int, float)) and isinstance(end, (int, float))
+        item, last_end = self._turns.get(role, (None, None))
+        if timed and last_end is not None:
+            joined = start - last_end < _TURN_GAP_MS
+        else:
+            joined = bool(self.transcript) and self.transcript[-1] is item
+        if not joined:
+            if not event["delta"].strip():
+                return
+            item = {"role": role, "text": ""}
+            self.transcript.append(item)
+        item["text"] = (item["text"] + event["delta"]).replace(key, "[redacted]")
+        self._turns[role] = (item, end if timed else None)
 
     async def _stream(self):
         try:
