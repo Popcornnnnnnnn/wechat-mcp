@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+from functools import lru_cache
 import sys
 from typing import Dict, List, Optional
 
@@ -57,6 +58,7 @@ class CoreAudioDevice:
     uid: str = ""
 
 
+@lru_cache(maxsize=1)
 def _load():
     if sys.platform != "darwin":
         raise RuntimeError("CoreAudio is only available on macOS")
@@ -136,6 +138,56 @@ def _get_cfstring_property(ca, cf, device_id: int, selector: int) -> str:
         return _cfstring_to_str(cf, ref)
     finally:
         cf.CFRelease(ref)
+
+
+@dataclass(frozen=True)
+class WeChatAudio:
+    mic_pid: int = 0
+    outputs: tuple[int, ...] = ()
+
+
+def _uints(ca, obj: int, selector: str, scope: int = _SCOPE_GLOBAL) -> tuple[int, ...]:
+    addr = _PropertyAddress(_fourcc(selector), scope, _ELEMENT_MAIN)
+    size = ctypes.c_uint32()
+    if ca.AudioObjectGetPropertyDataSize(obj, ctypes.byref(addr), 0, None, ctypes.byref(size)):
+        raise RuntimeError(f"Cannot read CoreAudio {selector} size")
+    if not size.value:
+        return ()
+    values = (ctypes.c_uint32 * (size.value // 4))()
+    if ca.AudioObjectGetPropertyData(obj, ctypes.byref(addr), 0, None, ctypes.byref(size), values):
+        raise RuntimeError(f"Cannot read CoreAudio {selector}")
+    return tuple(values[:size.value // 4])
+
+
+@lru_cache(maxsize=1)
+def _proc_name():
+    proc_name = ctypes.CDLL("/usr/lib/libproc.dylib").proc_name
+    proc_name.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    proc_name.restype = ctypes.c_int
+    return proc_name
+
+
+def _is_wechat(pid: int) -> bool:
+    name = ctypes.create_string_buffer(256)
+    return bool(_proc_name()(pid, name, len(name))) and name.value == b"WeChat"
+
+
+def wechat_audio() -> Optional[WeChatAudio]:
+    """None means process objects are unavailable. An idle process has no mic PID."""
+    ca, _ = _load()
+    addr = _PropertyAddress(_fourcc("prs#"), _SCOPE_GLOBAL, _ELEMENT_MAIN)
+    if not ca.AudioObjectHasProperty(1, ctypes.byref(addr)):
+        return None
+    for obj in _uints(ca, 1, "prs#"):
+        try:
+            pid, = _uints(ca, obj, "ppid")
+        except (RuntimeError, ValueError):
+            # Other audio clients may disappear between enumeration and lookup.
+            continue
+        if pid and _is_wechat(pid) and any(_uints(ca, obj, "piri")):
+            outputs = _uints(ca, obj, "pdv#", _SCOPE_OUTPUT) if any(_uints(ca, obj, "piro")) else ()
+            return WeChatAudio(pid, outputs)
+    return WeChatAudio()
 
 
 def list_devices() -> List[CoreAudioDevice]:
@@ -258,6 +310,8 @@ def restore_output_volume_state(device_id: int, state: Dict[int, float]) -> bool
 
 __all__ = [
     "CoreAudioDevice",
+    "WeChatAudio",
+    "wechat_audio",
     "find_device",
     "get_default_device",
     "get_output_volume_state",

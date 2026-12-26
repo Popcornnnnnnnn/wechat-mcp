@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from chatvault_mcp.db.decompress import decompress_content
 from chatvault_mcp.db.embeddings import (
@@ -473,12 +473,14 @@ class WhisperCliTranscriber:
         language: str = "auto",
         prompt: str = "",
         timeout_seconds: int = 120,
+        runner: Optional[Callable] = None,
     ) -> None:
         self.binary = binary or shutil.which("whisper-cli") or _homebrew_whisper()
         self.model_path = _discover_whisper_model(model_path)
         self.language = language or "auto"
         self.prompt = " ".join(str(prompt or "").split())
         self.timeout_seconds = max(10, int(timeout_seconds))
+        self.runner = runner
 
     def available(self) -> bool:
         return bool(
@@ -512,7 +514,7 @@ class WhisperCliTranscriber:
             ]
             if self.prompt:
                 cmd += ["--prompt", self.prompt]
-            proc = subprocess.run(
+            proc = (self.runner or subprocess.run)(
                 cmd,
                 text=True,
                 capture_output=True,
@@ -533,9 +535,10 @@ class CommandTranscriber:
 
     name = "custom_command"
 
-    def __init__(self, cmd_template: str, timeout_seconds: int = 120) -> None:
+    def __init__(self, cmd_template: str, timeout_seconds: int = 120, *, runner: Optional[Callable] = None) -> None:
         self.cmd_template = (cmd_template or "").strip()
         self.timeout_seconds = max(10, int(timeout_seconds))
+        self.runner = runner
 
     @staticmethod
     def _split_command(cmd_template: str) -> List[str]:
@@ -570,7 +573,7 @@ class CommandTranscriber:
         if not has_placeholder:
             argv.append(str(wav_path))
         try:
-            proc = subprocess.run(
+            proc = (self.runner or subprocess.run)(
                 argv,
                 text=True,
                 capture_output=True,

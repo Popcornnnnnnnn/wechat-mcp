@@ -3298,7 +3298,13 @@ def calls_cmd(
 
 @main.command("call-assistant")
 @click.option("--capture-device", default="BlackHole 2ch", show_default=True, help="Loopback input device carrying the call audio")
-@click.option("--playback-device", default=None, help="Loopback output device for TTS injection (default: another virtual loopback)")
+@click.option("--route", type=click.Choice(["speaker", "loopback"]), default="speaker", show_default=True,
+              help="Use speakers and the physical mic. WeChat rejects the two-loopback route.")
+@click.option("--playback-device", default=None, help="TTS output (built-in speakers, or second loopback with --route loopback)")
+@click.option("--speaker-volume", type=click.FloatRange(0, 1, min_open=True), default=0.4, show_default=True,
+              help="Speaker volume during screening (0 < volume <= 1)")
+@click.option("--capture-gain-db", type=click.FloatRange(0, 60), default=32.0, show_default=True,
+              help="Caller gain in dB before limiting and PCM conversion")
 @click.option("--list-devices", is_flag=True, default=False, help="List ffmpeg capture/playback devices and exit")
 @click.option("--policy", type=click.Path(exists=True, dir_okay=False), default=None, help="Screening policy JSON file")
 @click.option("--caller", default=None, help="Caller wxid/name keys (comma-separated) for allowlist/human-only checks")
@@ -3320,10 +3326,10 @@ def calls_cmd(
 )
 @click.option("--max-seconds", type=int, default=None, help="Screening budget in seconds (default: policy value or 120)")
 @click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
-@click.option("--vad-rms", type=float, default=250.0, show_default=True, help="Speech energy threshold (RMS)")
-@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for call audio before speaking")
+@click.option("--vad-rms", type=float, default=350.0, show_default=True, help="Speech energy threshold (RMS)")
+@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for the WeChat mic before routing (older systems wait for audio)")
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
-@click.option("--switch-defaults/--no-switch-defaults", default=False, show_default=True, help="Route system default input/output through the virtual devices and restore on exit")
+@click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for --route loopback) and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
 @click.option("--log-transcript/--no-log-transcript", default=False, show_default=True, help="Include caller/assistant text in stderr logs")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -3332,6 +3338,9 @@ def call_assistant_cmd(
     ctx: click.Context,
     capture_device: str,
     playback_device: Optional[str],
+    route: str,
+    speaker_volume: float,
+    capture_gain_db: float,
     list_devices: bool,
     policy: Optional[str],
     caller: Optional[str],
@@ -3352,7 +3361,7 @@ def call_assistant_cmd(
     log_transcript: bool,
     as_json: bool,
 ) -> None:
-    """Human-answered call assistant using two virtual loopback devices (no UI automation)."""
+    """Answer manually. Pause other audio. The assistant is audible in the room."""
     import dataclasses
 
     from chatvault_mcp.db.multimodal_index import CommandTranscriber, WhisperCliTranscriber
@@ -3369,6 +3378,8 @@ def call_assistant_cmd(
         EnergyVad,
         VirtualAudioSession,
         choose_playback_device,
+        choose_speakers,
+        recover_audio_route,
         list_capture_devices,
         list_playback_devices,
         resolve_device,
@@ -3405,13 +3416,7 @@ def call_assistant_cmd(
     if sys.platform != "darwin":
         raise click.ClickException("call-assistant currently supports macOS virtual audio devices only")
     try:
-        captures = list_capture_devices()
-        playbacks = list_playback_devices()
-        capture_dev = resolve_device(capture_device, captures, kind="capture")
-        if playback_device:
-            playback_dev = resolve_device(playback_device, playbacks, kind="playback")
-        else:
-            playback_dev = choose_playback_device(capture_dev, playbacks)
+        recover_audio_route(DEFAULT_AUDIO_STATE_PATH)
     except AudioDeviceError as exc:
         raise click.ClickException(str(exc)) from exc
 
@@ -3441,14 +3446,38 @@ def call_assistant_cmd(
             "Pass --caller NAME[,NAME] for the allowlist checks, or use a policy JSON with allow_any=true explicitly."
         )
 
+    try:
+        captures = list_capture_devices()
+        playbacks = list_playback_devices()
+        capture_dev = resolve_device(capture_device, captures, kind="capture")
+        if playback_device:
+            playback_dev = resolve_device(playback_device, playbacks, kind="playback")
+        elif route == "speaker":
+            playback_dev = choose_speakers(playbacks)
+        else:
+            playback_dev = choose_playback_device(capture_dev, playbacks)
+        session = VirtualAudioSession(
+            capture_device=capture_dev,
+            playback_device=playback_dev,
+            tts_voice=tts_voice,
+            route=route,
+            speaker_volume=speaker_volume,
+            capture_gain_db=capture_gain_db,
+            switch_defaults=switch_defaults,
+            state_path=DEFAULT_AUDIO_STATE_PATH,
+        )
+    except AudioDeviceError as exc:
+        raise click.ClickException(str(exc)) from exc
+
     prompt = DEFAULT_CALL_WHISPER_PROMPT if whisper_prompt is None else whisper_prompt
     transcriber = (
-        CommandTranscriber(transcribe_cmd)
+        CommandTranscriber(transcribe_cmd, runner=session.run_command)
         if transcribe_cmd and transcribe_cmd.strip()
         else WhisperCliTranscriber(
             model_path=whisper_model,
             language=language,
             prompt=prompt,
+            runner=session.run_command,
         )
     )
     if not transcriber.available():
@@ -3461,20 +3490,13 @@ def call_assistant_cmd(
         raise click.ClickException(f"Speech transcription unavailable: {transcriber.reason()} {hint}".strip())
 
     try:
-        brain = CommandBrain(brain_cmd) if brain_cmd else ScriptedScreeningBrain()
+        brain = CommandBrain(brain_cmd, runner=session.run_command) if brain_cmd else ScriptedScreeningBrain()
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
     def log(message: str) -> None:
         click.echo(message, err=True)
 
-    session = VirtualAudioSession(
-        capture_device=capture_dev,
-        playback_device=playback_dev,
-        tts_voice=tts_voice,
-        switch_defaults=switch_defaults,
-        state_path=DEFAULT_AUDIO_STATE_PATH,
-    )
     backend = VirtualAudioCallBackend(
         session=session,
         transcriber=transcriber,
@@ -3489,9 +3511,11 @@ def call_assistant_cmd(
     )
     screener = VoiceCallScreener(active_policy, notifier=lambda reason: log(f"[notify] {reason}"))
     log(
-        f"[setup] capture={capture_dev.name}[{capture_dev.index}] "
+        f"[setup] route={route} capture={capture_dev.name}[{capture_dev.index}] "
         f"playback={playback_dev.name}[{playback_dev.index}]"
     )
+    if route == "speaker":
+        log("[setup] Answer manually with the built-in mic. Pause music. Replies are audible in the room.")
     previous_sigterm = None
     try:
         previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -3512,6 +3536,8 @@ def call_assistant_cmd(
             except (ValueError, OSError):
                 pass
 
+    for warning in session.warnings:
+        log(f"[audio] {warning}")
     notification_outcome = ""
     if outcome.answered and notify:
         subtitle = ",".join(caller_keys[:1]) if caller_keys else ""
@@ -3526,6 +3552,7 @@ def call_assistant_cmd(
 
     payload = {
         "schema": "wechat.core.call_assistant.v1",
+        "route": route,
         "capture_device": {"index": capture_dev.index, "name": capture_dev.name},
         "playback_device": {"index": playback_dev.index, "name": playback_dev.name},
         "caller_keys": list(caller_keys),
@@ -3550,8 +3577,8 @@ def call_assistant_cmd(
             f"Call assistant finished: action={outcome.action} answered={outcome.answered} "
             f"reason={outcome.reason} utterances={len(backend.caller_utterances)}"
         )
-        for item in backend.transcript:
-            click.echo(f"  {item['role']}: {item['text']}")
+        if outcome.error:
+            click.echo(f"Call assistant error: {outcome.error}", err=True)
     if outcome.action != "auto_answer" or outcome.error:
         ctx.exit(1)
 
