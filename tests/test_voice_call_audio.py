@@ -1430,6 +1430,10 @@ def live_call(route, monkeypatch):
             while True:
                 event = json.loads(ws.recv(timeout=3))
                 state.messages.append(event)
+                if event["type"] == "session.instructions.append" and state.scenario == "steering":
+                    send("session.instructions.appended", client_event_id=event["event_id"])
+                    send("session.output_transcript.delta", delta="请问几点到？")
+                    continue
                 if event["type"] == "session.close":
                     state.closed = True
                     if state.scenario == "no_ack":

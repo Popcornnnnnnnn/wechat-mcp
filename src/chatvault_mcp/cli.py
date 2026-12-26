@@ -3203,14 +3203,16 @@ def timeline_cmd(
         click.echo(f"\nNext page cursor: {res['next_cursor']}")
 
 
-def _call_transcript_dir(config_file: str | None) -> Path:
+def _call_runtime_dir(config_file: str | None) -> Path:
     try:
-        return load_send_config_fallback(config_file=config_file).runtime_dir / "call-transcripts"
+        return load_send_config_fallback(config_file=config_file).runtime_dir
     except WeChatConfigError as exc:
         raise click.ClickException(_safe_cli_error(exc)) from exc
 
 
 @main.command("calls")
+@click.option("--tasks", is_flag=True, help="List pending local call follow-ups")
+@click.option("--done", "done_id", metavar="ID", help="Mark a local follow-up complete with --tasks")
 @click.option("--transcripts", is_flag=True, help="List saved assistant calls without accessing chat databases")
 @click.option("--open", "open_id", metavar="ID", help="Open a saved conversation with --transcripts")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
@@ -3225,6 +3227,8 @@ def _call_transcript_dir(config_file: str | None) -> Path:
 @click.pass_context
 def calls_cmd(
     ctx: click.Context,
+    tasks: bool,
+    done_id: Optional[str],
     transcripts: bool,
     open_id: Optional[str],
     db_dir: Optional[str],
@@ -3237,19 +3241,43 @@ def calls_cmd(
     limit: int,
     as_json: bool,
 ) -> None:
-    """List local voice/video call records (read-only; never rings or answers)."""
+    """List local call records or manage assistant follow-ups. Never rings or answers."""
     from chatvault_mcp.db.reader import HistoryReader
     from chatvault_mcp.privacy import PrivacyPolicy
     from chatvault_mcp.voice import list_call_records
 
     if limit < 1:
         raise click.ClickException("Invalid --limit: must be >= 1.")
+    if done_id is not None and not tasks:
+        raise click.UsageError("--done requires --tasks")
+    if tasks:
+        if transcripts or open_id is not None:
+            raise click.UsageError("Use --tasks separately from transcript options")
+        from chatvault_mcp.voice.tasks import complete_followup, list_followups
+
+        directory = _call_runtime_dir(_resolve_config_path(ctx, config)) / "call-tasks"
+        try:
+            if done_id is not None:
+                item = complete_followup(directory, done_id)
+                click.echo(json.dumps(item, ensure_ascii=False) if as_json else f"Completed: {item['id']}")
+            else:
+                items = list_followups(directory, min(limit, 1000))
+                if as_json:
+                    click.echo(json.dumps({"tasks": items, "count": len(items)}, ensure_ascii=False))
+                else:
+                    click.echo(f"Pending follow-ups ({len(items)}, unverified caller messages):")
+                    for item in items:
+                        urgent = " [urgent]" if item["urgent"] else ""
+                        click.echo(f"  {item['id']}{urgent}  {item['text']}")
+        except (OSError, ValueError):
+            raise click.ClickException("Cannot access the local call task. Check the ID and storage permissions.") from None
+        return
     if open_id is not None and not transcripts:
         raise click.UsageError("--open requires --transcripts")
     if transcripts:
         from chatvault_mcp.voice.transcripts import list_saved, load_saved
 
-        directory = _call_transcript_dir(_resolve_config_path(ctx, config))
+        directory = _call_runtime_dir(_resolve_config_path(ctx, config)) / "call-transcripts"
         try:
             if open_id is not None:
                 saved = load_saved(directory, open_id)
@@ -3334,6 +3362,8 @@ def calls_cmd(
 
 
 @main.command("call-assistant")
+@click.option("--agent", "agent_file", type=click.Path(dir_okay=False, path_type=Path),
+              help="Owner JSON for optional public facts, live directions and local follow-ups (GPT-Live only)")
 @click.option("--save-transcript/--no-save-transcript", envvar="CHATVAULT_SAVE_TRANSCRIPT",
               default=False, help="Save call text and metadata privately on this Mac")
 @click.option("--view", is_flag=True, help="Open a local live transcript in the default browser")
@@ -3380,6 +3410,7 @@ def calls_cmd(
 @click.pass_context
 def call_assistant_cmd(
     ctx: click.Context,
+    agent_file: Optional[Path],
     save_transcript: bool,
     view: bool,
     engine: str,
@@ -3487,7 +3518,21 @@ def call_assistant_cmd(
             disclosure=DEFAULT_DISCLOSURE,
             max_call_seconds=120,
         )
+    from chatvault_mcp.voice.agent import AgentOptions
+
     live = engine == "openai-live"
+    agent = AgentOptions()
+    if agent_file is not None:
+        if not live or ctx.get_parameter_source("agent_file") != click.core.ParameterSource.COMMANDLINE:
+            raise click.UsageError("--agent requires explicit --engine openai-live and --agent FILE")
+        try:
+            agent = AgentOptions.read(agent_file)
+        except OSError:
+            raise click.ClickException("Cannot read the owner agent file. Check file ownership and permissions.") from None
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from None
+        if agent.steering and not view:
+            raise click.UsageError("Owner steering requires --view")
     if live:
         from chatvault_mcp.voice.live import GREETING, RATE, LiveBackend
 
@@ -3557,7 +3602,13 @@ def call_assistant_cmd(
         click.echo(message, err=True)
 
     if live:
-        backend = LiveBackend(session, live_voice, log, log_transcript)
+        backend = LiveBackend(session, live_voice, log, log_transcript, agent=agent)
+        if agent.public_facts:
+            log(f"[agent] {len(agent.public_facts)} public facts will go to OpenAI and may be shared with any caller.")
+        if agent.steering:
+            log("[agent] Owner directions go to OpenAI and may be spoken. Keep the live viewer private.")
+        if agent.follow_up:
+            log("[agent] A caller message excerpt will be saved as a local follow-up.")
     else:
         prompt = DEFAULT_CALL_WHISPER_PROMPT if whisper_prompt is None else whisper_prompt
         transcriber = (
@@ -3603,12 +3654,13 @@ def call_assistant_cmd(
     )
     if route == "speaker":
         log("[setup] Answer manually with the built-in mic. Pause music. Replies are audible in the room.")
+    runtime = _call_runtime_dir(_resolve_config_path(ctx, None)) if agent.follow_up or save_transcript else None
     conversation = None
     if save_transcript or view:
         from chatvault_mcp.voice.transcripts import Conversation
 
-        directory = _call_transcript_dir(_resolve_config_path(ctx, None)) if save_transcript else None
-        conversation = Conversation(engine, directory)
+        directory = runtime / "call-transcripts" if save_transcript else None
+        conversation = Conversation(engine, directory, steering=backend.steering if live else None)
         backend.observer = conversation
         if view:
             conversation.open_view()
@@ -3646,12 +3698,22 @@ def call_assistant_cmd(
 
     for warning in session.warnings:
         log(f"[audio] {warning}")
+    task = None
+    task_error = False
+    if agent.follow_up and outcome.answered:
+        from chatvault_mcp.voice.tasks import create_followup
+
+        try:
+            task = create_followup(runtime / "call-tasks", backend.caller_utterances, backend.urgent)
+        except (OSError, ValueError):
+            task_error = True
+            log("[agent] Cannot save the follow-up. Check local storage permissions.")
     notification_outcome = ""
     if outcome.answered and notify:
         subtitle = ",".join(caller_keys[:1]) if caller_keys else ""
         try:
             notification_outcome = send_notification(
-                title="Call assistant",
+                title="Call follow-up saved" if task else "Call assistant",
                 subtitle=subtitle,
                 message=(backend.summary_text or "No speech captured")[:220],
             )
@@ -3678,6 +3740,12 @@ def call_assistant_cmd(
         "session_warnings": session.warnings,
         "notification": notification_outcome,
     }
+    if task:
+        payload["follow_up_id"] = task["id"]
+        if not as_json:
+            click.echo(f"Saved follow-up: {task['id']}")
+    elif task_error:
+        payload["follow_up_error"] = "save_failed"
     if conversation and conversation.save_error:
         payload["transcript_error"] = conversation.save_error
         log("[transcript] Save failed. A partial transcript may remain on this Mac.")

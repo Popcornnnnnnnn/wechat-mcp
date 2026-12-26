@@ -82,6 +82,7 @@ Features marked "opt-in" are off by default. The rest work once setup and the fi
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
 | **Call assistant** (experimental) | Answer manually on macOS. Local and silent by default. Silent mode needs a separate driver not yet shipped. Select `--route speaker` for audible replies. Read both sides with `--view`. Saving is off by default. With `--save-transcript`, saved text stays on the Mac. Opt-in GPT-Live sends audio to OpenAI at about US$0.05/minute. With `store:false`, abuse monitoring may still retain data for up to 30 days. Follow local notice and consent rules. [Setup](docs/TOOLS.md#call-assistant-on-macos) |
+| **Call agent** (opt-in) | With GPT-Live, choose which facts to share, type a direction during a call or keep a local follow-up. Facts and directions go to OpenAI and may reach any caller. Follow-ups store a message excerpt even when transcript saving is off. [Configuration](docs/CONFIG.md#call-agent) |
 
 ### Privacy and integration
 

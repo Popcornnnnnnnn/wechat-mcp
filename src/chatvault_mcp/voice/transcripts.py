@@ -42,7 +42,8 @@ _LABELS = {
 class Conversation:
     """One writer. Numbered text revisions keep simultaneous speakers in their own bubbles."""
 
-    def __init__(self, engine: str, directory: Path | None = None):
+    def __init__(self, engine: str, directory: Path | None = None, *, steering=None):
+        self.steering = steering if engine == "openai-live" else None
         self.directory = directory
         self.engine = engine
         self.state = "waiting"
@@ -166,6 +167,26 @@ def load_saved(directory: Path, call_id: str) -> Conversation:
     return call
 
 
+def _steering_status(call: Conversation, state: str) -> str | None:
+    if call.steering is None:
+        return None
+    if state != "in_call":
+        return "ended" if state == "ended" else "inactive"
+    try:
+        status = call.steering.status()
+        if status in ("inactive", "ready", "queued", "sent", "accepted", "failed", "unknown", "paused", "ended"):
+            return status
+    except Exception:
+        pass  # Keep the transcript available even if the controller is unavailable.
+    return "paused"
+
+
+def _direction(pairs):
+    if len(pairs) != 1 or pairs[0][0] != "text":
+        raise ValueError
+    return dict(pairs)
+
+
 def render_call(call: Conversation, chinese: bool, state: str) -> str:
     from chatvault_mcp.reports.exporters import render_html_transcript
 
@@ -198,6 +219,7 @@ def render_call(call: Conversation, chinese: bool, state: str) -> str:
     return render_html_transcript(
         title, messages, self_label=assistant, plain_text=True, title=title, subtitle=subtitle,
         chinese=chinese, empty=empty, refresh=state != "ended",
+        steering_status=_steering_status(call, state),
     )
 
 
@@ -210,34 +232,97 @@ class CallView:
         delivered = self.delivered
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 2
+
             def log_message(self, *args):
                 pass
 
-            def do_GET(self):
-                allowed = (self.headers.get_all("Host") == [host]
-                           and hmac.compare_digest(self.path.encode(), path.encode()))
-                state = call.state
-                if allowed:
-                    lang = self.headers.get("Accept-Language") or locale.getlocale()[0] or "en"
-                    body = render_call(call, lang.lower().startswith("zh"), state).encode()
-                else:
-                    body = b"Forbidden"
-                self.send_response(200 if allowed else 403)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+            def _allowed(self):
+                # BaseHTTPRequestHandler normalizes a leading double slash.
+                return (self.headers.get_all("Host") == [host]
+                        and not self.requestline.split()[1].startswith("//")
+                        and hmac.compare_digest(self.path.encode(), path.encode()))
+
+            def _reply(self, code, body=b'{}', *, html=False, ended=False):
+                self.send_response(code)
+                self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Frame-Options", "DENY")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 self.send_header("Content-Length", str(len(body)))
-                if allowed and state == "ended":
+                if ended:
                     self.send_header("X-Call-Ended", "1")
                 self.end_headers()
-                self.wfile.write(body)
-                if allowed and state == "ended":
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                if ended:
                     delivered.set()
+
+            def send_error(self, code, *args, **kwargs):
+                self._reply(code)
+
+            def do_GET(self):
+                if not self._allowed() or self.headers.get_all("Origin") not in (None, [origin]):
+                    return self._reply(403)
+                state = call.state
+                lang = self.headers.get("Accept-Language") or locale.getlocale()[0] or "en"
+                body = render_call(call, lang.lower().startswith("zh"), state).encode()
+                self._reply(200, body, html=True, ended=state == "ended")
+
+            def do_POST(self):
+                if not self._allowed() or self.headers.get_all("Origin") != [origin] or call.steering is None:
+                    return self._reply(403)
+                if call.state != "in_call":
+                    return self._reply(409)
+                types = self.headers.get_all("Content-Type", [])
+                if (len(types) != 1 or not re.fullmatch(r"application/json(?:; *charset=utf-8)?", types[0], re.I)
+                        or "Content-Encoding" in self.headers or "Transfer-Encoding" in self.headers):
+                    return self._reply(415)
+                lengths = self.headers.get_all("Content-Length", [])
+                if len(lengths) != 1 or not re.fullmatch("[0-9]{1,10}", lengths[0]):
+                    return self._reply(400)
+                size = int(lengths[0])
+                if size > 2048:
+                    return self._reply(413)
+                body = bytearray()
+                deadline = time.monotonic() + self.timeout
+                try:
+                    while len(body) < size:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return self._reply(408)
+                        self.connection.settimeout(remaining)
+                        chunk = self.rfile.read1(size - len(body))
+                        if not chunk:
+                            return self._reply(400)
+                        body.extend(chunk)
+                except TimeoutError:
+                    return self._reply(408)
+                try:
+                    data = json.loads(body.decode("utf-8"), object_pairs_hook=_direction)
+                    text = data.get("text") if isinstance(data, dict) else None
+                    if not isinstance(text, str) or not text.strip() or len(text) > 120 or not text.isprintable():
+                        return self._reply(400)
+                except (ValueError, RecursionError):
+                    return self._reply(400)
+                if _steering_status(call, call.state) not in ("ready", "accepted", "failed", "unknown"):
+                    return self._reply(409)
+                try:
+                    call.steering.submit(text)
+                except ValueError:
+                    return self._reply(400)
+                except RuntimeError:
+                    return self._reply(409)
+                except Exception:
+                    return self._reply(503)
+                self._reply(202, b'{"status":"queued"}')
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         host = f"127.0.0.1:{self.server.server_port}"
-        self.url = f"http://{host}{path}"
+        origin = f"http://{host}"
+        self.url = origin + path
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True)
         self.thread.start()
 

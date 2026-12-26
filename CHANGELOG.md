@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Opt into public facts, owner directions during GPT-Live calls and local follow-ups with `--agent FILE`. Review or complete tasks with `calls --tasks`.
 - Read both sides of a call with `call-assistant --view`. Optional `--save-transcript` keeps text and metadata on the Mac. List and reopen saved calls with `calls --transcripts`.
 - On macOS, `--route silent` supports a separate mic and feed driver (not yet shipped), pre-switches while ringing and confirms both devices. Both engines tolerate audio restarts and restore loopback mute. GPT-Live can connect while ringing without starting a session before answer.
 - Optional `call-assistant --engine openai-live` streams full-duplex audio to OpenAI with the `live` extra. The default stays local. Live sessions use `store:false`, default to 240 seconds and report usage and estimated cost. Brief microphone dropouts pause new speech in either engine.
