@@ -3679,7 +3679,7 @@ def call_assistant_cmd(
         nonlocal interrupted
         # The live loop handles active calls. After it exits, finish restoring audio
         # and publishing any pending follow-up without interrupting a file write.
-        if live and backend.started_at is not None:
+        if live and backend.finishing:
             interrupted = True
         else:
             raise KeyboardInterrupt
@@ -3726,7 +3726,9 @@ def call_assistant_cmd(
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
     if interrupted:
-        outcome.action = outcome.reason = "interrupted"
+        outcome.action = "interrupted"
+        if not outcome.error:
+            outcome.reason = "interrupted"
 
     for warning in session.warnings:
         log(f"[audio] {warning}")

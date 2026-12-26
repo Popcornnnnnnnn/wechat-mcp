@@ -259,3 +259,26 @@ def test_interrupt_during_cleanup_preserves_answer_and_one_task(live_call, route
     saved = transcripts.load_saved(tmp_path / "call-transcripts", payload["transcript_id"])
     assert not saved.save_error and "快递到了" in saved.turns[0]["text"]
     assert len(live_call.notifications) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX interrupt handlers")
+def test_interrupt_after_failed_connect_keeps_answer_and_error(live_call, route, monkeypatch):
+    from chatvault_mcp.voice import audio
+
+    live_call.scenario = "offline"
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    idle = audio._silent_idle
+
+    def hangup(**kwargs):
+        if kwargs.get("wait_for_end") and route.process.mic_pid:
+            route.process = macos_audio.WeChatAudio()
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGTERM)
+        return idle(**kwargs)
+
+    monkeypatch.setattr(audio, "_silent_idle", hangup)
+    result, payload = live_call.invoke("--route", "silent", "--max-seconds", "3")
+    assert result.exit_code == 1 and not live_call.connections
+    outcome = payload["outcome"]
+    assert outcome["answered"] and outcome["action"] == "interrupted"
+    assert outcome["reason"] == "live_error" and "Cannot reach OpenAI" in outcome["error"]

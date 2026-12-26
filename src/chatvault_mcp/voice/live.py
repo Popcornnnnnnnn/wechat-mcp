@@ -141,6 +141,7 @@ class LiveBackend:
         self.server_reason = None
         self.duration = 0.0
         self.started_at = None
+        self.finishing = False
         self._socket = None
         self._warm = None
         self._receiver = None
@@ -294,6 +295,7 @@ class LiveBackend:
                 await self._discard_warm()
                 await self._finish()
             finally:
+                self.finishing = True
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
 
