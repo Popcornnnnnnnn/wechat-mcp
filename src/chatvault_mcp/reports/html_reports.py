@@ -629,11 +629,174 @@ _INTERACTIVE_JS = """
   });
 """
 
-_REFRESH_JS = """
-  async function refresh() {
+_STEERING_CSS = """
+.container { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; padding-bottom: 0; }
+.container > .panel { flex: 1; }
+#steering {
+  position: sticky; bottom: 0; padding: 12px 0 max(14px, env(safe-area-inset-bottom));
+  background: var(--bg); border-top: 1px solid var(--border); font-size: .82rem; color: var(--muted);
+}
+#steering label { font-size: .94rem; font-weight: 600; color: var(--text); }
+.steering-meta, .steering-row { display: flex; gap: 4px 12px; align-items: center; justify-content: space-between; }
+.steering-meta { flex-wrap: wrap; }
+#steering-status::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px;
+  border-radius: 50%; background: currentColor; vertical-align: .08em;
+}
+#steering-status:is([data-status=ready], [data-status=accepted])::before { background: var(--accent); }
+#steering-status:is([data-status=unknown], [data-status=failed], [data-status=offline])::before {
+  background: var(--warn);
+}
+.steering-row {
+  background: var(--surface); border-radius: 16px; border: 1px solid var(--border);
+  margin: 8px 0; padding: 6px 6px 6px 14px;
+}
+.steering-row:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+#steering-input { flex: 1; min-width: 0; background: transparent; color: var(--text); font: inherit;
+  font-size: 1rem; border: 0; outline: 0; padding: 6px 0; }
+#steering-input::placeholder { color: var(--muted); }
+#steering-send { min-height: 40px; border-radius: 11px; padding: 0 18px; font-weight: 600; }
+#steering-send:enabled { background: var(--accent); border-color: transparent; color: #081e11; }
+#steering-send:disabled { background: var(--surface-alt); color: var(--muted); cursor: default; }
+#steering-count { font-variant-numeric: tabular-nums; }
+#steering-count.over, #steering-error:not(:empty) { background: var(--warn-soft); color: var(--text); }
+@media (max-width: 540px) {
+  .container { padding-inline: 12px; }
+  .controls { width: 100%; }
+  .search-input { flex: 1; min-width: 0; }
+}
+"""
+
+_STEERING_LABELS = {
+    "inactive": ("Waiting for live audio", "等待通话接通"),
+    "ready": ("Ready", "可以发送"),
+    "queued": ("Queued", "已排队"),
+    "sending": ("Sending", "发送中"),
+    "sent": ("Sent · Awaiting confirmation", "已发送，等待确认"),
+    "accepted": ("The service accepted your direction. The assistant may not say it aloud.", "服务已接收指示，助理不一定会说出这段话。"),
+    "failed": ("Delivery failed", "发送失败"),
+    "unknown": ("Delivery unconfirmed", "未能确认是否送达"),
+    "paused": ("Paused", "已暂停"),
+    "ended": ("Call ended", "通话已结束"),
+}
+
+
+def _steering_html(status: str, chinese: bool) -> str:
+    label = ("Guide the assistant", "指导 AI 助理")[chinese]
+    hint = ("What should the assistant do next?", "希望助理接下来怎么回应？")[chinese]
+    notice = ("The caller may hear your direction. Up to 120 characters.",
+              "来电人可能听到你的指示。最多 120 个字符。")[chinese]
+    send = ("Send", "发送")[chinese]
+    offline = ("Disconnected", "连接已断开")[chinese]
+    invalid = ("Use one line of up to 120 printable characters.", "请输入一行可显示的文字，最多 120 个字符。")[chinese]
+    busy = ("Unavailable · Direction not sent", "暂时无法发送，指示未送出")[chinese]
+    disabled = "" if status in ("ready", "accepted", "failed", "unknown") else " disabled"
+    return (
+        f'<footer id="steering" data-offline="{offline}" data-invalid="{invalid}" data-busy="{busy}" '
+        f'data-queued="{_STEERING_LABELS["queued"][chinese]}" data-unknown="{_STEERING_LABELS["unknown"][chinese]}">'
+        '<div class="steering-meta">'
+        f'<label for="steering-input">{label}</label>'
+        f'<span role="status" id="steering-status" data-status="{status}">{_STEERING_LABELS[status][chinese]}</span>'
+        '</div><div class="steering-row">'
+        f'<input id="steering-input" type="text" autocomplete="off" spellcheck="false" autocorrect="off" '
+        f'aria-describedby="steering-notice steering-count steering-error" placeholder="{hint}"{disabled}>'
+        f'<button id="steering-send" class="btn" type="button" disabled>{send}</button></div>'
+        f'<div class="steering-meta"><span id="steering-notice">{notice}</span>'
+        '<span id="steering-count">0/120</span></div><div id="steering-error" role="alert"></div></footer>'
+    )
+
+
+_STEERING_JS = """
+  const labels = document.getElementById("steering").dataset;
+  const input = document.getElementById("steering-input");
+  const send = document.getElementById("steering-send");
+  const status = document.getElementById("steering-status");
+  const count = document.getElementById("steering-count");
+  const error = document.getElementById("steering-error");
+  let composing = false;
+  let posting = false;
+
+  function validate() {
+    const length = Array.from(input.value).length;
+    count.textContent = length + "/120";
+    count.classList.toggle("over", length > 120);
+    send.disabled = posting || composing || input.disabled || !input.value.trim() || length > 120;
+  }
+  function showStatus(state, message, disabled) {
+    if (status.dataset.status !== state) {
+      status.dataset.status = state;
+      status.textContent = message;
+    }
+    if (state === "ended") {
+      input.value = "";
+      error.textContent = "";
+    }
+    if (input.disabled !== disabled) input.disabled = disabled;
+    validate();
+  }
+  updateStatus = function(page) {
+    const next = page && page.getElementById("steering-status");
+    if (!next) showStatus("offline", labels.offline, true);
+    else if (!posting || next.dataset.status === "ended") {
+      showStatus(next.dataset.status, next.textContent, page.getElementById("steering-input").disabled);
+    }
+  };
+
+  async function submit() {
+    if (send.disabled || posting || composing) return;
+    posting = true;
+    input.disabled = send.disabled = true;
+    error.textContent = "";
     try {
-      const response = await fetch(location.href, {cache: "no-store"});
-      if (!response.ok) return;
+      const response = await fetch(location.href, {
+        method: "POST", mode: "same-origin", redirect: "error", cache: "no-store",
+        // Send the Origin header without including the private viewer path in the referrer.
+        referrerPolicy: "origin", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({text: input.value}),
+        signal: AbortSignal.timeout(3500)
+      });
+      if (status.dataset.status === "ended") return;
+      if (response.status === 202) {
+        input.value = "";
+        showStatus("queued", labels.queued, true);
+      } else {
+        error.textContent = response.status === 400 ? labels.invalid :
+          response.status >= 500 ? labels.unknown : labels.busy;
+      }
+    } catch (_) {
+      if (status.dataset.status !== "ended") {
+        showStatus("offline", labels.offline, true);
+        error.textContent = labels.unknown;
+      }
+    } finally {
+      posting = false;
+      generation++;
+    }
+  }
+  input.addEventListener("input", () => { error.textContent = ""; validate(); });
+  input.addEventListener("compositionstart", () => { composing = true; validate(); });
+  input.addEventListener("compositionend", () => { composing = false; validate(); });
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
+      event.preventDefault();
+      submit();
+    }
+  });
+  send.addEventListener("click", submit);
+  window.addEventListener("pagehide", () => { input.value = ""; validate(); });
+  validate();
+"""
+
+_REFRESH_JS = """
+  let updateStatus = null;
+  let generation = 0;
+  async function refresh() {
+    const current = generation;
+    try {
+      const response = await fetch(location.href, {
+        cache: "no-store", mode: "same-origin", redirect: "error", signal: updateStatus ? AbortSignal.timeout(3500) : undefined
+      });
+      if (!response.ok) throw new Error();
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const scroll = document.scrollingElement;
       const follow = scroll.scrollHeight - scroll.scrollTop - innerHeight < 120;
@@ -645,8 +808,12 @@ _REFRESH_JS = """
       items = Array.from(stream.querySelectorAll(".filterable-item"));
       applyFilters();
       if (follow) scroll.scrollTop = scroll.scrollHeight;
-      if (response.headers.get("X-Call-Ended") === "1") return;
-    } catch (_) {}
+      const ended = response.headers.get("X-Call-Ended") === "1";
+      if (updateStatus && (ended || current === generation)) updateStatus(page);
+      if (ended) return;
+    } catch (_) {
+      if (updateStatus && current === generation) updateStatus(null);
+    }
     setTimeout(refresh, 500);
   }
   setTimeout(refresh, 500);
@@ -664,12 +831,19 @@ def _wrap_html_document(
     show_search: bool = True,
     chinese: bool = False,
     refresh: bool = False,
+    steering_status: str | None = None,
 ) -> str:
     placeholder = "搜索消息、姓名、标签…" if chinese else "Search messages, names, tags..."
     search_label = "搜索报告" if chinese else "Search report"
     theme = "切换主题" if chinese else "Toggle Theme"
     lang = "zh-CN" if chinese else "en"
-    script = _INTERACTIVE_JS + (_REFRESH_JS if refresh else "") + "})();\n"
+    script = _INTERACTIVE_JS + (_REFRESH_JS if refresh else "")
+    if steering_status is not None:
+        extra_css += _STEERING_CSS
+        body_html += _steering_html(steering_status, chinese)
+        if refresh:
+            script += _STEERING_JS
+    script += "})();\n"
     search_html = (
         '<input type="search" id="search-input" class="search-input" '
         f'placeholder="{placeholder}" aria-label="{search_label}" />'

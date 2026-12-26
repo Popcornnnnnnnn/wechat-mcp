@@ -16,6 +16,42 @@ Follow local rules on notice and consent **before** streaming. Caller audio and 
 
 The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
 
+## Call agent
+
+**从源码试用（macOS）**　v0.9.2 安装包不含通话 Agent。请在包含此功能的源码目录执行下面三行，确保使用当前项目的命令。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。没有这个驱动时，只有在允许房间里听到回复时才加 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
+
+**Try from source on macOS.** The v0.9.2 release lacks this feature. Run these commands from the checkout containing the call agent. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
+
+```sh
+uv sync --extra live
+source .venv/bin/activate
+chatvault-mcp call-assistant --list-devices
+```
+
+All three permissions are off unless you explicitly pass `--agent FILE` with `--engine openai-live`. Create your own UTF-8 JSON file. This example enables all three for a test call.
+
+```json
+{
+  "public_facts": ["Parcels can be left at reception."],
+  "steering": true,
+  "follow_up": true
+}
+```
+
+Pass only information suitable for **every caller**. The assistant cannot verify identity. The file must be owned by you, regular and at most 16 KiB. Reading the file restricts its permissions to the owner. Omit fields to leave them off. Unknown or duplicate fields and non-boolean switches are rejected.
+
+- `public_facts` adds up to 12 single-line facts of 120 characters each to the OpenAI session. These are literal strings. The assistant cannot use them to open files or access calendars or chat history.
+- `steering` requires `--view`. Type one direction of up to 120 characters while connected. It goes to OpenAI and the response may reveal it to the caller. Service acceptance confirms receipt only. Check the reply bubble. A lost acknowledgment leaves delivery unconfirmed. No automatic retries. Keep the private viewer URL to yourself.
+- `follow_up` creates one local task after a call with caller speech. It stores an unverified excerpt of up to 200 characters from the last three caller turns plus urgency, time, ID and completion state in `call-tasks/` under the runtime directory. This is independent of transcript saving. A notification can show caller words unless you use `--no-notify`. Completing a task keeps its file and does not contact anyone. Use `--limit` to show fewer tasks. Chat history filters such as `--session` and `--since` are unavailable for tasks and transcripts.
+
+```sh
+chatvault-mcp call-assistant --engine openai-live --caller test --wait --view --agent ./agent.json
+chatvault-mcp calls --tasks
+chatvault-mcp calls --tasks --done ID
+```
+
+**中文示例**　把示例里的公开资料换成「快递可以放前台」，保存到自己的 `agent.json`。只写任何来电人都能知道的内容。接听后可在窗口输入「问他几点到」，看 AI 的实际回复。指示可能被来电人听到，送达状态不代表 AI 已经照说。启用待办后，即使没有保存逐字稿，每通有来电人发言的电话也会在本机保存一条待核实的留言摘录。上面的 `ID` 用列表里的待办编号替换，标记完成不会回复来电人。
+
 ## Local call transcripts
 
 Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
