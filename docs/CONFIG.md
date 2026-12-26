@@ -4,11 +4,11 @@
 
 ## Silent call routing
 
-The default speaker route is audible in the room. `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume on exit or on the next launch after a crash.
+Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
 
 ## Optional GPT-Live call assistant
 
-`call-assistant` uses `local` by default. For full-duplex audio on macOS install `pip install 'popcornnn-chatvault-mcp[live]'`, or use `uv sync --extra live` from source. The Live engine needs ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
+`call-assistant` uses `local` by default. For full-duplex audio on macOS install `pip install 'popcornnn-chatvault-mcp[live]'`, or use `uv sync --extra live` from source. The Live engine needs CoreAudio process monitoring, ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
 
 Set `OPENAI_API_KEY` through your environment's secret manager. If it is empty or unset, the assistant looks for a macOS Keychain generic password with service `chatvault-call-assistant` and account `openai`. Keep the key out of CLI arguments and policy files. Missing credentials, a missing extra or a failed connection stop the run. Only explicit `--engine openai-live` enables this service.
 

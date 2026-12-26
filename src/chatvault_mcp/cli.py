@@ -3341,8 +3341,8 @@ def calls_cmd(
               help="openai-live sends caller audio to OpenAI and incurs charges.")
 @click.option("--live-voice", default="bailin", show_default=True, help="GPT-Live output voice")
 @click.option("--capture-device", default="BlackHole 2ch", show_default=True, help="Loopback input device carrying the call audio")
-@click.option("--route", type=click.Choice(["speaker", "silent", "loopback"]), default="speaker", show_default=True,
-              help="Use speakers and the physical mic. WeChat rejects the two-loopback route.")
+@click.option("--route", type=click.Choice(["speaker", "silent", "loopback"]), default="silent", show_default=True,
+              help="Silent needs a separate driver. Select speaker explicitly for audible replies. Loopback is local only.")
 @click.option("--mic-device", default="ChatVault Mic", show_default=True, help="Input-only microphone for --route silent")
 @click.option("--playback-device", default=None, help="Reply output (silent route defaults to ChatVault Mic Feed)")
 @click.option("--speaker-volume", type=click.FloatRange(0, 1, min_open=True), default=0.4, show_default=True,
@@ -3491,6 +3491,8 @@ def call_assistant_cmd(
     if live:
         from chatvault_mcp.voice.live import GREETING, RATE, LiveBackend
 
+        if route == "loopback":
+            raise click.UsageError("--engine openai-live requires a monitored silent or speaker route")
         if ctx.get_parameter_source("engine") != click.core.ParameterSource.COMMANDLINE:
             raise click.UsageError("Streaming requires an explicit --engine openai-live")
         for option in ("tts_voice", "brain_cmd", "whisper_model", "transcribe_cmd",
@@ -3676,7 +3678,10 @@ def call_assistant_cmd(
         "session_warnings": session.warnings,
         "notification": notification_outcome,
     }
-    if conversation and conversation.id:
+    if conversation and conversation.save_error:
+        payload["transcript_error"] = conversation.save_error
+        log("[transcript] Save failed. A partial transcript may remain on this Mac.")
+    elif conversation and conversation.id:
         payload["transcript_id"] = conversation.id
         if not as_json:
             click.echo(f"Saved transcript: {conversation.id}")

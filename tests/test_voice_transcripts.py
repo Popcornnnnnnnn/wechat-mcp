@@ -26,6 +26,7 @@ import pytest
 
 from chatvault_mcp.cli import main
 from chatvault_mcp.voice import transcripts
+from tests.test_voice_call_audio import isolate_audio as isolate_audio, route as route
 
 
 def _get(url, *, path=None, host=None, lang="en-US"):
@@ -88,10 +89,14 @@ def test_private_live_append_revision_and_partial_last_line(tmp_path):
         assert transcripts.load_saved(directory, call.id).turns == call.turns
     finally:
         call.close()
+    saved = transcripts.load_saved(directory, call.id)
+    assert "Saved on this Mac" in transcripts.render_call(saved, False, saved.state)
     with path.open("ab") as stream:
         stream.write(b'{"index":2,"text":"\xe4')
     assert transcripts.list_saved(directory, 1)[0]["id"] == call.id
-    assert [t["text"] for t in transcripts.load_saved(directory, call.id).turns] == ["你好", "您好"]
+    partial = transcripts.load_saved(directory, call.id)
+    assert [t["text"] for t in partial.turns] == ["你好", "您好"]
+    assert "记录可能不完整" in transcripts.render_call(partial, True, partial.state)
 
 
 def test_calls_transcripts_list_and_reopen(tmp_path, monkeypatch):
@@ -121,3 +126,79 @@ def test_calls_transcripts_list_and_reopen(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["transcript"] == call.turns
     assert "Sample greeting" in pages[0] and "Saved on this Mac" in pages[0]
+
+
+@pytest.mark.parametrize("failure", ["header", "connecting", "text", "short", "ended", "close"])
+def test_transcript_io_failure_keeps_live_turns_without_claiming_saved(tmp_path, monkeypatch, failure):
+    directory = tmp_path / "records"
+    call = transcripts.Conversation("local", directory)
+
+    class FailingStream:
+        def __init__(self, *args, **kwargs):
+            self.stream = open(*args, **kwargs)
+
+        def write(self, line):
+            item = json.loads(line)
+            phase = item.get("state", "header" if "id" in item else "text")
+            if phase in ("header", "connecting"):
+                assert call.id is None
+            if failure == "short" and phase == "text":
+                return self.stream.write(line[:5])
+            if phase == failure:
+                raise OSError("synthetic write failure")
+            return self.stream.write(line)
+
+        def close(self):
+            self.stream.close()
+            assert call.state != "ended"
+            if failure == "close":
+                raise OSError("synthetic close failure")
+
+    monkeypatch.setattr(transcripts, "open", FailingStream, raising=False)
+    call.status("connecting")
+    created_id = call.id
+    assert bool(created_id) == (failure not in ("header", "connecting"))
+    call.status("in_call")
+    call.text(0, "caller", "急事")
+    call.text(1, "assistant", "收到")
+    if failure in ("text", "short"):
+        assert "Save failed" in transcripts.render_call(call, False, call.state)
+        partial = transcripts.load_saved(directory, created_id)
+        assert not partial.turns
+        assert "Transcript may be incomplete" in transcripts.render_call(partial, False, partial.state)
+    call.close()
+    assert call.id is None and call.state == "ended"
+    assert [item["text"] for item in call.turns] == ["急事", "收到"]
+    for chinese, warning, saved in ((False, "Save failed", "Saved on this Mac"), (True, "保存失败", "保存在这台 Mac 上")):
+        page = transcripts.render_call(call, chinese, call.state)
+        assert warning in page and saved not in page and "急事" in page
+
+
+@pytest.mark.usefixtures("route")
+@pytest.mark.parametrize("failure", ["create", "append"])
+@pytest.mark.parametrize("as_json", [True, False])
+def test_cli_transcript_failure_does_not_interrupt_call(tmp_path, monkeypatch, as_json, failure):
+    from chatvault_mcp.db.multimodal_index import CommandTranscriber
+    from tests.test_voice_call_audio import _invoke_call
+
+    monkeypatch.setattr(CommandTranscriber, "transcribe", lambda self, path: "急事")
+    if failure == "create":
+        (tmp_path / "call-transcripts").write_text("blocked")
+    else:
+        write = transcripts.Conversation._write_record
+
+        def fail_on_turn(call, record):
+            if "index" in record:
+                assert call.id
+                raise OSError(str(tmp_path))
+            write(call, record)
+
+        monkeypatch.setattr(transcripts.Conversation, "_write_record", fail_on_turn)
+    result = _invoke_call("--route", "speaker", "--save-transcript", *(["--json"] if as_json else []))
+    assert result.exit_code == 0, result.output
+    assert "Save failed" in result.stderr and "Saved transcript:" not in result.output
+    assert str(tmp_path) not in result.stderr
+    if as_json:
+        payload = json.loads(result.stdout)
+        assert payload["transcript_error"] == "save_failed" and "transcript_id" not in payload
+        assert payload["caller_utterances"] == ["急事"]

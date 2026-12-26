@@ -156,9 +156,6 @@ class LiveBackend:
                 raise LiveError("Missing OPENAI_API_KEY or macOS Keychain item chatvault-call-assistant/openai")
             if wait_timeout is not None:
                 self.log("[audio] Waiting for the WeChat microphone or call audio...")
-            if self.session.route != "silent":
-                self.session.start(wait_timeout=wait_timeout, rms_threshold=vad_rms,
-                                   frame_bytes=RATE * 60 // 1000 * 2, defer_capture=True)
             outcome.reason = asyncio.run(self._run(
                 connect, key, disclosure, max_seconds, wait_timeout, vad_rms, outcome,
             ))
@@ -193,6 +190,10 @@ class LiveBackend:
             while True:
                 # CoreAudio lookups can take longer than one playback frame.
                 self._ready = await asyncio.to_thread(self.session.route_ready)
+                if self._ready:
+                    self._route_confirmed.set()
+                else:
+                    self._route_confirmed.clear()
                 await asyncio.sleep(_FRAME_SECONDS)
         finally:
             self._ready = False
@@ -217,10 +218,11 @@ class LiveBackend:
                         sig, lambda *_: loop.call_soon_threadsafe(interrupted.set)
                     )
             warned = False
+            self._route_confirmed = asyncio.Event()
             steps = self.session.start_steps(
                 wait_timeout=wait_timeout, rms_threshold=vad_rms,
-                frame_bytes=RATE * 60 // 1000 * 2, defer_capture=True,
-            ) if self.session.route == "silent" else ()
+                frame_bytes=RATE * 60 // 1000 * 2, live=True,
+            )
             for ringing in steps:
                 if ringing and self._warm is None:
                     if not warned:
@@ -232,13 +234,12 @@ class LiveBackend:
                 await asyncio.sleep(0.15)
                 if interrupted.is_set():
                     return "interrupted"
-            outcome.answered = True
             if self.observer:
                 self.observer.status("connecting")
             if not warned:
                 self.log("[openai-live] Caller audio goes to OpenAI and is billed by session duration.")
             tasks = [asyncio.create_task(coro) for coro in (
-                self._watch(), self._exchange(connect, key, disclosure), interrupted.wait(),
+                self._watch(), self._exchange(connect, key, disclosure, outcome), interrupted.wait(),
             )]
             done, _ = await asyncio.wait(tasks, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
             if interrupted.is_set():
@@ -278,20 +279,22 @@ class LiveBackend:
                 if attempt + 1 == attempts:
                     raise LiveError("Cannot reach OpenAI after 5 connection attempts") from None
 
-    async def _exchange(self, connect, key, disclosure):
+    async def _exchange(self, connect, key, disclosure, outcome):
+        await self._route_confirmed.wait()
+        outcome.answered = True
         start = json.dumps(_start_event(self.voice, disclosure))
         if self._warm:
             with contextlib.suppress(LiveError):
                 self._socket = await self._warm
                 self._warm = None
                 try:
-                    await self._socket.send(start)
+                    await self._send_start(start)
                 except Exception:
                     await self._socket.close()
                     self._socket = None
         if self._socket is None:
             self._socket = await self._connect(connect, key)
-            await self._socket.send(start)
+            await self._send_start(start)
         self._started = asyncio.Event()
         self._failed = asyncio.Event()
         self._receiver = asyncio.create_task(self._receive(key))
@@ -311,6 +314,12 @@ class LiveBackend:
             for task in streams:
                 task.cancel()
             await asyncio.gather(*streams, return_exceptions=True)
+
+    async def _send_start(self, start):
+        # Connecting may outlast a route change. The watcher owns all CoreAudio polling.
+        self._route_confirmed.clear()
+        await self._route_confirmed.wait()
+        await self._socket.send(start)
 
     async def _receive(self, key):
         async for message in self._socket:
@@ -372,13 +381,12 @@ class LiveBackend:
             await asyncio.wait_for(self._started.wait(), 15)
         except asyncio.TimeoutError:
             raise LiveError("Timed out waiting for OpenAI session.started") from None
-        while not self._ready:
-            await asyncio.sleep(_FRAME_SECONDS)
+        await self._route_confirmed.wait()
         if self.observer:
             self.observer.status("in_call")
         await asyncio.to_thread(self.session.start_capture)
         self.session.flush()
-        player = await _player(self.session.playback_device.index)
+        player = await _player(await asyncio.to_thread(self.session.verify_playback))
         upload = asyncio.create_task(self._upload())
         try:
             tick = time.monotonic()

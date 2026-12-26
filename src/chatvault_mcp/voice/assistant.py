@@ -172,24 +172,29 @@ class CommandBrain:
 
 
 def _prompt_echo(text: str, prompt: str, pcm: bytes, threshold: float) -> bool:
-    """Only suppress prompt vocabulary supported by very little audio or a steady tone."""
+    """Only suppress prompt vocabulary over silence or a steady tone."""
+    if not prompt:
+        return False
     words = re.findall(r"\w+", text.casefold())
     hints = set(re.findall(r"\w+", prompt.casefold()))
     if not words or words == ["不急"] or not set(words) <= hints:
         return False
     # Ignore VAD pre-roll and trailing silence. A sustained phone tone has
-    # nearly constant zero-crossing rate across consecutive 30 ms windows.
+    # nearly constant level and zero-crossing rate across 30 ms windows.
     width = CAPTURE_SAMPLE_RATE * 30 // 1000 * 2
     crossings = []
+    levels = []
     for offset in range(0, len(pcm) - width + 1, width):
         frame = pcm[offset:offset + width]
-        if pcm16_rms(frame) < threshold:
+        level = pcm16_rms(frame)
+        if level < threshold:
             continue
+        levels.append(level)
         samples = array("h", frame)
         if sys.byteorder != "little":
             samples.byteswap()
         crossings.append(sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:])))
-    return len(crossings) <= 12 or max(crossings) - min(crossings) <= 3
+    return not crossings or (max(crossings) - min(crossings) <= 3 and max(levels) <= 1.1 * min(levels))
 
 
 class VirtualAudioCallBackend:
@@ -364,7 +369,7 @@ class VirtualAudioCallBackend:
                 stt_elapsed = self.clock() - t0
                 self._record_metric("stt_seconds", stt_elapsed)
                 if _prompt_echo(
-                    text, getattr(self.transcriber, "prompt", DEFAULT_CALL_WHISPER_PROMPT),
+                    text, getattr(self.transcriber, "prompt", ""),
                     utterance, self.vad.rms_threshold,
                 ):
                     self._log("[stt] ignored probable prompt echo")

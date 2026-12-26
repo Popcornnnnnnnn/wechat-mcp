@@ -26,6 +26,7 @@ import pytest
 
 from chatvault_mcp.voice import audio, live, macos_audio
 from chatvault_mcp.voice.assistant import (
+    DEFAULT_CALL_WHISPER_PROMPT,
     BrainReply,
     CommandBrain,
     ScriptedScreeningBrain,
@@ -85,6 +86,7 @@ def test_parse_capture_and_playback_device_fixtures():
 [AVFoundation indev @ 0x1] [1] USB Microphone  [uid:AppleUSBAudioEngine:Vendor:Name:Serial] [serial:Serial]
 [AVFoundation indev @ 0x1] [2] MacBook Pro Microphone  [uid:BuiltInMicrophoneDevice]
 """
+    assert parse_capture_devices(cap_text)[0].uid == "BlackHole2ch_UID"
     assert parse_capture_devices(cap_text) == [
         AudioDevice(index=0, name="BlackHole 2ch"),
         AudioDevice(index=1, name="USB Microphone"),
@@ -423,7 +425,7 @@ def route(monkeypatch, tmp_path):
         volumes={78: {0: 0.75}, 100: {1: 0.7, 2: 0.8}},
         defaults={"input": 139, "output": 117},
         events=[], journal=tmp_path / "route.json",
-        clock=0.0, process=macos_audio.WeChatAudio(12, (78,)),
+        clock=0.0, process=macos_audio.WeChatAudio(12, (78,), (139,)),
         frames=_call_frames(), drains=0, spoken=[],
     )
 
@@ -489,7 +491,7 @@ def route(monkeypatch, tmp_path):
     monkeypatch.setattr(macos_audio, "restore_output_volume_state", restore_volume)
     state.session = lambda **kw: VirtualAudioSession(
         capture_device=cap, playback_device=feed if kw.get("route") == "silent" else play,
-        state_path=state.journal, **kw,
+        state_path=state.journal, route=kw.pop("route", "speaker"), **kw,
     )
     return state
 
@@ -1130,9 +1132,9 @@ def test_prompt_only_echo_ignored_without_reply_but_short_answer_kept(tone_count
     tone = _pcm(int(1000 * math.sin(2 * math.pi * 440 * n / 16000)) for n in range(960 * tone_count))
     frames = [tone[i:i + 1920] for i in range(0, len(tone), 1920)]
     session = _FakeSession(frames + [_silence()] * 16 + _call_frames())
-    backend, outcome = _screen(
-        session, _FakeTranscriber(["电话号码。", "不急"]), clock=lambda: session.time,
-    )
+    transcriber = _FakeTranscriber(["电话号码。", "不急"])
+    transcriber.prompt = DEFAULT_CALL_WHISPER_PROMPT
+    backend, outcome = _screen(session, transcriber, clock=lambda: session.time)
     assert outcome.answered and outcome.error is None
     assert backend.caller_utterances == ["不急"] and backend.urgent is False
     assert len(session.spoken) == 2 and "转告" in session.spoken[-1]
@@ -1144,8 +1146,16 @@ def test_prompt_word_alone_does_not_reject_variable_speech():
     speech = b"".join(_pcm(1200 if (n // period) % 2 else -1200 for n in range(480))
                       for period in range(3, 24))
     assert not _prompt_echo("快递。", DEFAULT_CALL_WHISPER_PROMPT, speech, 350)
-    assert _prompt_echo("快递。", DEFAULT_CALL_WHISPER_PROMPT, speech[:4800], 350)
+    for duration in (150, 180, 240, 300, 360):
+        for word in ("快递。", "急事", "回电"):
+            assert not _prompt_echo(word, DEFAULT_CALL_WHISPER_PROMPT, speech[:duration * 32], 350)
     assert not _prompt_echo("不急。", "急事、不急。", speech[:4800], 350)
+
+
+def test_custom_transcriber_short_urgent_message_is_retained():
+    session = _FakeSession(_call_frames())
+    backend, _ = _screen(session, _FakeTranscriber(["急事"]), clock=lambda: session.time)
+    assert backend.caller_utterances == ["急事"]
 
 
 def _invoke_call(*extra):
@@ -1158,11 +1168,11 @@ def _invoke_call(*extra):
     ])
 
 
-def test_cli_default_route_and_private_output(route, monkeypatch):
+def test_cli_explicit_speaker_and_private_output(route, monkeypatch):
     from chatvault_mcp.db.multimodal_index import CommandTranscriber
 
     monkeypatch.setattr(CommandTranscriber, "transcribe", lambda self, path: "我把快递放门口了")
-    result = _invoke_call("--wait")
+    result = _invoke_call("--route", "speaker", "--wait")
     assert result.exit_code == 0, result.output
     assert "route=speaker" in result.output and "MacBook Pro Speakers" in result.output
     assert "快递" not in result.output and "转告" not in result.output
@@ -1192,7 +1202,7 @@ def test_cli_signal_during_playback_restores_route(route, monkeypatch, signum):
         signal.raise_signal(signum)
 
     monkeypatch.setattr(audio, "speak_with_say", interrupt)
-    result = _invoke_call("--playback-device", "Speakers", "--speaker-volume", "0.35",
+    result = _invoke_call("--route", "speaker", "--playback-device", "Speakers", "--speaker-volume", "0.35",
                           "--capture-gain-db", "18")
     assert result.exit_code == 1 and "interrupted" in result.output
     assert signal.getsignal(signum) == previous and route.gain == 18
@@ -1405,7 +1415,7 @@ def live_call(route, monkeypatch):
             send("session.started")
             if state.scenario == "normal":
                 assert "start" not in route.events
-                route.process = macos_audio.WeChatAudio(12, (78,))
+                assert route.process.outputs == (78,)
             send("session.usage.updated", usage={"seconds": 3})
             send("session.input_transcript.delta", delta="不急，")
             send("session.input_transcript.delta", delta="快递到了")
@@ -1430,6 +1440,8 @@ def live_call(route, monkeypatch):
                 assert event["type"] == "session.input_audio.append"
                 assert base64.b64decode(event["audio"]) == bytes(2400)
                 if state.scenario in ("normal", "ring", "ring_dead") and sum(any(f) for f in state.played) >= 2:
+                    if state.scenario.startswith("ring"):
+                        route.process = macos_audio.WeChatAudio()
                     send("session.closed", usage={"seconds": 12, "debug": secret}, reason="expired")
                     return
         except Exception as exc:
@@ -1437,8 +1449,8 @@ def live_call(route, monkeypatch):
                 state.failures.append(exc)
 
     def invoke(*args):
-        if state.scenario == "normal":
-            route.process = macos_audio.WeChatAudio(12, (117,))
+        if "--route" not in args:
+            args = ("--route", "speaker", *args)
         with serve(handler, "127.0.0.1", 0, close_timeout=1) as server:
             port = server.socket.getsockname()[1]
             monkeypatch.setattr(live, "_ENDPOINT", f"ws://127.0.0.1:{port}")
@@ -1617,6 +1629,7 @@ def test_silent_unanswered_restores_then_waits_for_next_call(route, monkeypatch,
     assert not route.muted
     session.speak("hello")
     assert route.spoken == ["hello"]
+    monkeypatch.setattr(macos_audio, "wechat_audio", lambda: macos_audio.WeChatAudio())
     session.close()
     _assert_restored(route)
 
@@ -1653,13 +1666,18 @@ def test_keep_capture_open_and_restore_mute_on_crash(route, route_name):
     route.clock += 0.55
     session.check_call()
     assert not route.muted and route.volumes[78][0] == 1
+    if route_name == "silent":
+        with pytest.raises(AudioDeviceError, match="End the call"):
+            restore_pending_audio_state(route.journal)
+        assert route.journal.exists() and route.defaults["input"] == 42
+        route.process = macos_audio.WeChatAudio()
     assert restore_pending_audio_state(route.journal)
     _assert_restored(route)
 
 
 def test_silent_missing_mic_or_feed_never_falls_back(route, monkeypatch):
     monkeypatch.setattr(macos_audio, "is_silent_pair", lambda *a: False)
-    result = _invoke_call("--route", "silent")
+    result = _invoke_call()
     assert result.exit_code == 1 and "--route speaker" in result.output
     monkeypatch.setattr(audio, "list_playback_devices", lambda: [AudioDevice(3, "MacBook Pro Speakers")])
     result = _invoke_call("--route", "silent")
@@ -1697,7 +1715,7 @@ def test_local_transcript_opt_in_and_view_independence(route, monkeypatch, tmp_p
     monkeypatch.setattr(CommandTranscriber, "transcribe", lambda self, path: "快递放门口了")
     if enabled:
         monkeypatch.setenv("CHATVAULT_SAVE_TRANSCRIPT", "1")
-    result = _invoke_call("--json", *options)
+    result = _invoke_call("--route", "speaker", "--json", *options)
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert bool(opened) == ("--view" in options)
@@ -1708,3 +1726,83 @@ def test_local_transcript_opt_in_and_view_independence(route, monkeypatch, tmp_p
         assert [m["role"] for m in turns] == ["assistant", "caller", "assistant"]
         assert turns[1]["text"] == "快递放门口了"
     _assert_restored(route)
+
+@pytest.mark.parametrize("state", [None, macos_audio.WeChatAudio(12, (), (139,))])
+def test_live_needs_monitored_duplex_before_connecting(route, live_call, state):
+    route.process = state
+    result = _live_cli("--route", "speaker")
+    assert result.exit_code != 0 and not live_call.attempts and not route.events
+    assert not json.loads(result.stdout)["outcome"]["answered"]
+    result = _live_cli("--route", "loopback")
+    assert result.exit_code == 2 and not live_call.attempts and not route.events
+
+
+def test_live_wrong_output_never_starts_session(route, live_call):
+    route.process = macos_audio.WeChatAudio(12, (117,), (139,))
+    result = _live_cli("--route", "speaker", "--max-seconds", "1")
+    assert result.exit_code != 0 and not live_call.attempts and not live_call.messages
+    assert not json.loads(result.stdout)["outcome"]["answered"]
+    _assert_restored(route)
+
+
+def test_capture_refuses_reordered_input(route, monkeypatch):
+    session = route.session()
+    monkeypatch.setattr(audio, "list_capture_devices", lambda: [
+        AudioDevice(0, "Physical Mic"), AudioDevice(1, "BlackHole 2ch"),
+    ])
+    with pytest.raises(AudioDeviceError, match="Capture device changed"):
+        session.start()
+    assert "start" not in route.events
+    _assert_restored(route)
+
+
+def test_local_playback_rechecks_each_launch(route, monkeypatch):
+    session = route.session()
+    session.start()
+    monkeypatch.setattr(audio, "list_playback_devices", lambda: [AudioDevice(3, "Other device")])
+    with pytest.raises(AudioDeviceError, match="Playback device changed"):
+        session.run_command(["ffmpeg", "-audio_device_index", "3"], timeout=1)
+    session.close()
+    _assert_restored(route)
+
+
+def test_silent_close_stops_capture_then_holds_defaults_until_hangup(route, monkeypatch):
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    session = route.session(route="silent")
+    session.start()
+    began = route.clock
+
+    def during_shutdown():
+        assert route.events[-1] == "close"
+        assert route.defaults == {"input": 42, "output": 78}
+        elapsed = route.clock - began
+        if elapsed < 1 or 4 < elapsed < 5:
+            return route.process
+        return macos_audio.WeChatAudio()
+
+    monkeypatch.setattr(macos_audio, "wechat_audio", during_shutdown)
+    session.close()
+    assert route.clock - began >= 13
+    _assert_restored(route)
+
+def test_silent_monitor_loss_preserves_route_for_later_recovery(route):
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    session = route.session(route="silent")
+    session.start()
+    route.process = None
+    session.close()
+    session.close()
+    assert route.defaults == {"input": 42, "output": 78} and route.journal.exists()
+    assert any("confirm hang-up" in warning for warning in session.warnings)
+    route.process = macos_audio.WeChatAudio()
+    assert restore_pending_audio_state(route.journal)
+    _assert_restored(route)
+
+
+def test_playback_rejects_reused_device_index_and_name(route, monkeypatch):
+    session = route.session()
+    monkeypatch.setattr(audio, "list_playback_devices", lambda: [
+        AudioDevice(3, "MacBook Pro Speakers", "different-uid"),
+    ])
+    with pytest.raises(AudioDeviceError, match="Playback device changed"):
+        session.verify_playback()

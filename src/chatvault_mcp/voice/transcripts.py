@@ -48,34 +48,63 @@ class Conversation:
         self.state = "waiting"
         self.started = None
         self.id = None
+        self.save_error = None
         self._turns = {}
         self._file = None
         self.view = None
 
+    def _close_file(self):
+        stream, self._file = self._file, None
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                self.id = None
+                self.save_error = "save_failed"
+
+    def _write_record(self, record):
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        if self._file.write(line) != len(line):
+            raise OSError("Incomplete transcript write")
+
     def _append(self, record):
-        if self._file:
-            self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        if not self.directory or self.save_error:
+            return
+        try:
+            if record.get("state") == "connecting":
+                _make_private_directory(self.directory, None)
+                call_id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(6)
+                path = self.directory / (call_id + ".jsonl")
+                self._file = open(
+                    path, "x", encoding="utf-8", buffering=1,
+                    opener=lambda name, flags: os.open(name, flags | os.O_APPEND, 0o600),
+                )
+                self._write_record({"id": call_id, "engine": self.engine, "started": self.started})
+                self._write_record(record)
+                self.id = call_id
+            elif self._file is not None:
+                self._write_record(record)
+        except (OSError, ValueError):
+            self.id = None
+            self.save_error = "save_failed"
+            self._close_file()
 
     def status(self, state: str):
         if state == self.state:
             return
         if state == "connecting":
             self.started = time.time()
-            if self.directory:
-                _make_private_directory(self.directory, None)
-                self.id = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(6)
-                path = self.directory / (self.id + ".jsonl")
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)
-                self._file = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
-                self._append({"id": self.id, "engine": self.engine, "started": self.started})
-        self.state = state
         self._append({"state": state, "at": time.time()})
+        if state == "ended":
+            # The viewer stops refreshing as soon as it sees the final state.
+            self._close_file()
+        self.state = state
 
     def text(self, index: int, role: str, text: str):
         at = self._turns[index]["at"] if index in self._turns else time.time()
         item = {"index": index, "role": role, "text": text, "at": at}
-        self._turns[index] = item
         self._append(item)
+        self._turns[index] = item
 
     @property
     def turns(self):
@@ -89,9 +118,6 @@ class Conversation:
         try:
             self.status("ended")
         finally:
-            if self._file:
-                self._file.close()
-                self._file = None
             if self.view:
                 self.view.close()
 
@@ -125,12 +151,17 @@ def load_saved(directory: Path, call_id: str) -> Conversation:
         header = json.loads(stream.readline())
         call = Conversation(header["engine"])
         call.id, call.started = call_id, header["started"]
+        complete = False
         for line in stream:
             if not line.endswith(b"\n"):
+                complete = False
                 break  # A crash can leave the final write incomplete.
             item = json.loads(line)
+            complete = item.get("state") == "ended"
             if "index" in item:
                 call._turns[item["index"]] = item
+    if not complete:
+        call.save_error = "incomplete"
     call.state = "ended"
     return call
 
@@ -150,12 +181,19 @@ def render_call(call: Conversation, chinese: bool, state: str) -> str:
         for i, t in enumerate(call.turns, 1)
     ]
     count = len(messages)
-    saved = call.id is not None
+    if call.save_error == "save_failed":
+        storage = ("Save failed · A partial transcript may remain", "保存失败，可能留有部分记录")
+    elif call.save_error == "incomplete":
+        storage = ("Transcript may be incomplete", "记录可能不完整")
+    elif call.id is not None:
+        storage = ("Saved on this Mac", "保存在这台 Mac 上")
+    else:
+        storage = ("Not saved", "未保存")
     if chinese:
-        subtitle = f"{count} 条消息 · " + ("保存在这台 Mac 上" if saved else "未保存")
+        subtitle = f"{count} 条消息 · " + storage[chinese]
         empty = "暂无对话" if state == "ended" else "对话会实时显示在这里"
     else:
-        subtitle = f"{count} messages · " + ("Saved on this Mac" if saved else "Not saved")
+        subtitle = f"{count} messages · " + storage[chinese]
         empty = "No messages to display." if state == "ended" else "The conversation will appear here."
     return render_html_transcript(
         title, messages, self_label=assistant, plain_text=True, title=title, subtitle=subtitle,
