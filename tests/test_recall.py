@@ -746,6 +746,40 @@ def test_r2_p1_recall_scrubs_excluded_quoted_reply_and_raw_media_path(
         assert r["media_path"] is None
 
 
+@pytest.mark.parametrize(("relative_path", "recreate_dir"), [
+    ("message/message_0.db", False),
+    ("session/session.db-wal", True),
+])
+def test_recall_skip_unchanged_rescans_replaced_file(
+    tmp_path: Path, relative_path: str, recreate_dir: bool
+) -> None:
+    db_file = tmp_path / relative_path
+    db_file.parent.mkdir()
+    db_file.write_bytes(b"v1")
+    before = db_file.stat()
+    reader = MagicMock()
+    reader.list_chats.return_value = []
+    archive = RecallArchive(tmp_path, reader=reader)
+    archive.scan(skip_unchanged=True)
+    reader.list_chats.assert_called_once()
+
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"v2")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    if recreate_dir:
+        db_file.parent.rename(tmp_path / "previous")
+        db_file.parent.mkdir()
+    replacement.replace(db_file)
+    after = db_file.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert not os.path.samestat(before, after)
+
+    archive.scan(skip_unchanged=True)
+    assert reader.list_chats.call_count == 2
+    archive.scan(skip_unchanged=True)
+    assert reader.list_chats.call_count == 2
+
+
 def test_recall_skip_unchanged_avoids_rescanning_static_dbs(tmp_path: Path) -> None:
     """skip_unchanged=True short-circuits full scans when message/session DBs have not changed."""
     msg_dir = tmp_path / "message"
