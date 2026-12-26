@@ -37,6 +37,8 @@ TYPE_SYSMSG = 10000
 TYPE_REVOKE = 10002
 TIP_MARKS = ("撤回", "recalled a message", "revokemsg")
 
+_DBFileSignature = Tuple[str, int, int, int, int, int]
+
 
 def _safe_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool) or val == "":
@@ -77,7 +79,7 @@ class RecallArchive:
         self._indexed_msgs: Dict[str, Dict[int, Dict[str, Any]]] = {}
         self._archived_server_ids: Set[int] = set()
         self._processed_tip_ids: Set[int] = set()
-        self._last_db_signature: Optional[Tuple[Tuple[str, int, int], ...]] = None
+        self._last_db_signature: Optional[Tuple[_DBFileSignature, ...]] = None
         self._db_initialized = False
         if create_if_missing:
             self._init_db()
@@ -275,9 +277,9 @@ class RecallArchive:
             return content.strip()
         return None
 
-    def _compute_db_signature(self) -> Optional[Tuple[Tuple[str, int, int], ...]]:
+    def _compute_db_signature(self) -> Optional[Tuple[_DBFileSignature, ...]]:
         """Fingerprint decrypted message/session DB files to skip unchanged watcher cycles."""
-        entries: List[Tuple[str, int, int]] = []
+        entries: List[_DBFileSignature] = []
         for sub in ("message", "session"):
             sub_dir = self.db_dir / sub
             if not sub_dir.is_dir():
@@ -291,7 +293,8 @@ class RecallArchive:
                         st = p.stat()
                     except OSError:
                         continue
-                    entries.append((f"{sub}/{name}", st.st_mtime_ns, st.st_size))
+                    # Atomic replacements can preserve both file size and mtime.
+                    entries.append((f"{sub}/{name}", st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
             except OSError:
                 continue
         return tuple(entries) if entries else None
