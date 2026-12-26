@@ -750,6 +750,33 @@ def _state_owner_is_alive(data: Dict[str, object]) -> bool:
     return bool(command and lstart and lstart == expected_lstart)
 
 
+def _silent_idle(*, changed_at: float, quiet_since: Optional[float] = None, recovery: bool = False) -> bool:
+    """Restore only after continuous silence on both sides, including after a crash."""
+    announced = False
+    while True:
+        try:
+            state = macos_audio.wechat_audio()
+        except (OSError, RuntimeError):
+            return False
+        if state is None:
+            return False
+        now = time.monotonic()
+        if state.mic_pid or state.ringing or state.outputs:
+            if recovery:
+                return False
+            quiet_since = None
+            if not announced:
+                print("[audio] AI stopped. End the call to restore the Mac microphone and speakers.",
+                      file=sys.stderr)
+                announced = True
+        else:
+            if quiet_since is None:
+                quiet_since = now
+            if now - quiet_since >= (8 if quiet_since - changed_at < 30 else 1.5):
+                return True
+        time.sleep(0.2)
+
+
 def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
     """Restore routes saved by a previous run that was killed before cleanup."""
     path = Path(state_path) if state_path else DEFAULT_AUDIO_STATE_PATH
@@ -767,8 +794,7 @@ def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
         return False
     _kill_stale_capture(data)
     if data.get("mic_device_id") and data.get("defaults_switched"):
-        state = macos_audio.wechat_audio()
-        if state is None or state.mic_pid or state.ringing:
+        if not _silent_idle(changed_at=time.monotonic(), recovery=True):
             raise AudioDeviceError("End the call and stop client audio before recovering the silent route.")
     ok = _restore_state_payload(data)
     if ok:
@@ -912,7 +938,7 @@ class VirtualAudioSession:
                         quiet_since = now
                     # Switching itself can silence ringing for several seconds.
                     if self._journal_payload and now - quiet_since >= 9:
-                        self.close()
+                        self._restore_route(quiet_since=quiet_since)
                         if self._journal_payload:
                             raise AudioDeviceError("Cannot restore the unanswered call route")
                 self._keep_capture_open()
@@ -955,8 +981,9 @@ class VirtualAudioSession:
         if (not self._live or state.inputs) and data["capture_device_id"] in state.outputs and (
             self.route != "silent" or data["mic_device_id"] in state.inputs
         ):
-            if self._stable_since is None:
+            if self._stable_since is None or self._stable_inputs != state.inputs:
                 self._stable_since = now
+                self._stable_inputs = state.inputs
             self._follow_deadline = None
             return (not self._live and self.route != "silent") or now - self._stable_since >= 0.6
         self._stable_since = None
@@ -1184,53 +1211,28 @@ class VirtualAudioSession:
         self.flush()
         self.check_call()
 
-    def _wait_for_silent_release(self) -> bool:
-        if self.route != "silent" or not self.switch_defaults:
-            return True
-        quiet = self._mic_off_since
-        announced = False
-        while True:
-            try:
-                state = macos_audio.wechat_audio()
-            except (OSError, RuntimeError):
-                state = None
-            if state is None:
-                self.warnings.append("Cannot confirm hang-up. End the call and restart to restore audio.")
-                return False
-            now = time.monotonic()
-            if not self._mic_pid:
-                if not state.mic_pid:
-                    return True
-                self._mic_pid = state.mic_pid
-            if state.mic_pid or state.ringing:
-                quiet = None
-                if not announced:
-                    print("[audio] AI stopped. End the call to restore the Mac microphone and speakers.",
-                          file=sys.stderr)
-                    announced = True
-            else:
-                if quiet is None:
-                    quiet = now
-                if now - quiet >= (8 if quiet - self._changed_at < 30 else 1.5):
-                    return True
-            time.sleep(0.2)
-
     def close(self) -> None:
         try:
             if self._capture is not None:
                 capture, self._capture = self._capture, None
                 capture.close()
         finally:
-            if self._journal_payload is not None:
-                if not self._wait_for_silent_release():
-                    self._journal_payload = None  # Preserve the on-disk journal for recovery.
-                elif _restore_state_payload(self._journal_payload):
-                    self._journal_payload = None
-                    if self.state_path is not None:
-                        self.state_path.unlink(missing_ok=True)
-                else:
-                    self.warnings.append("Audio restoration incomplete. Recovery will retry on next launch.")
-                    self._save_state(self._journal_payload)
+            self._restore_route()
+
+    def _restore_route(self, *, quiet_since: Optional[float] = None) -> None:
+        if self._journal_payload is None:
+            return
+        if self.route == "silent" and self.switch_defaults:
+            if not _silent_idle(changed_at=self._changed_at, quiet_since=quiet_since):
+                self.warnings.append("Cannot confirm hang-up. End the call and restart to restore audio.")
+                return  # Keep the journal for recovery.
+        if _restore_state_payload(self._journal_payload):
+            self._journal_payload = None
+            if self.state_path is not None:
+                self.state_path.unlink(missing_ok=True)
+        else:
+            self.warnings.append("Audio restoration incomplete. Recovery will retry on next launch.")
+            self._save_state(self._journal_payload)
 
 
 __all__ = [

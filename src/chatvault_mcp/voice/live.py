@@ -133,7 +133,7 @@ class LiveBackend:
         self._queue = bytearray()
         self.observer = None
         self._turns = {}  # role -> (transcript index, end_ms)
-        self._ready = False
+        self._checked_at = 0.0
 
     def result(self) -> dict:
         seconds = (self.usage or {}).get("seconds")
@@ -189,14 +189,20 @@ class LiveBackend:
         try:
             while True:
                 # CoreAudio lookups can take longer than one playback frame.
-                self._ready = await asyncio.to_thread(self.session.route_ready)
-                if self._ready:
+                checked_at = time.monotonic()
+                if await asyncio.to_thread(self.session.route_ready):
+                    self._checked_at = checked_at
                     self._route_confirmed.set()
                 else:
                     self._route_confirmed.clear()
-                await asyncio.sleep(_FRAME_SECONDS)
+                await asyncio.sleep(max(0, checked_at + _FRAME_SECONDS / 2 - time.monotonic()))
         finally:
-            self._ready = False
+            self._route_confirmed.clear()
+
+    def _can_stream(self, last_frame):
+        # An in-flight poll from before the last frame cannot authorize the next.
+        return (self._route_confirmed.is_set() and self._checked_at > last_frame
+                and time.monotonic() - self._checked_at < 2 * _FRAME_SECONDS)
 
     async def _discard_warm(self):
         if self._warm:
@@ -317,8 +323,10 @@ class LiveBackend:
 
     async def _send_start(self, start):
         # Connecting may outlast a route change. The watcher owns all CoreAudio polling.
-        self._route_confirmed.clear()
-        await self._route_confirmed.wait()
+        connected = time.monotonic()
+        while not self._can_stream(connected):
+            self._route_confirmed.clear()
+            await self._route_confirmed.wait()
         await self._socket.send(start)
 
     async def _receive(self, key):
@@ -390,13 +398,15 @@ class LiveBackend:
         upload = asyncio.create_task(self._upload())
         try:
             tick = time.monotonic()
+            last_frame = 0.0
             while True:
                 if upload.done():
                     upload.result()
                 if player.returncode is not None:
                     raise LiveError("GPT-Live audio playback stopped")
                 frame = b""
-                if self._ready:
+                if self._queue and self._can_stream(last_frame):
+                    last_frame = time.monotonic()
                     frame = bytes(self._queue[:_FRAME_BYTES])
                     del self._queue[:_FRAME_BYTES]
                 player.stdin.write(frame.ljust(_FRAME_BYTES, b"\0"))
@@ -411,15 +421,20 @@ class LiveBackend:
 
     async def _upload(self):
         frame = bytearray()
+        last_frame = 0.0
         while True:
             data = await asyncio.to_thread(
                 self.session.read_frame, _FRAME_BYTES - len(frame), timeout=0.1
             )
-            if not self._ready:
+            if not self._route_confirmed.is_set():
                 frame.clear()
                 continue
             frame.extend(data)
             if len(frame) == _FRAME_BYTES:
+                if not self._can_stream(last_frame):
+                    frame.clear()
+                    continue
+                last_frame = time.monotonic()
                 await self._socket.send(json.dumps({
                     "type": "session.input_audio.append", "audio": base64.b64encode(frame).decode(),
                 }))

@@ -1806,3 +1806,35 @@ def test_playback_rejects_reused_device_index_and_name(route, monkeypatch):
     ])
     with pytest.raises(AudioDeviceError, match="Playback device changed"):
         session.verify_playback()
+
+
+def test_crash_recovery_refuses_one_idle_sample_before_audio_resumes(route, monkeypatch):
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    session = route.session(route="silent")
+    session.start()
+    probes = iter([macos_audio.WeChatAudio(), route.process])
+    monkeypatch.setattr(macos_audio, "wechat_audio", lambda: next(probes))
+    with pytest.raises(AudioDeviceError, match="End the call"):
+        restore_pending_audio_state(route.journal)
+    assert route.journal.exists() and route.defaults == {"input": 42, "output": 78}
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_output_only_resets_quiet_period_even_before_mic_detection(route, monkeypatch, answered):
+    session = route.session(route="silent")
+    session._apply_route()
+    route.clock = 40
+    if answered:
+        session._mic_pid = 12
+        session._mic_off_since = 30
+
+    def output_activity():
+        assert route.defaults == {"input": 42, "output": 78}
+        if route.clock < 41 or 42 < route.clock < 43:
+            return macos_audio.WeChatAudio(ringing=True)
+        return macos_audio.WeChatAudio()
+
+    monkeypatch.setattr(macos_audio, "wechat_audio", output_activity)
+    session.close()
+    assert route.clock >= 44.5
+    _assert_restored(route)
