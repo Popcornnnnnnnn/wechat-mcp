@@ -180,8 +180,25 @@ def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
     return False
 
 
+def _pbkdf_args_compatible(frame):
+    try:
+        for names, checks in (
+            (("x0", "x5", "x6"), ((0, 2), (1, 5), (2, PBKDF2_ROUNDS))),
+            (("rdi", "r9"), ((0, 2), (1, 5))),
+        ):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                values = [r.GetValueAsUnsigned() for r in regs]
+                return all(values[idx] == expected for idx, expected in checks)
+    except Exception:
+        pass
+    return True
+
+
 def bp_pbkdf_callback(frame, bp_loc, dict_):
     try:
+        if not _pbkdf_args_compatible(frame):
+            return False
         regs_pair = None
         for names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
             regs = [frame.FindRegister(n) for n in names]
