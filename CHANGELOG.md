@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Chinese README first:** `README.md` is now in Chinese and starts with the full feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
+
 ## [0.9.2] - 2026-12-26
 
 This release makes reads faster on large archives and returns more message details. New tools and service account messages are opt-in.

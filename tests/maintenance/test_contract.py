@@ -50,7 +50,7 @@ def test_guide_matches_owner_commands_and_does_not_advertise_mcp_maintenance():
     assert set(KINDS) == {"release", "vision"}
     assert all(f"| `{name}` |" in guide for name in KINDS)
     assert all(f"wechat_{action}" not in (DOCS / "TOOLS.md").read_text(encoding="utf-8") for action in ACTIONS)
-    for readme in ("README.md", "README_CN.md"):
+    for readme in ("README.md", "README_EN.md"):
         assert "(docs/MAINTENANCE.md)" in (ROOT / readme).read_text(encoding="utf-8")
     from tools.kit_contents import PROJECT
 

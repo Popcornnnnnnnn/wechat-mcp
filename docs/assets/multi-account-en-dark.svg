@@ -32,7 +32,7 @@
   <rect x="469" y="47" width="204" height="60" rx="8" fill="#090A0D"/>
   <rect x="466" y="44" width="204" height="60" rx="8" fill="#161920" stroke="#E5E7EB" stroke-width="1.4"/>
   <text x="480" y="68" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">MCP: chatvault</text>
-  <text x="480" y="89" class="sans" font-size="11" fill="#A1A1AA">38 tools · pinned</text>
+  <text x="480" y="89" class="sans" font-size="11" fill="#A1A1AA">40 tools · pinned</text>
   <line x1="670" y1="74" x2="702" y2="74" stroke="#525866" stroke-width="1.35" stroke-dasharray="4 3" marker-end="url(#arr)"/>
   <rect x="704" y="44" width="186" height="60" rx="8" fill="#13161B" stroke="#2E333D" stroke-width="1.2" stroke-dasharray="4 3"/>
   <text x="718" y="68" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">iLink A</text>
@@ -56,7 +56,7 @@
   <rect x="469" y="185" width="204" height="60" rx="8" fill="#090A0D"/>
   <rect x="466" y="182" width="204" height="60" rx="8" fill="#161920" stroke="#E5E7EB" stroke-width="1.4"/>
   <text x="480" y="206" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">MCP: chatvault-b</text>
-  <text x="480" y="227" class="sans" font-size="11" fill="#A1A1AA">38 tools · pinned</text>
+  <text x="480" y="227" class="sans" font-size="11" fill="#A1A1AA">40 tools · pinned</text>
   <line x1="670" y1="212" x2="702" y2="212" stroke="#525866" stroke-width="1.35" stroke-dasharray="4 3" marker-end="url(#arr)"/>
   <rect x="704" y="182" width="186" height="60" rx="8" fill="#13161B" stroke="#2E333D" stroke-width="1.2" stroke-dasharray="4 3"/>
   <text x="718" y="206" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">iLink B</text>

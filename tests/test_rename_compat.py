@@ -167,7 +167,7 @@ def test_public_surfaces_keep_neutral_brand_wording() -> None:
     strict_pattern = re.compile(r"(wechat|weixin|local-first|微信)", re.IGNORECASE)
     strict_files = [
         PROJECT_ROOT / "README.md",
-        PROJECT_ROOT / "README_CN.md",
+        PROJECT_ROOT / "README_EN.md",
         PROJECT_ROOT / "server.json",
         PROJECT_ROOT / "mcpb" / "manifest.json",
         PROJECT_ROOT / ".claude-plugin" / "marketplace.json",

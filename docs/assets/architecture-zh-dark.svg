@@ -67,7 +67,7 @@
   <!-- COL 4: Outputs -->
   <rect x="738" y="32" width="152" height="44" rx="8" fill="#161920" stroke="#22C55E" stroke-width="1.4"/>
   <text x="752" y="51" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">FastMCP</text>
-  <text x="752" y="67" class="mono" font-size="10.5" fill="#A1A1AA">48 / 38 工具</text>
+  <text x="752" y="67" class="mono" font-size="10.5" fill="#A1A1AA">50 / 40 工具</text>
 
   <rect x="738" y="87" width="152" height="44" rx="8" fill="#161920" stroke="#2E333D" stroke-width="1.2"/>
   <text x="752" y="106" class="sans" font-size="12.5" font-weight="700" fill="#F3F4F6">REST API</text>

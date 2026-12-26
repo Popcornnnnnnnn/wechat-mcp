@@ -39,7 +39,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DOC_FILES = sorted(
     [
         PROJECT_ROOT / "README.md",
-        PROJECT_ROOT / "README_CN.md",
+        PROJECT_ROOT / "README_EN.md",
         *(PROJECT_ROOT / "docs").glob("*.md"),
         *(PROJECT_ROOT / "skills").rglob("*.md"),
         *(PROJECT_ROOT / "plugins" / "chatvault-mcp").rglob("*.md"),
@@ -206,7 +206,7 @@ def test_docs_mcp_tools_and_params_match_server() -> None:
     core_n = len(core_tools)
     assert f"({core_n} Tools)" in tools_md
     assert f"{full_n}/{core_n}" in (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"{full_n}/{core_n}" in (PROJECT_ROOT / "README_CN.md").read_text(encoding="utf-8")
+    assert f"{full_n}/{core_n}" in (PROJECT_ROOT / "README_EN.md").read_text(encoding="utf-8")
 
     # Verify no unknown wechat_* MCP tool names appear across docs and skills
     known_tools = set(mcp_meta.TOOL_ANNOTATIONS.keys()) | set(full_tools.keys())
