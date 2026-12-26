@@ -198,12 +198,14 @@ REST Bearer Token、完整环境变量（`CHATVAULT_*`，兼容旧环境变量�
 
 ## 平台与版本支持
 
-**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** 两个平台都在测试阶段，自动测试只使用模拟数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。macOS 4.2.2 主窗口禁止截图（`NSWindowSharingNone` / `kCGWindowSharingState=0`），仅影响截图/GUI 工具，不影响本地库读取、同步、MCP 与 REST。
+**macOS 客户端 4.2.2（270861）**：已有配置可以继续读库。全新配置能否首次访问本地库仍[待验证](CONTRIBUTING.md#client-update-checks)。该版本主窗口禁止截图，不影响已有配置读库。
+
+**Linux 与 Windows 均尚未在真实桌面聊天客户端上验证，且均无内置活体取钥能力。** 两个平台都在测试阶段，自动测试只使用模拟数据库。在 Linux 或 Windows 登录桌面客户端不会自动生成密钥文件，ChatVault 也无法自行读取数据库密钥；用户必须自备授权且与本机库匹配的密钥文件或 32 字节原始口令（`keys --import` / `keys --passphrase-file` / `keys --discover-external`），否则仅可使用 `demo` 或 `import-zip`。
 
 | 能力 | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows（测试中，仅模拟数据） | Linux（测试中，仅模拟数据） |
 | --- | --- | --- | --- | --- | --- |
-| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 禁截图不影响读取） | 支持 | 支持 |
-| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | LLDB / Shadow | 自备密钥导入 | 自备密钥导入 |
+| 解密、查询、MCP、REST、`demo` | 支持 | 支持 | 支持（4.2.2 仅验证已有配置） | 支持 | 支持 |
+| 活体取钥（`vm` / `lldb` / `shadow`） | 支持 | 支持 | 4.2.2 待验证 | 自备密钥导入 | 自备密钥导入 |
 | V2 `.dat` 图片离线推导密钥（`kvcomm`） | V1 固定密钥 | 支持 | 支持 | 自备或手动指定 | 自备或手动指定 |
 | 朋友圈（`sns.db` + 缓存导出） | 有库则支持 | 已实测（4.1.12） | 已实测（4.2.1） | 有 `sns.db` 可读 | 有 `sns.db` 可读 |
 | 实时增量同步（`kqueue` / LaunchAgent） | 支持 | 支持 | 支持 | 轮询，可选计划任务登录自启 | 轮询，暂无自启 |

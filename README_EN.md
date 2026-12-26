@@ -197,12 +197,14 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 ## Platform and version support
 
-**Linux and Windows are not yet verified on a real desktop chat client, and neither has built-in live key extraction.** Both are in testing, and their automated tests use synthetic databases only. Signing into the desktop client on Linux or Windows does not create a key file or give ChatVault database keys; you must supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `keys --passphrase-file` / `keys --discover-external`), or use `demo` / `import-zip`. On macOS 4.2.2, the main window blocks screenshots (`NSWindowSharingNone` / `kCGWindowSharingState=0`); this affects screenshot/GUI tooling only and does not affect local reads, sync, MCP, or REST.
+**Desktop client 4.2.2 (270861) on macOS** — An existing setup can still read the database. First access from a fresh setup is [unverified](CONTRIBUTING.md#client-update-checks). The main window blocks screenshots, which does not affect database reads in the existing setup.
+
+**Linux and Windows are not yet verified on a real desktop chat client, and neither has built-in live key extraction.** Both are in testing, and their automated tests use synthetic databases only. Signing into the desktop client on Linux or Windows does not create a key file or give ChatVault database keys; you must supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `keys --passphrase-file` / `keys --discover-external`), or use `demo` / `import-zip`.
 
 | Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing, synthetic data only) | Linux (in testing, synthetic data only) |
 | --- | --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 reads unaffected by screenshot block) | Supported | Supported |
-| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | LLDB / Shadow | Import your own key | Import your own key |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verified with an existing setup only) | Supported | Supported |
+| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | 4.2.2 unverified | Import your own key | Import your own key |
 | Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | Your own key or manual override | Your own key or manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present | Read `sns.db` if present |
 | Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup | Polling, no automatic startup yet |

@@ -46,6 +46,16 @@ pytest -q tests/test_sanitization.py
 python -m build
 ```
 
+## Client update checks
+
+For each new desktop client version **or build**, record the OS, client version and build, and ChatVault version. Start each result as **unverified**.
+
+1. **Fresh setup first.** Can a new, isolated ChatVault profile open an authorized local database for the first time without reusing an existing profile, saved credentials or a cached snapshot? Leave the daily profile untouched. If this check fails or cannot run, keep the limitation visible in both READMEs.
+2. **Existing setup.** Record whether a previously configured profile still works after the update. Report this result separately.
+3. **Search and sync.** For each working setup, check a known message, a newly received test message and persistence after restart. Label synthetic tests and archive imports separately.
+
+Report pass, fail or unverified for each check. Share only versions, outcomes and sanitized error codes. Keep private data, logs and credentials off GitHub.
+
 ## Testing Without Live Weixin Data
 
 You do **not** need a live Weixin database, Full Disk Access, or SIP debugging changes to develop or test CLI, MCP, media, dossier, or index features:
