@@ -616,6 +616,32 @@ def export_offline_html_transcript(
 ) -> Path:
     """Export an offline chat-bubble HTML transcript with search, theme toggle, audio, and merged forwards."""
     out_path = Path(output_path)
+    doc = render_html_transcript(
+        session_name, messages, audio_map=audio_map, self_label=self_label, redact=redact,
+        privacy_policy=privacy_policy, session_meta_map=session_meta_map,
+    )
+    with private_output(out_path, "w") as out:
+        out.write(doc)
+    return out_path
+
+
+def render_html_transcript(
+    session_name: str,
+    messages: Sequence[Dict[str, Any]],
+    *,
+    audio_map: Optional[Dict[str, str]] = None,
+    self_label: str = "Me",
+    redact: bool = False,
+    privacy_policy: Optional[PrivacyPolicy] = None,
+    session_meta_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    title: str | None = None,
+    subtitle: str | None = None,
+    empty: str = "No messages to display.",
+    chinese: bool = False,
+    plain_text: bool = False,
+    refresh: bool = False,
+) -> str:
+    """Render the shared bubble view without writing a file."""
     sorted_msgs = _sort_messages_chronologically(messages)
     resolved_audio_map = dict(audio_map or {})
 
@@ -636,7 +662,9 @@ def export_offline_html_transcript(
         ts = _parse_ts(msg.get("create_time") or msg.get("ts") or msg.get("time"))
         time_str = str(msg.get("time") or _fmt_ts_utc(ts, "%Y-%m-%d %H:%M:%S"))
         msg_id = _msg_id_label(msg, idx + 1)
-        parsed = _parse_rich_content(
+        parsed = {
+            "text": str(msg.get("content", "")), "reply_to": None, "merged_items": [], "url": "",
+        } if plain_text else _parse_rich_content(
             msg,
             redact=redact,
             privacy_policy=privacy_policy,
@@ -736,26 +764,25 @@ def export_offline_html_transcript(
     body_html = (
         '<section class="panel">'
         '<div class="chat-stream">'
-        + ("".join(rows_html) if rows_html else '<div class="empty-note">No messages to display.</div>')
+        + ("".join(rows_html) if rows_html else f'<div class="empty-note">{_esc(empty)}</div>')
         + "</div>"
         "</section>"
     )
     rows_html.clear()
 
     doc = _wrap_html_document(
-        title=f"Transcript · {session_name}",
-        subtitle=f"{total_msgs} messages · Offline standalone viewer",
+        title=title or f"Transcript · {session_name}",
+        subtitle=subtitle or f"{total_msgs} messages · Offline standalone viewer",
         body_html=body_html,
         embedded_json_id="transcript-data",
-        embedded_data={"session": session_name, "messages": safe_records},
+        embedded_data={} if plain_text else {"session": session_name, "messages": safe_records},
         extra_css=_TRANSCRIPT_CSS,
+        chinese=chinese, refresh=refresh,
     )
     body_html = ""
     safe_records.clear()
 
-    with private_output(out_path, "w") as out:
-        out.write(doc)
-    return out_path
+    return doc
 
 
 def export_jsonl(messages: Sequence[Dict[str, Any]], output_path: Path | str) -> Path:

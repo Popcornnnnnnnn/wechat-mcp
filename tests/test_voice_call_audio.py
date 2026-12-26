@@ -51,6 +51,8 @@ from chatvault_mcp.voice.screening import ScreeningPolicy, VoiceCallScreener, de
 
 @pytest.fixture(autouse=True)
 def isolate_audio(monkeypatch, tmp_path):
+    monkeypatch.delenv("CHATVAULT_SAVE_TRANSCRIPT", raising=False)
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(tmp_path))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setattr(live, "_keychain_key", lambda: pytest.fail("Unexpected Keychain access"))
     monkeypatch.setattr(live, "_ENDPOINT", "ws://127.0.0.1:1")
@@ -1663,3 +1665,46 @@ def test_silent_missing_mic_or_feed_never_falls_back(route, monkeypatch):
     result = _invoke_call("--route", "silent")
     assert result.exit_code == 1 and "--route speaker" in result.output
     assert not route.spoken and not route.events
+
+
+def test_live_save_only_text_and_metadata(live_call, tmp_path):
+    from chatvault_mcp.voice.transcripts import load_saved
+
+    result, payload = live_call.invoke("--save-transcript")
+    assert result.exit_code == 0, result.output
+    directory = tmp_path / "call-transcripts"
+    call_id = payload["transcript_id"]
+    body = (directory / (call_id + ".jsonl")).read_text()
+    assert live_call.secret not in body and "audio" not in body
+    assert [m["text"] for m in load_saved(directory, call_id).turns] == ["不急，快递到了", "我记下了"]
+    assert "快递到了" not in result.stderr
+
+
+@pytest.mark.parametrize("enabled,options,save", [
+    (False, [], False), (True, [], True), (True, ["--no-save-transcript", "--view"], False),
+])
+def test_local_transcript_opt_in_and_view_independence(route, monkeypatch, tmp_path, enabled, options, save):
+    from chatvault_mcp.db.multimodal_index import CommandTranscriber
+    from chatvault_mcp.voice.transcripts import CallView, load_saved
+
+    opened = []
+
+    def fake_open(view):
+        opened.append(view.url)
+        view.delivered.set()
+
+    monkeypatch.setattr(CallView, "open", fake_open)
+    monkeypatch.setattr(CommandTranscriber, "transcribe", lambda self, path: "快递放门口了")
+    if enabled:
+        monkeypatch.setenv("CHATVAULT_SAVE_TRANSCRIPT", "1")
+    result = _invoke_call("--json", *options)
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert bool(opened) == ("--view" in options)
+    directory = tmp_path / "call-transcripts"
+    assert directory.exists() == save == ("transcript_id" in payload)
+    if save:
+        turns = load_saved(directory, payload["transcript_id"]).turns
+        assert [m["role"] for m in turns] == ["assistant", "caller", "assistant"]
+        assert turns[1]["text"] == "快递放门口了"
+    _assert_restored(route)

@@ -627,7 +627,29 @@ _INTERACTIVE_JS = """
       applyFilters();
     });
   });
-})();
+"""
+
+_REFRESH_JS = """
+  async function refresh() {
+    try {
+      const response = await fetch(location.href, {cache: "no-store"});
+      if (!response.ok) return;
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      const scroll = document.scrollingElement;
+      const follow = scroll.scrollHeight - scroll.scrollTop - innerHeight < 120;
+      for (const selector of ["title", "h1", ".subtitle"]) {
+        document.querySelector(selector).textContent = page.querySelector(selector).textContent;
+      }
+      const stream = document.querySelector(".chat-stream");
+      stream.replaceChildren(...page.querySelector(".chat-stream").childNodes);
+      items = Array.from(stream.querySelectorAll(".filterable-item"));
+      applyFilters();
+      if (follow) scroll.scrollTop = scroll.scrollHeight;
+      if (response.headers.get("X-Call-Ended") === "1") return;
+    } catch (_) {}
+    setTimeout(refresh, 500);
+  }
+  setTimeout(refresh, 500);
 """
 
 
@@ -640,16 +662,23 @@ def _wrap_html_document(
     embedded_data: Any,
     extra_css: str = "",
     show_search: bool = True,
+    chinese: bool = False,
+    refresh: bool = False,
 ) -> str:
+    placeholder = "搜索消息、姓名、标签…" if chinese else "Search messages, names, tags..."
+    search_label = "搜索报告" if chinese else "Search report"
+    theme = "切换主题" if chinese else "Toggle Theme"
+    lang = "zh-CN" if chinese else "en"
+    script = _INTERACTIVE_JS + (_REFRESH_JS if refresh else "") + "})();\n"
     search_html = (
         '<input type="search" id="search-input" class="search-input" '
-        'placeholder="Search messages, names, tags..." aria-label="Search report" />'
+        f'placeholder="{placeholder}" aria-label="{search_label}" />'
         if show_search
         else ""
     )
     return (
         "<!DOCTYPE html>\n"
-        '<html lang="en" data-theme="light">\n'
+        f'<html lang="{lang}" data-theme="light">\n'
         "<head>\n"
         '<meta charset="utf-8" />\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1" />\n'
@@ -665,14 +694,14 @@ def _wrap_html_document(
         "</div>\n"
         '<div class="controls">\n'
         f"{search_html}\n"
-        '<button type="button" id="theme-toggle" class="btn">Toggle Theme</button>\n'
+        f'<button type="button" id="theme-toggle" class="btn">{theme}</button>\n'
         "</div>\n"
         "</header>\n"
         f"{body_html}\n"
         "</div>\n"
         f'<script type="application/json" id="{_esc(embedded_json_id)}">'
         f"{_safe_json_for_script(embedded_data)}</script>\n"
-        f"<script>{_INTERACTIVE_JS}</script>\n"
+        f"<script>{script}</script>\n"
         "</body>\n"
         "</html>\n"
     )

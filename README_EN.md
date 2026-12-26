@@ -81,7 +81,7 @@ Features marked "opt-in" are off by default. The rest work once setup and the fi
 | **Export** | Export to Obsidian, HTML, CSV or JSONL |
 | **Sending** (opt-in) | Stage a draft for you to confirm, or send to allowlisted one-to-one chats through the official iLink Bot |
 | **Auto-reply** (opt-in) | Reply by your own rules, with an allowlist, rate limits and a review queue |
-| **Call assistant** (experimental) | Answer manually on macOS. Local by default. Speaker replies are audible in the room. Silent mode needs a separate driver not yet shipped. Opt-in GPT-Live sends audio to OpenAI at about US$0.05/minute. With `store:false`, abuse monitoring may still retain data for up to 30 days. Follow local notice and consent rules. [Setup](docs/TOOLS.md#call-assistant-on-macos) |
+| **Call assistant** (experimental) | Answer manually on macOS. Local by default. Speaker replies are audible in the room. Silent mode needs a separate driver not yet shipped. Read both sides with `--view`. Saving is off by default. With `--save-transcript`, saved text stays on the Mac. Opt-in GPT-Live sends audio to OpenAI at about US$0.05/minute. With `store:false`, abuse monitoring may still retain data for up to 30 days. Follow local notice and consent rules. [Setup](docs/TOOLS.md#call-assistant-on-macos) |
 
 ### Privacy and integration
 

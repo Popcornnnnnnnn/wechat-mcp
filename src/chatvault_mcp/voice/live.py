@@ -131,7 +131,8 @@ class LiveBackend:
         self._warm = None
         self._receiver = None
         self._queue = bytearray()
-        self._turns = {}  # role -> (transcript item, end_ms)
+        self.observer = None
+        self._turns = {}  # role -> (transcript index, end_ms)
         self._ready = False
 
     def result(self) -> dict:
@@ -232,6 +233,8 @@ class LiveBackend:
                 if interrupted.is_set():
                     return "interrupted"
             outcome.answered = True
+            if self.observer:
+                self.observer.status("connecting")
             if not warned:
                 self.log("[openai-live] Caller audio goes to OpenAI and is billed by session duration.")
             tasks = [asyncio.create_task(coro) for coro in (
@@ -348,18 +351,21 @@ class LiveBackend:
         """Group by each speaker's own pauses, because both can talk at once."""
         start, end = event.get("start_ms"), event.get("end_ms")
         timed = isinstance(start, (int, float)) and isinstance(end, (int, float))
-        item, last_end = self._turns.get(role, (None, None))
+        index, last_end = self._turns.get(role, (None, None))
         if timed and last_end is not None:
             joined = start - last_end < _TURN_GAP_MS
         else:
-            joined = bool(self.transcript) and self.transcript[-1] is item
+            joined = index == len(self.transcript) - 1
         if not joined:
             if not event["delta"].strip():
                 return
-            item = {"role": role, "text": ""}
-            self.transcript.append(item)
+            index = len(self.transcript)
+            self.transcript.append({"role": role, "text": ""})
+        item = self.transcript[index]
         item["text"] = (item["text"] + event["delta"]).replace(key, "[redacted]")
-        self._turns[role] = (item, end if timed else None)
+        self._turns[role] = (index, end if timed else None)
+        if self.observer:
+            self.observer.text(index, role, item["text"])
 
     async def _stream(self):
         try:
@@ -368,6 +374,8 @@ class LiveBackend:
             raise LiveError("Timed out waiting for OpenAI session.started") from None
         while not self._ready:
             await asyncio.sleep(_FRAME_SECONDS)
+        if self.observer:
+            self.observer.status("in_call")
         await asyncio.to_thread(self.session.start_capture)
         self.session.flush()
         player = await _player(self.session.playback_device.index)

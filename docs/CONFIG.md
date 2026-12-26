@@ -16,6 +16,12 @@ Follow local rules on notice and consent **before** streaming. Caller audio and 
 
 The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
 
+## Local call transcripts
+
+Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
+
+`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
+
 ## Outbound ledger upgrade
 
 Use a separate `CHATVAULT_SEND_LEDGER` for each account. Stop older writers before opening a ledger with the new code. Missing account bindings are never inferred from the active profile. Use [the explicit migration workflow](REPLY.md#migrating-an-existing-ledger) for eligible queued work. No new send permission is enabled by migration.
@@ -110,6 +116,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_DB_DIR` | Auto-discovered | Path to Desktop Chat 4.x `db_storage` folder |
 | `CHATVAULT_KEYS_FILE` | `~/.config/chatvault-mcp/keys.json` | Path to extracted encryption keys |
 | `CHATVAULT_DECRYPTED_DIR` | `~/.local/share/chatvault-mcp/decrypted` | Path for decrypted SQLite shards |
+| `CHATVAULT_SAVE_TRANSCRIPT` | `0` | Save call assistant transcripts on this Mac |
 | `CHATVAULT_RUNTIME_DIR` | `~/.local/share/chatvault-mcp/runtime` | Runtime directory containing private token files (`api-token`, `mcp-http-token`) |
 | `CHATVAULT_MCP_HTTP_TOKEN_FILE` | `<runtime_dir>/mcp-http-token` | Optional private (`0600`) Bearer token file for single-account/demo MCP Streamable HTTP (`/mcp`) and legacy SSE (`/sse`); ignored by `--connection-profile` |
 | `CHATVAULT_API_HOST` | `127.0.0.1` | REST API bind host (loopback only) |

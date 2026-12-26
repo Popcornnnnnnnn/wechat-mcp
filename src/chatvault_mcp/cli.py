@@ -3203,7 +3203,16 @@ def timeline_cmd(
         click.echo(f"\nNext page cursor: {res['next_cursor']}")
 
 
+def _call_transcript_dir(config_file: str | None) -> Path:
+    try:
+        return load_send_config_fallback(config_file=config_file).runtime_dir / "call-transcripts"
+    except WeChatConfigError as exc:
+        raise click.ClickException(_safe_cli_error(exc)) from exc
+
+
 @main.command("calls")
+@click.option("--transcripts", is_flag=True, help="List saved assistant calls without accessing chat databases")
+@click.option("--open", "open_id", metavar="ID", help="Open a saved conversation with --transcripts")
 @click.option("--db-dir", type=click.Path(file_okay=False), default=None, help="Decrypted database directory")
 @click.option("--config", "-c", type=click.Path(dir_okay=False), default=None, help="Path to config.json file")
 @click.option("--days", type=int, default=30, show_default=True, help="Look back this many days (ignored when --since is set)")
@@ -3216,6 +3225,8 @@ def timeline_cmd(
 @click.pass_context
 def calls_cmd(
     ctx: click.Context,
+    transcripts: bool,
+    open_id: Optional[str],
     db_dir: Optional[str],
     config: Optional[str],
     days: int,
@@ -3233,6 +3244,32 @@ def calls_cmd(
 
     if limit < 1:
         raise click.ClickException("Invalid --limit: must be >= 1.")
+    if open_id is not None and not transcripts:
+        raise click.UsageError("--open requires --transcripts")
+    if transcripts:
+        from chatvault_mcp.voice.transcripts import list_saved, load_saved
+
+        directory = _call_transcript_dir(_resolve_config_path(ctx, config))
+        try:
+            if open_id is not None:
+                saved = load_saved(directory, open_id)
+                saved.open_view()
+                saved.close()
+                if as_json:
+                    click.echo(json.dumps({"id": saved.id, "engine": saved.engine,
+                                           "started": saved.started, "transcript": saved.turns}, ensure_ascii=False))
+            else:
+                entries = list_saved(directory, min(limit, 1000))
+                if as_json:
+                    click.echo(json.dumps({"count": len(entries), "transcripts": entries}))
+                else:
+                    click.echo(f"Saved calls ({len(entries)}):")
+                    for entry in entries:
+                        click.echo(f"  {entry['id']}  {entry['engine']}")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise click.ClickException("Cannot read call transcripts. Check the ID and runtime directory.") from exc
+        return
+
     since_val = _parse_timestamp_arg(since, name="since")
     until_val = _parse_timestamp_arg(until, name="until")
     if since_val is None:
@@ -3297,6 +3334,9 @@ def calls_cmd(
 
 
 @main.command("call-assistant")
+@click.option("--save-transcript/--no-save-transcript", envvar="CHATVAULT_SAVE_TRANSCRIPT",
+              default=False, help="Save call text and metadata privately on this Mac")
+@click.option("--view", is_flag=True, help="Open a local live transcript in the default browser")
 @click.option("--engine", type=click.Choice(["local", "openai-live"]), default="local", show_default=True,
               help="openai-live sends caller audio to OpenAI and incurs charges.")
 @click.option("--live-voice", default="bailin", show_default=True, help="GPT-Live output voice")
@@ -3340,6 +3380,8 @@ def calls_cmd(
 @click.pass_context
 def call_assistant_cmd(
     ctx: click.Context,
+    save_transcript: bool,
+    view: bool,
     engine: str,
     live_voice: str,
     capture_device: str,
@@ -3474,7 +3516,7 @@ def call_assistant_cmd(
             "Pass --caller NAME[,NAME] for the allowlist checks, or use a policy JSON with allow_any=true explicitly."
         )
 
-    if live:
+    if live or view or save_transcript:
         decision = decide_incoming_call(policy=active_policy, caller_keys=caller_keys)
         if decision.action != "auto_answer":
             raise click.ClickException(f"Call screening declined: {decision.reason}")
@@ -3559,6 +3601,15 @@ def call_assistant_cmd(
     )
     if route == "speaker":
         log("[setup] Answer manually with the built-in mic. Pause music. Replies are audible in the room.")
+    conversation = None
+    if save_transcript or view:
+        from chatvault_mcp.voice.transcripts import Conversation
+
+        directory = _call_transcript_dir(_resolve_config_path(ctx, None)) if save_transcript else None
+        conversation = Conversation(engine, directory)
+        backend.observer = conversation
+        if view:
+            conversation.open_view()
     previous_sigterm = None
     try:
         previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -3580,7 +3631,11 @@ def call_assistant_cmd(
         log("[interrupted] stopping call assistant")
         outcome = ScreeningOutcome(action="interrupted", reason="keyboard_interrupt")
     finally:
-        session.close()
+        try:
+            session.close()
+        finally:
+            if conversation:
+                conversation.close()
         if previous_sigterm is not None:
             try:
                 signal.signal(signal.SIGTERM, previous_sigterm)
@@ -3621,6 +3676,10 @@ def call_assistant_cmd(
         "session_warnings": session.warnings,
         "notification": notification_outcome,
     }
+    if conversation and conversation.id:
+        payload["transcript_id"] = conversation.id
+        if not as_json:
+            click.echo(f"Saved transcript: {conversation.id}")
     if live:
         result = backend.result()
         payload.update(result)

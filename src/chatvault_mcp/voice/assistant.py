@@ -221,6 +221,7 @@ class VirtualAudioCallBackend:
         self.logger = logger or (lambda _msg: None)
         self.clock = clock
         self.log_transcript = bool(log_transcript)
+        self.observer = None
         self.transcript: List[dict[str, str]] = []
         self.caller_utterances: List[str] = []
         self.assistant_replies: List[str] = []
@@ -256,6 +257,8 @@ class VirtualAudioCallBackend:
         except Exception as exc:
             self._log(f"[audio] failed to start: {exc}")
             return False
+        if self.observer:
+            self.observer.status("connecting")
         self._call_started_at = self.clock()
         self._record_metric("startup_seconds", self._call_started_at - started)
         return True
@@ -271,6 +274,9 @@ class VirtualAudioCallBackend:
         if first:
             self._first_speak = False
             self._record_metric("disclosure_playback_seconds", elapsed)
+        if self.observer:
+            self.observer.status("in_call")
+            self.observer.text(len(self.transcript), "assistant", clean)
         self.transcript.append({"role": "assistant", "text": clean})
         self.assistant_replies.append(clean)
         if self.log_transcript:
@@ -375,6 +381,8 @@ class VirtualAudioCallBackend:
                     continue
                 empty_rounds = 0
                 self.caller_utterances.append(text)
+                if self.observer:
+                    self.observer.text(len(self.transcript), "caller", text)
                 self.transcript.append({"role": "caller", "text": text})
                 if self.log_transcript:
                     self._log(f"[caller] {text}")
