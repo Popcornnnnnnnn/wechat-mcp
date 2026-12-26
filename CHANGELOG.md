@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Chinese README first:** `README.md` is now in Chinese and starts with the full feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
 ||||||| parent of 919aff8 (Route WeChat call screening through speakers and stop on mic close)
 - On macOS, `call-assistant` now defaults to one BlackHole 2ch loopback for the caller and audible speaker playback at 40% through the physical mic. WeChat rejects the old two-loopback route, still available for other apps via `--route loopback`. Answer manually and pause other audio. Tested on real WeChat 4.2.2 calls: caller speech recognised; the reply route goes through speakers and mic. Caller-side sound quality has not been verified.
+||||||| parent of f2f76b3 (Keep GPT-Live calls running after non-fatal errors)
+- On macOS, `call-assistant` now defaults to one BlackHole 2ch loopback for the caller and audible speaker playback at 40% through the physical mic. WeChat rejects the old two-loopback route, still available for other apps via `--route loopback`. Answer manually and pause other audio. Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
 - On supported Macs, `--wait` detects the WeChat mic, confirms output routing and stops on hang-up. The local assistant boosts quiet speech, discards audio during playback, filters likely prompt echoes and restores output and volumes after interruptions. Unclear messages get a neutral reply while retaining the urgent flag for the owner. Plain console output omits transcripts.
 
 ## [0.9.2] - 2026-12-26

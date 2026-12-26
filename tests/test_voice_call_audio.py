@@ -1390,7 +1390,8 @@ def live_call(route, monkeypatch):
                 ws.close(reason=secret)
                 return
             if state.scenario == "server_error":
-                send("error", error={"message": "快递到了 " + secret, "code": secret})
+                send("error", error={"message": "快递到了 " + secret, "code": "content_filtered"})
+                send("error", error={"message": secret, "code": secret})
             while True:
                 event = json.loads(ws.recv(timeout=3))
                 state.messages.append(event)
@@ -1460,7 +1461,7 @@ def test_live_duplex_retry_route_gate_policy_disclosure_summary_and_cost(live_ca
 
 
 @pytest.mark.parametrize("scenario", [
-    "offline", "startup_error", "server_error", "disconnect", "capture_error", "play_error",
+    "offline", "startup_error", "disconnect", "capture_error", "play_error",
 ])
 def test_live_failure_redacts_restores_and_closes(live_call, scenario):
     live_call.scenario = scenario
@@ -1469,10 +1470,22 @@ def test_live_failure_redacts_restores_and_closes(live_call, scenario):
     assert "快递到了" not in result.stderr
     if scenario == "offline":
         assert live_call.attempts == 5 and "Cannot reach OpenAI" in result.stderr
-    elif scenario in ("capture_error", "play_error", "server_error"):
+    elif scenario in ("capture_error", "play_error"):
         assert live_call.closed and payload["usage_finalized"]
     else:
         assert not payload["usage_finalized"]
+
+
+def test_live_error_event_does_not_end_the_call(live_call):
+    live_call.scenario = "server_error"
+    result, payload = live_call.invoke()
+    assert result.exit_code == 0 and payload["outcome"]["reason"] == "time_limit"
+    assert live_call.closed and payload["usage_finalized"]
+    assert payload["session_warnings"] == [
+        "OpenAI reported a GPT-Live error (content_filtered).",
+        "OpenAI reported a GPT-Live error (unknown).",
+    ]
+    assert "快递到了" not in result.stderr
 
 
 @pytest.mark.parametrize("scenario", ["connect_hangup", "startup_hangup", "hangup"])

@@ -219,7 +219,7 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
 
 ### Call assistant on macOS
 
-Tested on real WeChat 4.2.2 calls: caller speech recognised; the reply route goes through speakers and mic. Caller-side sound quality has not been verified.
+Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
 
 1. Install ffmpeg and one BlackHole 2ch loopback. For the default local engine, also install whisper.cpp with a local ggml model. Allow microphone access for the terminal if macOS asks. Use `chatvault-mcp call-assistant --list-devices` to check names.
 2. In WeChat, use the built-in microphone and the system default speaker. Pause music, videos and other audio. System output goes to the transcription input during screening. The AI is audible in the room, and the physical mic also picks up room sounds.
@@ -250,7 +250,7 @@ chatvault-mcp call-assistant --engine openai-live --caller test --wait --live-vo
 - Caller speech and silence continue during replies so the model can handle interruptions. Saying goodbye does not close the session. End the call or press Ctrl+C. The hard time limit includes connection setup after routing begins and excludes the initial wait for a caller. It defaults to 240 seconds unless the policy or `--max-seconds` sets it. A bounded shutdown collects final usage after media stops.
 - `--json` includes the transcript, voice, duration, end reason, latest cumulative `usage`, `usage_finalized`, server reason and `estimated_cost_usd`. The estimate uses approximately US$0.05 per minute. Without final confirmation it also considers elapsed session time. The local notification uses caller words and urgency classification without another model request.
 
-**中文设置**　已在微信 Mac 版 4.2.2 真实通话中识别来电方语音。回复由扬声器播放，经麦克风传给对方，对方听到的音质尚未验证。安装一个 BlackHole 2ch 回环设备和 ffmpeg。本地引擎另需带模型的 whisper.cpp。暂停音乐等其他音频，微信使用内建麦克风并让扬声器跟随系统默认输出。运行上面的命令后自行核对来电人并手动接听。房间里的人能听到 AI，周围的声音也可能传给对方。微信不接受虚拟或聚合麦克风，双回环模式仅适用于其他应用。
+**中文设置**　已在微信 Mac 版 4.2.2 真实通话中识别来电方语音。回复由扬声器播放，经麦克风传给对方，对方手机里能听清。安装一个 BlackHole 2ch 回环设备和 ffmpeg。本地引擎另需带模型的 whisper.cpp。暂停音乐等其他音频，微信使用内建麦克风并让扬声器跟随系统默认输出。运行上面的命令后自行核对来电人并手动接听。房间里的人能听到 AI，周围的声音也可能传给对方。微信不接受虚拟或聚合麦克风，双回环模式仅适用于其他应用。
 
 支持进程监测时，`--wait` 会等微信打开麦克风，再切换默认输出，最多等 12 秒确认微信跟随。麦克风持续关闭至少半秒或进程变更时，助手停止。旧系统上请先手动将通话输出设为 BlackHole 再等待声音，或接听后用 `--no-wait` 自动切换。旧系统无法检测挂断，按 Ctrl+C 停止。默认扬声器音量为 40%，通话中的音量键调节的是 BlackHole。退出或崩溃后下次启动时会恢复设置。默认不打印逐字稿，桌面通知含留言，可用 `--no-notify` 关闭。
 

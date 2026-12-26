@@ -22,6 +22,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import time
@@ -185,7 +186,8 @@ class LiveBackend:
     async def _watch(self):
         try:
             while True:
-                self._ready = self.session.route_ready()
+                # CoreAudio lookups can take longer than one playback frame.
+                self._ready = await asyncio.to_thread(self.session.route_ready)
                 await asyncio.sleep(_FRAME_SECONDS)
         finally:
             self._ready = False
@@ -250,7 +252,8 @@ class LiveBackend:
         try:
             done, _ = await asyncio.wait([self._receiver, *streams], return_when=asyncio.FIRST_COMPLETED)
             if self._failed.is_set():
-                raise LiveError("OpenAI returned a GPT-Live error. Check API access and voice settings.")
+                raise LiveError(f"OpenAI rejected the GPT-Live session ({self._error_code}). "
+                                "Check API access and voice settings.")
             for task in done:
                 task.result()
             if not self.finalized:
@@ -267,10 +270,19 @@ class LiveBackend:
             event = json.loads(message)
             kind = event["type"]
             if kind == "error":
-                # Server text may echo credentials or caller content. Never print it.
-                self._failed.set()
+                # Server text may echo credentials or caller content. Print only the code.
+                error = event.get("error")
+                code = str(error.get("code")) if isinstance(error, dict) else ""
+                if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) or key in code:
+                    code = "unknown"
                 if not self._started.is_set():
+                    self._error_code = code
+                    self._failed.set()
                     return
+                # Moderation and rejected commands do not end the session.
+                warning = f"OpenAI reported a GPT-Live error ({code})."
+                if warning not in self.session.warnings:
+                    self.session.warnings.append(warning)
                 continue
             if kind == "session.started":
                 self.started_at = time.monotonic()
