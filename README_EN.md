@@ -203,7 +203,7 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 | Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing, synthetic data only) | Linux (in testing, synthetic data only) |
 | --- | --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verified with an existing setup only) | Supported | Supported |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verification covers only database access with an existing setup) | Supported | Supported |
 | Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | 4.2.2 unverified | Import your own key | Import your own key |
 | Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | Your own key or manual override | Your own key or manual override |
 | Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present | Read `sns.db` if present |
