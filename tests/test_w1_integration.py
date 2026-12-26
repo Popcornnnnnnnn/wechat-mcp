@@ -1451,22 +1451,40 @@ def test_p1_p2_cli_keys_timeline_redaction_and_docs(
         assert fake_img_key not in r_img.output
         assert json.loads(r_img.output)["verified_samples"] == 2
 
-    with (
-        patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=4321),
-        patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={"message/message_0.db": k_msg.hex()}),
-        patch("chatvault_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None),
-    ):
+    vm_keys = {"message/message_0.db": k_msg.hex()}
+    if sys.platform.startswith("linux"):
+        vm_patches = [
+            patch("chatvault_mcp.crypto.linux_scan.discover_wechat_pid", return_value=4321),
+            patch("chatvault_mcp.crypto.linux_scan.extract_linux_keys", return_value=vm_keys),
+            patch(
+                "chatvault_mcp.crypto.lldb_keys.run_lldb_extraction",
+                side_effect=AssertionError("lldb must not run on Linux"),
+            ),
+            patch(
+                "chatvault_mcp.crypto.vm_scan.scan_process_keys",
+                side_effect=AssertionError("vm_scan must not run on Linux"),
+            ),
+        ]
+    else:
+        vm_patches = [
+            patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=4321),
+            patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value=vm_keys),
+        ]
+    with contextlib.ExitStack() as stack:
+        for vm_patch in vm_patches:
+            stack.enter_context(vm_patch)
+        stack.enter_context(patch("chatvault_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None))
         r_vm = runner.invoke(
             main,
             ["keys", "--method", "vm", "--db-dir", str(acct_root), "--output", str(keys_vm_out), "--json"],
         )
-        assert r_vm.exit_code == 0, r_vm.output
-        assert k_msg.hex() not in r_vm.output
-        vm_json = json.loads(r_vm.output)
-        assert vm_json["extracted_dbs"] == ["message/message_0.db"]
-        merged = json.loads(keys_vm_out.read_text(encoding="utf-8"))
-        assert merged["_existing"] == "keep_me"
-        assert merged["message/message_0.db"]["enc_key"] == k_msg.hex()
+    assert r_vm.exit_code == 0, r_vm.output
+    assert k_msg.hex() not in r_vm.output
+    vm_json = json.loads(r_vm.output)
+    assert vm_json["extracted_dbs"] == ["message/message_0.db"]
+    merged = json.loads(keys_vm_out.read_text(encoding="utf-8"))
+    assert merged["_existing"] == "keep_me"
+    assert merged["message/message_0.db"]["enc_key"] == k_msg.hex()
 
     # P2 #3: SKILL.md no longer labels --shadow-bootstrap/--import as v0.4.0 on rule 3
     skill_md = (Path(__file__).resolve().parents[1] / "skills" / "chatvault-mcp" / "SKILL.md").read_text(
