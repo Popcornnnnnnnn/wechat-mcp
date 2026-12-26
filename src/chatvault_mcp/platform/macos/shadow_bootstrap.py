@@ -40,6 +40,12 @@ from chatvault_mcp.crypto.decrypt import verify_page1_hmac
 from chatvault_mcp.crypto.kdf import parse_passphrase_bytes
 from chatvault_mcp.crypto.lldb_keys import _log_lldb_diagnostics, find_wechat_pid
 from chatvault_mcp.platform.fs import clone_or_copy
+from chatvault_mcp.platform.macos.shadow_compat import (
+    bundle_has_wxld_layout,
+    inspect_shadow_bootstrap_compatibility,
+    is_compatible_shadow_app_copy,
+    sign_shadow_app_copy,
+)
 from chatvault_mcp.platform.paths import get_user_home
 from chatvault_mcp.privacy import redact_sensitive
 from chatvault_mcp.private_files import _make_private_directory, invoking_user_owner
@@ -279,6 +285,12 @@ def inspect_shadow_bootstrap_risks(
             "but pinned older builds (such as 4.1.x) may be blocked by Tencent's App Store update gate during a fresh shadow QR login."
         )
 
+    compat = inspect_shadow_bootstrap_compatibility(source)
+    for issue in compat.get("issues") or []:
+        warnings.append(f"Shadow copy layout issue [{issue['code']}]: {issue['message']}")
+    for compat_warning in compat.get("warnings") or []:
+        warnings.append(str(compat_warning))
+
     live_pid = _find_wechat_pid_fn()
     if live_pid is not None:
         warnings.append(
@@ -429,11 +441,16 @@ class ShadowWeChatBootstrap:
 
         src_short_ver, src_build_ver, _ = _validate_wechat_bundle(source)
         src_ver = (src_short_ver, src_build_ver) if (src_short_ver or src_build_ver) else None
+        wxld_layout = bundle_has_wxld_layout(source)
 
         if not force_rebuild and dest.is_dir() and not dest.is_symlink() and src_ver is not None:
             try:
                 dst_short, dst_build, _ = _validate_wechat_bundle(dest)
-                if (dst_short, dst_build) == src_ver and _is_valid_adhoc_signed_bundle(dest):
+                if (
+                    (dst_short, dst_build) == src_ver
+                    and _is_valid_adhoc_signed_bundle(dest)
+                    and (not wxld_layout or is_compatible_shadow_app_copy(dest))
+                ):
                     return dest
             except (ValueError, OSError):
                 pass
@@ -460,12 +477,20 @@ class ShadowWeChatBootstrap:
                 )
             except OSError:
                 pass
-            subprocess.run(
-                ["codesign", "--force", "--deep", "--sign", "-", str(dest)],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            if wxld_layout:
+                sign_shadow_app_copy(dest, source)
+                if not (
+                    _is_valid_adhoc_signed_bundle(dest)
+                    and is_compatible_shadow_app_copy(dest)
+                ):
+                    raise RuntimeError("Shadow WeChat 4.2 ad-hoc signing verification failed")
+            else:
+                subprocess.run(
+                    ["codesign", "--force", "--deep", "--sign", "-", str(dest)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
         except subprocess.CalledProcessError as exc:
             if dest.exists() and not dest.is_symlink():
                 _clear_immutable_flags(dest)
@@ -821,6 +846,19 @@ class ShadowWeChatBootstrap:
                 else self.shadow_home_path
             )
             self._validate_shadow_home_boundary(target_shadow_home)
+            source_path = Path(source_app).expanduser()
+            if source_path.is_dir():
+                compat = inspect_shadow_bootstrap_compatibility(source_path)
+                if not compat.get("supported", True):
+                    return {
+                        "diagnostic_code": compat.get("diagnostic_code")
+                        or "unsupported_shadow_layout",
+                        "passphrase_captured": False,
+                        "captured_count": 0,
+                        "derived_count": 0,
+                        "verified_dbs": [],
+                        "skipped_count": len(target_dbs),
+                    }
             prepared_app = self.prepare_shadow_app(
                 source_app=source_app,
                 dest_app=shadow_app,
@@ -893,6 +931,7 @@ class ShadowWeChatBootstrap:
 __all__ = [
     "SHADOW_SKIP_DIRS",
     "ShadowWeChatBootstrap",
+    "inspect_shadow_bootstrap_compatibility",
     "inspect_shadow_bootstrap_risks",
     "render_lldb_shadow_script",
 ]
