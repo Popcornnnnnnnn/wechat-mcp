@@ -2,6 +2,16 @@
 
 > **Rename & compatibility (v0.8.0):** Primary CLI is `chatvault-mcp`, Python module is `chatvault_mcp`, and environment variables use the `CHATVAULT_*` prefix. Legacy API identifiers (`wechat_core_*` / `wechat_*` tools, `wechat-core://` URIs, `wechat.*` schemas, server IDs), CLI aliases (`wechat-mcp`, `popcornnn-wechat-mcp`), the `wechat_mcp` Python import shim, `WECHAT_*` environment variable fallbacks, and upstream Desktop Chat 4.x client paths remain unchanged for backward compatibility.
 
+## Optional GPT-Live call assistant
+
+`call-assistant` uses `local` by default. For full-duplex audio on macOS install `pip install 'popcornnn-chatvault-mcp[live]'`, or use `uv sync --extra live` from source. The Live engine needs ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
+
+Set `OPENAI_API_KEY` through your environment's secret manager. If it is empty or unset, the assistant looks for a macOS Keychain generic password with service `chatvault-call-assistant` and account `openai`. Keep the key out of CLI arguments and policy files. Missing credentials, a missing extra or a failed connection stop the run. Only explicit `--engine openai-live` enables this service.
+
+Follow local rules on notice and consent **before** streaming. Caller audio and any other sound routed to BlackHole go to OpenAI. The assistant sets `store:false` and saves no live audio locally. Abuse-monitoring data may still be retained for up to 30 days. Voice sessions cost approximately US$0.05 per minute (2026-12-27). The default 240-second budget is about US$0.20. Speaker replies are audible in the room.
+
+The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
+
 ## Outbound ledger upgrade
 
 Use a separate `CHATVAULT_SEND_LEDGER` for each account. Stop older writers before opening a ledger with the new code. Missing account bindings are never inferred from the active profile. Use [the explicit migration workflow](REPLY.md#migrating-an-existing-ledger) for eligible queued work. No new send permission is enabled by migration.

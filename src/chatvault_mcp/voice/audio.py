@@ -104,7 +104,7 @@ def parse_playback_devices(text: str) -> List[AudioDevice]:
         if not m:
             continue
         raw = m.group(2).strip()
-        name, _, uid = raw.partition(", ")
+        name, _, uid = raw.rpartition(", ") if ", " in raw else (raw, "", "")
         devices.append(AudioDevice(index=int(m.group(1)), name=name.strip(), uid=uid.strip()))
     return devices
 
@@ -144,7 +144,18 @@ def list_playback_devices(ffmpeg: Optional[str] = None) -> List[AudioDevice]:
         check=False,
         timeout=15,
     )
-    return parse_playback_devices(proc.stderr or "")
+    devices = parse_playback_devices(proc.stderr or "")
+    if not any(dev.name == "(null)" and dev.uid for dev in devices):
+        return devices
+    # AudioToolbox can omit short names while still printing the correct UID.
+    try:
+        names = {d.uid: d.name for d in macos_audio.list_devices() if d.uid and d.name}
+    except (OSError, RuntimeError, AttributeError):
+        return devices
+    return [
+        AudioDevice(d.index, names[d.uid], d.uid) if d.name == "(null)" and d.uid in names else d
+        for d in devices
+    ]
 
 
 def resolve_device(spec: str, devices: List[AudioDevice], *, kind: str) -> AudioDevice:
@@ -438,6 +449,7 @@ class CaptureStream:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"},
             bufsize=0,
         )
         return self
@@ -774,6 +786,7 @@ class VirtualAudioSession:
         route: str = "speaker",
         speaker_volume: float = 0.4,
         capture_gain_db: float = 32.0,
+        sample_rate: int = CAPTURE_SAMPLE_RATE,
         switch_defaults: bool = True,
         capture_factory=None,
         speaker=None,
@@ -793,7 +806,7 @@ class VirtualAudioSession:
         self.switch_defaults = switch_defaults
         self.state_path = Path(state_path) if state_path is not None else None
         self._capture_factory = capture_factory or (
-            lambda dev: CaptureStream(dev, ffmpeg=ffmpeg, gain_db=capture_gain_db)
+            lambda dev: CaptureStream(dev, ffmpeg=ffmpeg, gain_db=capture_gain_db, sample_rate=sample_rate)
         )
         self._speaker = speaker or (
             lambda text: speak_with_say(
@@ -804,6 +817,7 @@ class VirtualAudioSession:
         self._use_coreaudio = sys.platform == "darwin" if use_coreaudio is None else use_coreaudio
         self._capture: Optional[CaptureStream] = None
         self._mic_pid = 0
+        self._mic_off_since: Optional[float] = None
         self._journal_payload: Optional[Dict[str, object]] = None
         self.warnings: List[str] = []
 
@@ -831,25 +845,48 @@ class VirtualAudioSession:
                 raise AudioDeviceError("WeChat microphone is inactive. Answer the call or use --wait.")
             time.sleep(0.2)
 
-    def check_call(self) -> tuple[int, ...]:
+    def _poll_call(self) -> Optional[tuple[int, ...]]:
+        """None pauses media until a missing microphone is confirmed or returns."""
         if not self._mic_pid:
             return ()
         state = macos_audio.wechat_audio()
         if state is None:
             raise AudioDeviceError("Lost CoreAudio process monitoring during the call")
+        if not state.mic_pid:
+            now = time.monotonic()
+            if self._mic_off_since is None:
+                self._mic_off_since = now
+            elif now - self._mic_off_since >= 0.5:
+                raise CallerEnded
+            return None
         if state.mic_pid != self._mic_pid:
+            # Never transfer a conversation to a different process.
             raise CallerEnded
+        self._mic_off_since = None
         return state.outputs
 
-    def _confirm_output(self, capture_id: int) -> None:
-        deadline = time.monotonic() + 12
-        while capture_id not in self.check_call():
-            if time.monotonic() >= deadline:
-                raise AudioDeviceError(
-                    f"WeChat did not switch to {self.capture_device.name} within 12 seconds. "
-                    "Select the system default speaker in WeChat."
-                )
-            time.sleep(0.2)
+    def check_call(self) -> tuple[int, ...]:
+        while (outputs := self._poll_call()) is None:
+            time.sleep(0.1)
+        return outputs
+
+    def route_ready(self) -> bool:
+        if not self._mic_pid:
+            return True
+        outputs = self._poll_call()
+        if outputs is None:
+            return False
+        if self._journal_payload["capture_device_id"] in outputs:
+            self._follow_deadline = None
+            return True
+        if self._follow_deadline is None:
+            raise AudioDeviceError("WeChat is no longer using the capture output")
+        if time.monotonic() >= self._follow_deadline:
+            raise AudioDeviceError(
+                f"WeChat did not switch to {self.capture_device.name} within 12 seconds. "
+                "Select the system default speaker in WeChat."
+            )
+        return False
 
     def _apply_route(self) -> None:
         cap = macos_audio.find_device(self.capture_device.name)
@@ -910,18 +947,19 @@ class VirtualAudioSession:
                 time.sleep(0.05)
             data[role + "_volume_applied"] = {str(k): v for k, v in current.items()}
         self._save_state(data)
-        if self._mic_pid:
-            self._confirm_output(cap.device_id)
+        self._follow_deadline = time.monotonic() + 12
 
     def start(
         self, *, wait_timeout: Optional[float] = None, rms_threshold: float = 350,
         frame_bytes: int = CAPTURE_SAMPLE_RATE * DEFAULT_FRAME_MS // 1000 * 2,
+        defer_capture: bool = False,
     ) -> None:
         if self._capture is not None:
             return
         if self._use_coreaudio and self.state_path is not None:
             recover_audio_route(self.state_path)
         self._mic_pid = 0
+        self._mic_off_since = None
         if self._use_coreaudio and self.route == "speaker":
             self._wait_for_mic(wait_timeout or 0)
         try:
@@ -935,19 +973,25 @@ class VirtualAudioSession:
                     raise AudioDeviceError("No call audio. Route call output to the capture device.")
             if self._use_coreaudio:
                 self._apply_route()
-            if self._capture is None:
-                self._capture = self._capture_factory(self.capture_device).start()
-            if self._journal_payload is not None:
-                capture_pid = getattr(self._capture, "pid", None)
-                if capture_pid:
-                    self._journal_payload["capture_pid"] = capture_pid
-                    self._journal_payload["capture_device_index"] = self.capture_device.index
-                    _, lstart = _process_identity(int(capture_pid))
-                    self._journal_payload["capture_lstart"] = lstart
-                    self._save_state(self._journal_payload)
+            if not defer_capture:
+                while not self.route_ready():
+                    time.sleep(0.1)
+                self.start_capture()
         except BaseException:
             self.close()
             raise
+
+    def start_capture(self) -> None:
+        if self._capture is None:
+            self._capture = self._capture_factory(self.capture_device).start()
+        if self._journal_payload is not None:
+            capture_pid = getattr(self._capture, "pid", None)
+            if capture_pid:
+                self._journal_payload["capture_pid"] = capture_pid
+                self._journal_payload["capture_device_index"] = self.capture_device.index
+                _, lstart = _process_identity(int(capture_pid))
+                self._journal_payload["capture_lstart"] = lstart
+                self._save_state(self._journal_payload)
 
     def run_command(self, args, *, timeout, input=None, capture_output=False, check=False, **kwargs):
         """Keep ffmpeg flowing and interrupt STT, brain or playback on disconnect."""

@@ -24,7 +24,7 @@ import sys
 
 import pytest
 
-from chatvault_mcp.voice import audio, macos_audio
+from chatvault_mcp.voice import audio, live, macos_audio
 from chatvault_mcp.voice.assistant import (
     BrainReply,
     CommandBrain,
@@ -51,6 +51,9 @@ from chatvault_mcp.voice.screening import ScreeningPolicy, VoiceCallScreener, de
 
 @pytest.fixture(autouse=True)
 def isolate_audio(monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr(live, "_keychain_key", lambda: pytest.fail("Unexpected Keychain access"))
+    monkeypatch.setattr(live, "_ENDPOINT", "ws://127.0.0.1:1")
     monkeypatch.setattr(macos_audio, "_load", lambda: pytest.fail("Unexpected CoreAudio access"))
     monkeypatch.setattr(audio, "CALL_TEMP_ROOT", tmp_path / "call-tmp")
     monkeypatch.setattr(audio, "DEFAULT_AUDIO_STATE_PATH", tmp_path / "state.json")
@@ -442,6 +445,7 @@ def route(monkeypatch, tmp_path):
         def __init__(self, *args, **kwargs):
             super().__init__()
             state.gain = kwargs.get("gain_db")
+            state.rate = kwargs.get("sample_rate")
 
         def start(self):
             state.events.append("start")
@@ -1058,7 +1062,7 @@ def test_mic_close_never_transcribes_tail_or_speaks_after_end(route, monkeypatch
         route.process = macos_audio.WeChatAudio()
 
     if phase == "routing":
-        monkeypatch.setattr(session, "_confirm_output", lambda dev: (end(), session.check_call()))
+        monkeypatch.setattr(session, "route_ready", lambda: (end(), session.check_call()))
     elif phase == "tail":
         read = session.read_frame
 
@@ -1219,3 +1223,307 @@ def test_cli_dual_route_other_apps_only(route, monkeypatch):
     assert result.exit_code == 0 and "BlackHole 16ch" in result.output
     assert ("input", 100) in route.events
     _assert_restored(route)
+
+
+def test_mic_dropout_pauses_speech_and_pid_replacement_ends_call(route, monkeypatch):
+    from chatvault_mcp.voice.screening import CallerEnded
+
+    session = route.session()
+    session.start()
+    original = route.process
+
+    def probe():
+        if route.clock < 0.3:
+            assert not route.spoken
+            return macos_audio.WeChatAudio()
+        return route.process
+
+    monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    session.speak("still here")
+    assert route.clock >= 0.3 and route.spoken == ["still here"]
+    route.process = macos_audio.WeChatAudio(original.mic_pid + 1, (78,))
+    with pytest.raises(CallerEnded):
+        session.speak("wrong process")
+    route.process = macos_audio.WeChatAudio()
+    start = route.clock
+    with pytest.raises(CallerEnded):
+        session.speak("disconnected")
+    assert route.clock - start >= 0.5 and route.spoken == ["still here"]
+    session.close()
+    _assert_restored(route)
+
+
+def _live_cli(*args):
+    from click.testing import CliRunner
+    from chatvault_mcp.cli import main
+
+    return CliRunner().invoke(main, [
+        "call-assistant", "--engine", "openai-live", "--caller", "test", "--json", *args,
+    ])
+
+
+def test_live_requires_policy_dependency_and_key_before_routing(route, monkeypatch, tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"enabled": True, "auto_answer": True, "allowlist": ["other"]}))
+    result = _live_cli("--policy", str(policy))
+    assert result.exit_code == 1 and "not_allowlisted" in result.output
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "websockets.asyncio.client", None)
+        result = _live_cli()
+        assert result.exit_code == 1 and "popcornnn-chatvault-mcp[live]" in result.output
+    monkeypatch.setattr(live, "_keychain_key", lambda: "")
+    result = _live_cli()
+    assert result.exit_code == 1 and "Missing OPENAI_API_KEY" in result.output
+    assert not route.events
+    _assert_restored(route)
+
+
+@pytest.mark.parametrize("option", [
+    "--tts-voice", "--whisper-model", "--whisper-prompt", "--language", "--brain-cmd", "--transcribe-cmd",
+])
+def test_live_rejects_local_options(route, option):
+    result = _live_cli(option, "test")
+    assert result.exit_code == 2 and "--engine local" in result.output
+    assert not route.events
+
+
+@pytest.fixture
+def live_call(route, monkeypatch):
+    """Loopback-only socket, fake PCM sources and no notification or credential access."""
+    import asyncio
+    import base64
+    import signal
+    import threading
+    import time
+    from types import SimpleNamespace
+    from websockets.asyncio.client import connect
+    from websockets.sync.server import serve
+    from chatvault_mcp.platform import notifier
+
+    secret = "fixture-credential"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    monkeypatch.setattr(live, "_CLOSE_TIMEOUT", 0.4)
+    state = SimpleNamespace(
+        scenario="normal", attempts=0, messages=[], played=[], notifications=[], players=0,
+        killed=False, secret=secret, failures=[], closed=False, connections=0,
+    )
+    monkeypatch.setattr(notifier, "send_notification", lambda **kw: state.notifications.append(kw))
+    monkeypatch.setattr(audio.time, "monotonic", time.monotonic)
+
+    def capture(self, nbytes, timeout):
+        time.sleep(0.01)
+        if state.scenario == "capture_error":
+            raise audio.AudioCaptureError("fake capture failure")
+        return bytes(nbytes)
+
+    monkeypatch.setattr(audio.CaptureStream, "read", capture)
+
+    class Player:
+        returncode = None
+
+        def __init__(self):
+            self.stdin = self
+
+        def write(self, data):
+            state.played.append(data)
+            if state.scenario == "play_error":
+                raise BrokenPipeError(secret)
+            if any(data):
+                if state.scenario == "hangup":
+                    route.process = macos_audio.WeChatAudio()
+                elif state.scenario in ("SIGTERM", "SIGINT"):
+                    signal.raise_signal(getattr(signal, state.scenario))
+                    state.scenario = "signalled"
+
+        async def drain(self):
+            pass
+
+        def kill(self):
+            state.killed = True
+
+        async def wait(self):
+            return 0
+
+    async def player(index):
+        state.players += 1
+        return Player()
+
+    monkeypatch.setattr(live, "_player", player)
+
+    async def client(url, **kwargs):
+        state.attempts += 1
+        assert kwargs["open_timeout"] == 4
+        if state.scenario == "connect_hangup":
+            route.process = macos_audio.WeChatAudio()
+            await asyncio.sleep(10)
+        if state.scenario == "offline" or (state.scenario == "normal" and state.attempts == 1):
+            raise OSError(secret)
+        return await connect(url, proxy=None, **kwargs)
+
+    monkeypatch.setattr(live, "_client", lambda: client)
+
+    def handler(ws):
+        def send(kind, **values):
+            ws.send(json.dumps(dict(type=kind, **values)))
+
+        try:
+            state.connections += 1
+            assert ws.request.headers["Authorization"] == "Bearer " + secret
+            assert secret not in route.journal.read_text()
+            state.messages.append(json.loads(ws.recv(timeout=2)))
+            if state.scenario == "startup_error":
+                send("error", error={"message": secret})
+                return
+            if state.scenario == "startup_hangup":
+                route.process = macos_audio.WeChatAudio()
+                time.sleep(0.65)
+            send("session.started")
+            if state.scenario == "normal":
+                assert "start" not in route.events
+                route.process = macos_audio.WeChatAudio(12, (78,))
+            send("session.usage.updated", usage={"seconds": 3})
+            send("session.input_transcript.delta", delta="不急，")
+            send("session.input_transcript.delta", delta="快递到了")
+            send("session.output_transcript.delta", delta="我记下了")
+            send("session.output_audio.delta", delta=base64.b64encode(b"\1" * 4800).decode())
+            if state.scenario == "disconnect":
+                ws.close(reason=secret)
+                return
+            if state.scenario == "server_error":
+                send("error", error={"message": "快递到了 " + secret, "code": secret})
+            while True:
+                event = json.loads(ws.recv(timeout=3))
+                state.messages.append(event)
+                if event["type"] == "session.close":
+                    state.closed = True
+                    if state.scenario == "no_ack":
+                        ws.recv(timeout=2)
+                        return
+                    send("session.closed", usage={"seconds": 12}, reason="close_requested")
+                    return
+                assert event["type"] == "session.input_audio.append"
+                assert base64.b64decode(event["audio"]) == bytes(2400)
+                if state.scenario == "normal" and sum(any(f) for f in state.played) >= 2:
+                    send("session.closed", usage={"seconds": 12, "debug": secret}, reason="expired")
+                    return
+        except Exception as exc:
+            if state.scenario != "no_ack":
+                state.failures.append(exc)
+
+    def invoke(*args):
+        if state.scenario == "normal":
+            route.process = macos_audio.WeChatAudio(12, (117,))
+        with serve(handler, "127.0.0.1", 0, close_timeout=1) as server:
+            port = server.socket.getsockname()[1]
+            monkeypatch.setattr(live, "_ENDPOINT", f"ws://127.0.0.1:{port}")
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                result = _live_cli("--max-seconds", "1", *args)
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        assert not state.failures, state.failures
+        assert not result.exception or isinstance(result.exception, SystemExit), result.exception
+        assert secret not in result.output
+        assert "billed" in result.stderr
+        assert not state.players or state.killed
+        _assert_restored(route)
+        return result, json.loads(result.stdout)
+
+    state.invoke = invoke
+    return state
+
+
+def test_live_duplex_retry_route_gate_policy_disclosure_summary_and_cost(live_call, route, tmp_path):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"enabled": True, "auto_answer": True, "allowlist": ["test"],
+                                  "disclosure": "我是 AI，请留言"}))
+    result, payload = live_call.invoke("--policy", str(policy))
+    assert result.exit_code == 0, result.output
+    assert live_call.attempts == 2 and live_call.connections == 1
+    start = live_call.messages[0]
+    assert start["type"] == "session.start"
+    config = start["session"]
+    assert config["store"] is False and config["model"] == "gpt-live-1.2"
+    assert config["audio"]["output"]["voice"] == "bailin"
+    assert "我是 AI，请留言" in config["input"][0]["content"][0]["text"]
+    assert route.rate == 24000 and route.gain == 32
+    assert live_call.players == 1 and all(len(f) == 2400 for f in live_call.played)
+    assert payload["engine"] == "openai-live" and payload["voice"] == "bailin"
+    assert payload["outcome"]["reason"] == "server_closed" and payload["server_reason"] == "expired"
+    assert payload["usage_finalized"] and payload["usage"]["seconds"] == 12
+    assert payload["estimated_cost_usd"] == 0.01 and payload["duration_seconds"] > 0
+    assert payload["caller_utterances"] == ["不急，快递到了"] and not payload["urgent"]
+    assert payload["assistant_replies"] == ["我记下了"] and "快递到了" not in result.stderr
+    assert "非紧急：不急，快递到了" in live_call.notifications[0]["message"]
+
+
+@pytest.mark.parametrize("scenario", [
+    "offline", "startup_error", "server_error", "disconnect", "capture_error", "play_error",
+])
+def test_live_failure_redacts_restores_and_closes(live_call, scenario):
+    live_call.scenario = scenario
+    result, payload = live_call.invoke()
+    assert result.exit_code == 1 and payload["outcome"]["error"]
+    assert "快递到了" not in result.stderr
+    if scenario == "offline":
+        assert live_call.attempts == 5 and "Cannot reach OpenAI" in result.stderr
+    elif scenario in ("capture_error", "play_error", "server_error"):
+        assert live_call.closed and payload["usage_finalized"]
+    else:
+        assert not payload["usage_finalized"]
+
+
+@pytest.mark.parametrize("scenario", ["connect_hangup", "startup_hangup", "hangup"])
+def test_live_caller_ends_during_connect_startup_and_playback(live_call, scenario):
+    live_call.scenario = scenario
+    result, payload = live_call.invoke()
+    assert result.exit_code == 0 and payload["outcome"]["reason"] == "ended_by_caller"
+    if scenario == "connect_hangup":
+        assert not live_call.connections
+    else:
+        assert live_call.closed and payload["usage_finalized"]
+    if scenario == "hangup":
+        assert sum(any(f) for f in live_call.played) == 1
+    else:
+        assert not live_call.players
+
+
+@pytest.mark.parametrize("scenario", ["time_limit", "no_ack", "SIGTERM", "SIGINT"])
+def test_live_limits_and_interrupts(live_call, scenario, monkeypatch):
+    if scenario.startswith("SIG") and os.name != "posix":
+        pytest.skip("POSIX interrupt handling")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setattr(live, "_keychain_key", lambda: live_call.secret)
+    live_call.scenario = scenario
+    result, payload = live_call.invoke("--log-transcript", "--live-voice", "marin")
+    assert live_call.closed and payload["voice"] == "marin"
+    assert "快递到了" in result.stderr
+    assert payload["outcome"]["reason"] == ("interrupted" if scenario.startswith("SIG") else "time_limit")
+    assert payload["usage_finalized"] is (scenario != "no_ack")
+    assert payload["duration_seconds"] <= 1.15
+
+
+def test_short_playback_name_resolved_by_uid_or_left_intact(monkeypatch):
+    from types import SimpleNamespace
+
+    listing = """[AudioToolbox @ 0x0] CoreAudio devices:
+[AudioToolbox @ 0x0] [8] (null), ExampleDevice_UID
+[AudioToolbox @ 0x0] [9] (null), Unknown_UID
+[AudioToolbox @ 0x0] [10] Desk, Speakers, Desk_UID"""
+    monkeypatch.setattr(audio.subprocess, "run", lambda *a, **kw: SimpleNamespace(stderr=listing))
+    monkeypatch.setattr(macos_audio, "list_devices", lambda: [
+        macos_audio.CoreAudioDevice(99, "CV Test A", "ExampleDevice_UID"),
+        macos_audio.CoreAudioDevice(8, "Wrong", "Desk_UID"),
+    ])
+    devices = audio.list_playback_devices(ffmpeg="fake")
+    assert resolve_device("CV Test A", devices, kind="playback").index == 8
+    assert devices[0].uid == "ExampleDevice_UID"
+    assert devices[1].name == "(null)" and devices[2].name == "Desk, Speakers"
+
+    def unavailable():
+        raise RuntimeError("CoreAudio unavailable")
+
+    monkeypatch.setattr(macos_audio, "list_devices", unavailable)
+    assert audio.list_playback_devices(ffmpeg="fake")[0].name == "(null)"
