@@ -47,13 +47,13 @@
       "methods": {
         "lldb": {
           "status": "pass",
-          "checked_at": null,
+          "checked_at": "2026-12-13",
           "chatvault_version": null,
           "verified_dbs": 19,
           "total_dbs": 19,
           "duration_seconds": null,
           "error_code": null,
-          "notes": "历史记录：lldb 已成功；docs/PROGRESS.md 记录在 4.2.1 (270604) 上提取并 HMAC 验证全部 19 个 SQLCipher 数据库（日期与 chatvault 版本未记录）。"
+          "notes": "历史记录：lldb 已成功；docs/PROGRESS.md 记录 2026-12-13 在 4.2.1 (270604) 上提取并 HMAC 验证全部 19 个 SQLCipher 数据库；chatvault 版本未记录。"
         },
         "vm": {
           "status": "unverified",

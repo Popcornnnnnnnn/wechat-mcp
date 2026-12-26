@@ -1532,3 +1532,302 @@ def test_shadow_preflight_risks_and_openssl_sqlite3_lldb_hooks(
     ns_sql["bp_sqlite3_key_v2_callback"](sql_frame, None, None)
     assert ns_sql["discovered"]["contact/contact.db"]["enc_key"] == contact_key.hex()
 
+
+
+def _capture_generated_lldb_script(
+    db_dir: Path,
+    staged_keys: Path,
+    timeout_seconds: int = 10,
+    staged_passphrase: Path | None = None,
+) -> str:
+    all_targets = lldb_keys.collect_target_databases(db_dir)
+    captured: list[str] = []
+
+    def capture_run(cmd, **_kwargs):
+        import_arg = next(a for a in cmd if a.startswith("command script import "))
+        script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
+        captured.append(script_path.read_text(encoding="utf-8"))
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("chatvault_mcp.crypto.lldb_keys.subprocess.run", side_effect=capture_run):
+        if staged_passphrase is None:
+            _capture_lldb_keys(1234, db_dir, all_targets, staged_keys, timeout_seconds)
+        else:
+            _capture_lldb_keys(
+                1234,
+                db_dir,
+                all_targets,
+                staged_keys,
+                timeout_seconds,
+                staged_passphrase=staged_passphrase,
+            )
+    assert len(captured) == 1
+    return captured[0]
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps = 0
+        self.on_sleep = None
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += float(seconds)
+        self.sleeps += 1
+        if self.on_sleep is not None:
+            self.on_sleep(self)
+
+
+class _FakeLldbProcess:
+    def __init__(self, lldb_mod) -> None:
+        self.lldb_mod = lldb_mod
+        self.state = lldb_mod.eStateRunning
+        self.continue_calls = 0
+        self.stop_calls = 0
+
+    def IsValid(self) -> bool:
+        return True
+
+    def Continue(self) -> None:
+        self.continue_calls += 1
+        self.state = self.lldb_mod.eStateRunning
+
+    def GetState(self) -> int:
+        return self.state
+
+    def Stop(self) -> None:
+        self.stop_calls += 1
+        self.state = self.lldb_mod.eStateStopped
+
+
+class _FakeLldbDebugger:
+    def __init__(self, proc) -> None:
+        self.proc = proc
+        self.async_calls: list[bool] = []
+
+    def SetAsync(self, value: bool) -> None:
+        self.async_calls.append(value)
+
+    def GetSelectedTarget(self):
+        return SimpleNamespace(GetProcess=lambda: self.proc)
+
+
+def _load_lldb_run_until_namespace(script_text: str):
+    lldb_mod = SimpleNamespace(
+        eStateStopped=1,
+        eStateRunning=2,
+        eStateExited=3,
+        eStateDetached=4,
+    )
+    proc = _FakeLldbProcess(lldb_mod)
+    dbg = _FakeLldbDebugger(proc)
+    lldb_mod.debugger = dbg
+    ns: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": lldb_mod}):
+        exec(compile(script_text, "lldb_run_until.py", "exec"), ns)
+    return ns, proc, dbg
+
+
+def test_lldb_run_until_waits_for_all_core_dbs_before_settling(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, _passphrase, expected_keys, _salts = synthetic_passphrase_storage
+    script_text = _capture_generated_lldb_script(db_dir, tmp_path / "settle_incomplete.json")
+    ns, proc, dbg = _load_lldb_run_until_namespace(script_text)
+    clock = _FakeClock()
+    ns["time"] = clock
+    assert ns["core_dbs"] == {
+        "contact/contact.db",
+        "session/session.db",
+        "message/message_0.db",
+        "message/nested/message_1.db",
+    }
+
+    def fake_scan(proc_obj, max_seconds=30.0):
+        ns["discovered"]["contact/contact.db"] = {
+            "enc_key": expected_keys["contact/contact.db"].hex()
+        }
+        ns["complete"] = False
+
+    ns["_scan_initial_memory"] = fake_scan
+    ns["run_until"](10.0)
+    assert proc.continue_calls == 1
+    assert clock.now == pytest.approx(10.0, abs=0.2)
+    assert proc.stop_calls == 1
+    assert dbg.async_calls == [True, False]
+
+
+def test_lldb_run_until_settles_once_all_core_dbs_found(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+    _write_passphrase_encrypted_db(
+        db_dir / "archive" / "archive.db",
+        passphrase,
+        bytes.fromhex("77" * 16),
+        "CREATE TABLE t(x INT);",
+    )
+    script_text = _capture_generated_lldb_script(db_dir, tmp_path / "settle_complete.json")
+    ns, proc, dbg = _load_lldb_run_until_namespace(script_text)
+    clock = _FakeClock()
+    ns["time"] = clock
+    assert "archive/archive.db" in ns["required_dbs"]
+    assert "archive/archive.db" not in ns["core_dbs"]
+
+    def fake_scan(proc_obj, max_seconds=30.0):
+        for rel, key_bytes in expected_keys.items():
+            ns["discovered"][rel] = {"enc_key": key_bytes.hex()}
+        ns["complete"] = False
+
+    ns["_scan_initial_memory"] = fake_scan
+    ns["run_until"](10.0)
+    assert proc.continue_calls == 1
+    assert clock.now == pytest.approx(4.0, abs=0.2)
+    assert proc.stop_calls == 1
+    assert dbg.async_calls == [True, False]
+
+
+def test_lldb_run_until_waits_for_uncaptured_passphrase_after_complete(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, _passphrase, expected_keys, _salts = synthetic_passphrase_storage
+    staged_passphrase = tmp_path / "wait_pass.key"
+    script_text = _capture_generated_lldb_script(
+        db_dir, tmp_path / "wait_keys.json", staged_passphrase=staged_passphrase
+    )
+    ns, proc, _dbg = _load_lldb_run_until_namespace(script_text)
+    clock = _FakeClock()
+    ns["time"] = clock
+
+    def fake_scan(proc_obj, max_seconds=30.0):
+        for rel, key_bytes in expected_keys.items():
+            ns["discovered"][rel] = {"enc_key": key_bytes.hex()}
+        ns["complete"] = True
+
+    ns["_scan_initial_memory"] = fake_scan
+    assert ns["passphrase_wanted"] is True
+    assert ns["_search_done"]() is False
+    ns["run_until"](10.0)
+    assert proc.continue_calls == 1
+    assert clock.now == pytest.approx(10.0, abs=0.2)
+    assert not staged_passphrase.exists()
+    assert ns["passphrase_captured"] is False
+
+
+def test_lldb_run_until_stops_after_passphrase_captured(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, passphrase, expected_keys, _salts = synthetic_passphrase_storage
+    staged_passphrase = tmp_path / "captured_pass.key"
+    script_text = _capture_generated_lldb_script(
+        db_dir, tmp_path / "captured_keys.json", staged_passphrase=staged_passphrase
+    )
+    ns, proc, _dbg = _load_lldb_run_until_namespace(script_text)
+    clock = _FakeClock()
+    ns["time"] = clock
+
+    def fake_scan(proc_obj, max_seconds=30.0):
+        for rel, key_bytes in expected_keys.items():
+            ns["discovered"][rel] = {"enc_key": key_bytes.hex()}
+        ns["complete"] = True
+
+    def on_sleep(fake_clock):
+        if fake_clock.sleeps == 10 and not ns["passphrase_captured"]:
+            ns["_persist_passphrase"](passphrase)
+
+    clock.on_sleep = on_sleep
+    ns["_scan_initial_memory"] = fake_scan
+    ns["run_until"](10.0)
+    assert proc.continue_calls == 1
+    assert clock.now == pytest.approx(1.0, abs=0.2)
+    assert staged_passphrase.read_text(encoding="utf-8") == passphrase.hex()
+    assert ns["passphrase_captured"] is True
+
+
+def test_lldb_breakpoints_capture_passphrase_when_already_complete(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, passphrase, expected_keys, salts = synthetic_passphrase_storage
+    mock_lldb = MagicMock()
+    mock_lldb.SBError.return_value.Success.return_value = True
+
+    staged_pp_pbkdf = tmp_path / "bp_pbkdf_pass.key"
+    script_pbkdf = _capture_generated_lldb_script(
+        db_dir, tmp_path / "bp_pbkdf_keys.json", staged_passphrase=staged_pp_pbkdf
+    )
+    ns_pbkdf: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": mock_lldb}):
+        exec(compile(script_pbkdf, "lldb_bp_pbkdf.py", "exec"), ns_pbkdf)
+    for rel, key_bytes in expected_keys.items():
+        ns_pbkdf["discovered"][rel] = {"enc_key": key_bytes.hex()}
+    ns_pbkdf["complete"] = True
+    contact_salt = salts["contact/contact.db"]
+    pbkdf_frame = MagicMock()
+    pbkdf_regs = {
+        "x0": _make_reg(2),
+        "x5": _make_reg(5),
+        "x6": _make_reg(256000),
+        "x1": _make_reg(0x70001000),
+        "x2": _make_reg(32),
+        "x3": _make_reg(0x70002000),
+        "x4": _make_reg(16),
+    }
+    pbkdf_frame.FindRegister.side_effect = lambda n: pbkdf_regs.get(n)
+    pbkdf_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.side_effect = [
+        passphrase,
+        contact_salt,
+    ]
+    assert ns_pbkdf["bp_pbkdf_callback"](pbkdf_frame, None, None) is True
+    assert staged_pp_pbkdf.read_text(encoding="utf-8") == passphrase.hex()
+    assert ns_pbkdf["passphrase_captured"] is True
+
+    staged_pp_sql = tmp_path / "bp_sql_pass.key"
+    script_sql = _capture_generated_lldb_script(
+        db_dir, tmp_path / "bp_sql_keys.json", staged_passphrase=staged_pp_sql
+    )
+    ns_sql: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": mock_lldb}):
+        exec(compile(script_sql, "lldb_bp_sql.py", "exec"), ns_sql)
+    for rel, key_bytes in expected_keys.items():
+        ns_sql["discovered"][rel] = {"enc_key": key_bytes.hex()}
+    ns_sql["complete"] = True
+    sql_frame = MagicMock()
+    sql_regs = {"x1": _make_reg(0x80001000), "x2": _make_reg(32)}
+    sql_frame.FindRegister.side_effect = lambda n: sql_regs.get(n)
+    sql_frame.GetThread.return_value.GetProcess.return_value.ReadMemory.return_value = passphrase
+    assert ns_sql["bp_sqlite3_key_callback"](sql_frame, None, None) is True
+    assert staged_pp_sql.read_text(encoding="utf-8") == passphrase.hex()
+    assert ns_sql["passphrase_captured"] is True
+
+
+def test_lldb_pbkdf_args_compatible_arm64_x86_64_and_missing_registers(
+    synthetic_passphrase_storage, tmp_path: Path
+) -> None:
+    _account_dir, db_dir, _passphrase, _expected_keys, _salts = synthetic_passphrase_storage
+    script_text = _capture_generated_lldb_script(db_dir, tmp_path / "compat_keys.json")
+    ns: dict[str, object] = {}
+    with patch.dict(sys.modules, {"lldb": MagicMock()}):
+        exec(compile(script_text, "lldb_pbkdf_args.py", "exec"), ns)
+    compat = ns["_pbkdf_args_compatible"]
+
+    def frame_for(regs, *, fail=False):
+        frame = MagicMock()
+        if fail:
+            frame.FindRegister.side_effect = RuntimeError("registers unavailable")
+        else:
+            frame.FindRegister.side_effect = lambda name: regs.get(name)
+        return frame
+
+    assert compat(frame_for({"x0": _make_reg(2), "x5": _make_reg(5), "x6": _make_reg(256000)})) is True
+    assert compat(frame_for({"x0": _make_reg(2), "x5": _make_reg(5), "x6": _make_reg(1000)})) is False
+    assert compat(frame_for({"x0": _make_reg(1), "x5": _make_reg(5), "x6": _make_reg(256000)})) is False
+    assert compat(frame_for({"x0": _make_reg(2), "x5": _make_reg(4), "x6": _make_reg(256000)})) is False
+    assert compat(frame_for({"rdi": _make_reg(2), "r9": _make_reg(5)})) is True
+    assert compat(frame_for({"rdi": _make_reg(1), "r9": _make_reg(5)})) is False
+    assert compat(frame_for({"rdi": _make_reg(2), "r9": _make_reg(6)})) is False
+    assert compat(frame_for({})) is True
+    assert compat(frame_for({"x0": _make_reg(2), "x5": _make_reg(5, valid=False)})) is True
+    assert compat(frame_for({}, fail=True)) is True

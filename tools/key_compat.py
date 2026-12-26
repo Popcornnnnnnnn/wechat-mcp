@@ -25,7 +25,7 @@ import re
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -168,6 +168,11 @@ def _normalize_platform(value: Any) -> str:
     return text
 
 
+def _normalize_platform_version(value: Any) -> Optional[str]:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
 def find_entry(
     matrix: Dict[str, Any],
     platform_name: str,
@@ -175,7 +180,12 @@ def find_entry(
     wechat_build: Optional[str],
     platform_version: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Find a matrix entry by (platform, wechat_version, wechat_build), preferring OS match."""
+    """Find a matrix entry by platform/version/build, matching OS version strictly.
+
+    Exact platform_version matches win; entries recorded without a platform_version
+    (historical records) remain a compatibility fallback. Entries pinned to another
+    OS version never match.
+    """
     if not wechat_version or not wechat_build:
         return None
     entries = matrix.get("entries")
@@ -194,14 +204,15 @@ def find_entry(
         candidates.append(entry)
     if not candidates:
         return None
-    if platform_version:
+    target_version = _normalize_platform_version(platform_version)
+    if target_version is not None:
         for entry in candidates:
-            if str(entry.get("platform_version") or "").strip() == str(platform_version).strip():
+            if _normalize_platform_version(entry.get("platform_version")) == target_version:
                 return entry
     for entry in candidates:
-        if not entry.get("platform_version"):
+        if _normalize_platform_version(entry.get("platform_version")) is None:
             return entry
-    return candidates[0]
+    return None
 
 
 def _method_record(entry: Optional[Dict[str, Any]], method: str) -> Dict[str, Any]:
@@ -392,17 +403,54 @@ def _write_keys_file(keys_path: Path, mapping: Dict[str, bytes]) -> None:
         pass
 
 
+_CORE_DIRECT_DBS = ("contact/contact.db", "session/session.db")
+_CORE_MESSAGE_DB_RE = re.compile(r"^message_[0-9]+\.db$")
+
+
 def _is_core_db(rel_path: str) -> bool:
     normalized = rel_path.replace("\\", "/")
-    if normalized in ("contact/contact.db", "session/session.db"):
+    if normalized in _CORE_DIRECT_DBS:
         return True
     parts = normalized.split("/")
     return (
         normalized.startswith("message/")
         and len(parts) >= 2
-        and parts[-1].startswith("message_")
-        and parts[-1].endswith(".db")
+        and bool(_CORE_MESSAGE_DB_RE.fullmatch(parts[-1]))
     )
+
+
+def _message_shard_has_content(db_dir: Path, rel_path: str) -> bool:
+    normalized = rel_path.replace("\\", "/")
+    db_path = db_dir / normalized
+    if db_path.is_symlink() or not db_path.is_file():
+        return False
+    try:
+        if db_path.stat().st_size > 4096:
+            return True
+        wal_path = db_dir / (normalized + "-wal")
+        if wal_path.is_symlink() or not wal_path.is_file():
+            return False
+        return wal_path.stat().st_size > 0
+    except OSError:
+        return True
+
+
+def _required_core_dbs(db_dir: Path, target_pages: Dict[str, bytes]) -> List[str]:
+    """Core DBs present in targets whose Page 1 HMAC must verify for a pass.
+
+    contact/contact.db and session/session.db are always required when present.
+    message/message_<N>.db shards are required when non-empty (>1 page or non-empty -wal);
+    single-page unopened shards are treated as empty and do not block a pass. Auxiliary
+    message libraries such as message_fts.db/message_resource.db are not core.
+    """
+    required: List[str] = []
+    for rel in target_pages:
+        normalized = rel.replace("\\", "/")
+        if not _is_core_db(normalized):
+            continue
+        if normalized in _CORE_DIRECT_DBS or _message_shard_has_content(db_dir, normalized):
+            required.append(normalized)
+    return sorted(required)
 
 
 def _safe_code(value: Any, fallback: str) -> str:
@@ -410,8 +458,8 @@ def _safe_code(value: Any, fallback: str) -> str:
     return text if _SAFE_CODE_RE.fullmatch(text) else fallback
 
 
-def _today_utc() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+def _today_local() -> str:
+    return datetime.now().date().isoformat()
 
 
 def _upsert_method_record(matrix: Dict[str, Any], payload: Dict[str, Any], notes_text: str) -> Dict[str, Any]:
@@ -419,30 +467,33 @@ def _upsert_method_record(matrix: Dict[str, Any], payload: Dict[str, Any], notes
     if not isinstance(entries, list):
         entries = []
         matrix["entries"] = entries
+    platform = payload.get("platform")
+    platform_version = _normalize_platform_version(payload.get("platform_version"))
+    wechat_version = payload.get("wechat_version")
+    wechat_build = payload.get("wechat_build")
     entry: Optional[Dict[str, Any]] = None
     for candidate in entries:
         if not isinstance(candidate, dict):
             continue
-        if _normalize_platform(candidate.get("platform")) != _normalize_platform(payload.get("platform")):
+        if _normalize_platform(candidate.get("platform")) != _normalize_platform(platform):
             continue
-        if str(candidate.get("wechat_version") or "").strip() != str(payload.get("wechat_version") or "").strip():
+        if _normalize_platform_version(candidate.get("platform_version")) != platform_version:
             continue
-        if str(candidate.get("wechat_build") or "").strip() != str(payload.get("wechat_build") or "").strip():
+        if str(candidate.get("wechat_version") or "").strip() != str(wechat_version or "").strip():
+            continue
+        if str(candidate.get("wechat_build") or "").strip() != str(wechat_build or "").strip():
             continue
         entry = candidate
         break
     if entry is None:
         entry = {
-            "platform": payload.get("platform"),
-            "platform_version": payload.get("platform_version"),
-            "wechat_version": payload.get("wechat_version"),
-            "wechat_build": payload.get("wechat_build"),
+            "platform": platform,
+            "platform_version": platform_version,
+            "wechat_version": wechat_version,
+            "wechat_build": wechat_build,
             "methods": {},
         }
         entries.append(entry)
-    else:
-        if payload.get("platform_version"):
-            entry["platform_version"] = payload.get("platform_version")
     methods = entry.get("methods")
     if not isinstance(methods, dict):
         methods = {}
@@ -506,11 +557,12 @@ def run_check(
     app_path = Path(wechat_app).expanduser()
     bundle = read_wechat_bundle(app_path)
     chatvault_version = get_chatvault_version()
-    checked_at = _today_utc()
+    checked_at = _today_local()
     timeout_value = max(1, int(timeout))
 
     total_dbs = 0
     verified_names: List[str] = []
+    required_core: List[str] = []
     error_code: Optional[str] = None
     diagnostics: Optional[str] = None
 
@@ -521,6 +573,7 @@ def run_check(
         else:
             target_pages = _collect_target_pages(resolved_db)
             total_dbs = len(target_pages)
+            required_core = _required_core_dbs(resolved_db, target_pages)
             if not target_pages:
                 error_code = "no_target_databases"
             else:
@@ -576,9 +629,10 @@ def run_check(
                                 else:
                                     failed_names.append(rel)
 
-                        has_core = any(_is_core_db(rel) for rel in verified_names)
+                        verified_core = {rel.replace("\\", "/") for rel in verified_names}
+                        missing_core = [rel for rel in required_core if rel not in verified_core]
                         all_ok = not bad_entries and not failed_names
-                        if all_ok and has_core:
+                        if all_ok and required_core and not missing_core:
                             pass
                         else:
                             if bad_entries:
@@ -588,8 +642,10 @@ def run_check(
                                 error_code = "key_for_unknown_database" if missing else "hmac_mismatch"
                             elif not verified_names:
                                 error_code = "no_verified_db_keys"
-                            else:
+                            elif not required_core:
                                 error_code = "no_core_db_key"
+                            else:
+                                error_code = "core_db_keys_missing"
                             if diagnostics and not verified_names:
                                 error_code = _safe_code(diagnostics, error_code)
     except Exception as exc:

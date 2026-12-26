@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional
@@ -330,7 +331,7 @@ def test_check_lldb_passes_and_does_not_touch_user_keys(
     db_dir = make_db_dir(tmp_path)
     calls = install_fake_lldb(
         monkeypatch,
-        {"contact/contact.db": KEY_HEX, "archive/archive.db": KEY_HEX},
+        {"contact/contact.db": KEY_HEX, "message/message_0.db": KEY_HEX, "archive/archive.db": KEY_HEX},
     )
     home = tmp_path / "home"
     user_keys = home / ".config" / "chatvault-mcp" / "keys.json"
@@ -347,10 +348,11 @@ def test_check_lldb_passes_and_does_not_touch_user_keys(
     assert payload["wechat_version"] == "4.2.2"
     assert payload["wechat_build"] == "270861"
     assert payload["chatvault_version"] == "0.9.2"
-    assert payload["verified_dbs"] == 2
+    assert payload["verified_dbs"] == 3
     assert payload["total_dbs"] == 3
     assert payload["error_code"] is None
     assert payload["duration_seconds"] >= 0
+    assert payload["checked_at"] == key_compat._today_local()
     assert payload["matrix_updated"] is False
     assert calls["db_dir"] == db_dir
     assert calls["timeout_seconds"] == 9
@@ -359,7 +361,7 @@ def test_check_lldb_passes_and_does_not_touch_user_keys(
     assert user_keys.read_text(encoding="utf-8") == "SENTINEL"
     assert not (home / ".local" / "share" / "chatvault-mcp" / "decrypted").exists()
 
-    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX})
+    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX, "message/message_0.db": KEY_HEX})
     rc = key_compat.main(
         [
             "check",
@@ -400,6 +402,15 @@ def test_check_lldb_failure_modes(
     mismatch = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
     assert mismatch["status"] == "fail"
     assert mismatch["error_code"] == "hmac_mismatch"
+
+    install_fake_lldb(
+        monkeypatch,
+        {"contact/contact.db": KEY_HEX, "archive/archive.db": KEY_HEX},
+    )
+    missing_core = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
+    assert missing_core["status"] == "fail"
+    assert missing_core["error_code"] == "core_db_keys_missing"
+    assert missing_core["verified_dbs"] == 2
 
     install_fake_lldb(
         monkeypatch,
@@ -635,3 +646,279 @@ def test_write_new_entry_and_atomic_temp_cleanup(
     assert entry["methods"]["lldb"]["status"] == "pass"
     assert entry["methods"]["lldb"]["notes"]
     assert not list(tmp_path.glob(".key-compat-*.tmp"))
+
+
+def test_check_core_db_rules_for_empty_message_shard_and_non_core(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    app = make_app(tmp_path)
+    db_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db", "session/session.db"),
+        plaintext=False,
+        name="core_rules",
+    )
+    empty_message = db_dir / "message" / "message_0.db"
+    empty_message.parent.mkdir(parents=True, exist_ok=True)
+    generate_synthetic_encrypted_db(KEY_HEX, "", output_path=empty_message)
+    assert empty_message.stat().st_size == 4096
+    non_core = db_dir / "favorite" / "favorite_fts.db"
+    non_core.parent.mkdir(parents=True, exist_ok=True)
+    generate_synthetic_encrypted_db(KEY_HEX, "CREATE TABLE t(x INT);", output_path=non_core)
+    for rel in ("message/message_fts.db", "message/message_resource.db"):
+        auxiliary = db_dir / rel
+        auxiliary.parent.mkdir(parents=True, exist_ok=True)
+        generate_synthetic_encrypted_db(KEY_HEX, "CREATE TABLE t(x INT);", output_path=auxiliary)
+    install_fake_lldb(
+        monkeypatch,
+        {"contact/contact.db": KEY_HEX, "session/session.db": KEY_HEX},
+    )
+
+    payload = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
+    assert payload["status"] == "pass"
+    assert payload["verified_dbs"] == 2
+    assert payload["total_dbs"] == 6
+
+    message = db_dir / "message" / "message_1.db"
+    generate_synthetic_encrypted_db(KEY_HEX, "CREATE TABLE t(x INT);", output_path=message)
+    non_empty = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
+    assert non_empty["status"] == "fail"
+    assert non_empty["error_code"] == "core_db_keys_missing"
+    assert non_empty["verified_dbs"] == 2
+    assert non_empty["total_dbs"] == 7
+
+    wal_dir = make_db_dir(
+        tmp_path,
+        encrypted=("contact/contact.db",),
+        plaintext=False,
+        name="wal_rules",
+    )
+    wal_message = wal_dir / "message" / "message_0.db"
+    wal_message.parent.mkdir(parents=True, exist_ok=True)
+    generate_synthetic_encrypted_db(KEY_HEX, "", output_path=wal_message)
+    (wal_dir / "message" / "message_0.db-wal").write_bytes(b"\x00" * 4096)
+    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX})
+    wal_payload = key_compat.run_check(method="lldb", wechat_app=app, db_dir=wal_dir)
+    assert wal_payload["status"] == "fail"
+    assert wal_payload["error_code"] == "core_db_keys_missing"
+
+
+def test_find_entry_rejects_other_platform_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    matrix = {
+        "schema": key_compat.SCHEMA_MATRIX,
+        "entries": [
+            {
+                "platform": "macos",
+                "platform_version": "26.0.0",
+                "wechat_version": "4.2.2",
+                "wechat_build": "270861",
+                "methods": {"lldb": method_record("pass", notes="macos 26")},
+            }
+        ],
+    }
+    assert key_compat.find_entry(matrix, "macos", "4.2.2", "270861", "27.3.1") is None
+    assert key_compat.find_entry(matrix, "macos", "4.2.2", "270861", "26.0.0") is not None
+    assert key_compat.find_entry(matrix, "macos", "4.2.2", "270861") is None
+
+    matrix_path = tmp_path / "version-matrix.json"
+    matrix_path.write_text(json.dumps(matrix, ensure_ascii=False, indent=2), encoding="utf-8")
+    monkeypatch.setattr(key_compat, "MATRIX_PATH", matrix_path)
+    app = make_app(tmp_path)
+    payload = key_compat.build_status(wechat_app=app)
+    assert payload["status"] == "unverified"
+    assert payload["matched"] is False
+    assert payload["verified_methods"] == []
+    assert "build_not_in_matrix" in payload["warnings"]
+
+
+def test_find_entry_uses_null_platform_version_history_as_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    matrix = {
+        "schema": key_compat.SCHEMA_MATRIX,
+        "entries": [
+            {
+                "platform": "macos",
+                "platform_version": "26.0.0",
+                "wechat_version": "4.2.2",
+                "wechat_build": "270861",
+                "methods": {"lldb": method_record("pass", notes="exact 26")},
+            },
+            {
+                "platform": "macos",
+                "platform_version": None,
+                "wechat_version": "4.2.2",
+                "wechat_build": "270861",
+                "methods": {"lldb": method_record("pass", notes="historical null")},
+            },
+        ],
+    }
+    exact = key_compat.find_entry(matrix, "macos", "4.2.2", "270861", "26.0.0")
+    assert exact is not None
+    assert exact["methods"]["lldb"]["notes"] == "exact 26"
+    fallback = key_compat.find_entry(matrix, "macos", "4.2.2", "270861", "27.3.1")
+    assert fallback is not None
+    assert fallback["platform_version"] is None
+    assert fallback["methods"]["lldb"]["notes"] == "historical null"
+
+    matrix_path = tmp_path / "fallback-matrix.json"
+    matrix_path.write_text(json.dumps(matrix, ensure_ascii=False, indent=2), encoding="utf-8")
+    monkeypatch.setattr(key_compat, "MATRIX_PATH", matrix_path)
+    app = make_app(tmp_path)
+    payload = key_compat.build_status(wechat_app=app)
+    assert payload["status"] == "verified"
+    assert payload["matched"] is True
+    assert payload["verified_methods"] == ["lldb"]
+
+
+def test_write_merges_exact_four_tuple_and_preserves_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    app = make_app(tmp_path)
+    db_dir = make_db_dir(tmp_path, encrypted=("contact/contact.db",), plaintext=False, name="history_db")
+    matrix_path = tmp_path / "history-matrix.json"
+    original = {
+        "schema": key_compat.SCHEMA_MATRIX,
+        "entries": [
+            {
+                "platform": "macos",
+                "platform_version": "26.0.0",
+                "wechat_version": "4.2.2",
+                "wechat_build": "270861",
+                "methods": {"lldb": method_record("pass", notes="macos 26 history")},
+            },
+            {
+                "platform": "macos",
+                "platform_version": None,
+                "wechat_version": "4.2.1",
+                "wechat_build": "270604",
+                "methods": {"lldb": method_record("pass", notes="macos null history")},
+            },
+            {
+                "platform": "windows",
+                "platform_version": None,
+                "wechat_version": "4.2.2",
+                "wechat_build": "270861",
+                "methods": {"lldb": method_record("pass", notes="windows history")},
+            },
+        ],
+    }
+    matrix_path.write_text(json.dumps(original, ensure_ascii=False, indent=2), encoding="utf-8")
+    monkeypatch.setattr(key_compat, "MATRIX_PATH", matrix_path)
+    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX})
+
+    payload = key_compat.run_check(
+        method="lldb", wechat_app=app, db_dir=db_dir, notes="new macos 27", write=True
+    )
+    assert payload["status"] == "pass"
+    assert payload["matrix_updated"] is True
+    updated = json.loads(matrix_path.read_text(encoding="utf-8"))
+    assert len(updated["entries"]) == 4
+    assert updated["entries"][:3] == original["entries"]
+
+    new_entry = key_compat.find_entry(updated, "macos", "4.2.2", "270861", "27.3.1")
+    assert new_entry is not None
+    assert new_entry["platform_version"] == "27.3.1"
+    assert new_entry["methods"]["lldb"]["notes"] == "new macos 27"
+    old_entry = key_compat.find_entry(updated, "macos", "4.2.2", "270861", "26.0.0")
+    assert old_entry is not None
+    assert old_entry["platform_version"] == "26.0.0"
+    assert old_entry["methods"]["lldb"]["notes"] == "macos 26 history"
+    windows_entry = key_compat.find_entry(updated, "windows", "4.2.2", "270861", "11.0")
+    assert windows_entry is not None
+    assert windows_entry["platform_version"] is None
+    assert windows_entry["methods"]["lldb"]["notes"] == "windows history"
+    historical = key_compat.find_entry(updated, "macos", "4.2.1", "270604", "27.3.1")
+    assert historical is not None
+    assert historical["platform_version"] is None
+    assert historical["methods"]["lldb"]["notes"] == "macos null history"
+
+    second = key_compat.run_check(
+        method="lldb", wechat_app=app, db_dir=db_dir, notes="updated macos 27", write=True
+    )
+    assert second["status"] == "pass"
+    updated_again = json.loads(matrix_path.read_text(encoding="utf-8"))
+    assert len(updated_again["entries"]) == 4
+    same_entry = key_compat.find_entry(updated_again, "macos", "4.2.2", "270861", "27.3.1")
+    assert same_entry is not None
+    assert same_entry["methods"]["lldb"]["notes"] == "updated macos 27"
+
+
+def test_today_local_and_run_check_use_local_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_platform: None
+) -> None:
+    class FakeDateTime:
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if tz is None:
+                return datetime(2026, 12, 27, 0, 30, 0)
+            return datetime(2026, 12, 26, 16, 30, 0, tzinfo=tz)
+
+    monkeypatch.setattr(key_compat, "datetime", FakeDateTime)
+    assert key_compat._today_local() == "2026-12-27"
+    app = make_app(tmp_path)
+    db_dir = make_db_dir(tmp_path, encrypted=("contact/contact.db",), plaintext=False, name="date_db")
+    install_fake_lldb(monkeypatch, {"contact/contact.db": KEY_HEX})
+    payload = key_compat.run_check(method="lldb", wechat_app=app, db_dir=db_dir)
+    assert payload["status"] == "pass"
+    assert payload["checked_at"] == "2026-12-27"
+
+
+_PLATFORM_LABELS = {"macos": "macOS", "windows": "Windows", "linux": "Linux"}
+
+
+def _parse_md_matrix_rows() -> List[List[str]]:
+    text = (key_compat.ROOT / "docs" / "KEY_COMPATIBILITY.md").read_text(encoding="utf-8")
+    rows: List[List[str]] = []
+    in_matrix = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("## 当前矩阵"):
+            in_matrix = True
+            continue
+        if in_matrix and line.startswith("## "):
+            break
+        if not in_matrix or not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if not cells or cells[0].startswith("平台"):
+            continue
+        if all(set(cell) <= {"-", ":", " "} for cell in cells):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def _expected_md_matrix_rows() -> List[List[str]]:
+    matrix = json.loads(
+        (key_compat.ROOT / "docs" / "key-compatibility.json").read_text(encoding="utf-8")
+    )
+    rows: List[List[str]] = []
+    for entry in matrix["entries"]:
+        platform = key_compat._normalize_platform(entry.get("platform"))
+        label = _PLATFORM_LABELS.get(platform, str(entry.get("platform") or ""))
+        platform_version = entry.get("platform_version")
+        platform_cell = f"{label} {platform_version}" if platform_version else f"{label}（版本未记录）"
+        wechat_cell = f"{entry.get('wechat_version')} ({entry.get('wechat_build')})"
+        methods = entry.get("methods") or {}
+        for method in key_compat.METHODS:
+            if method not in methods:
+                continue
+            record = methods.get(method) or {}
+            status = record.get("status") or "unverified"
+            checked_at = record.get("checked_at") or "-"
+            chatvault = record.get("chatvault_version") or "-"
+            verified = record.get("verified_dbs")
+            total = record.get("total_dbs")
+            counts = f"{verified}/{total}" if verified is not None and total is not None else "-"
+            notes = record.get("notes") or "-"
+            rows.append(
+                [platform_cell, wechat_cell, f"`{method}`", status, checked_at, chatvault, counts, notes]
+            )
+    return rows
+
+
+def test_key_compatibility_md_matches_json() -> None:
+    assert _parse_md_matrix_rows() == _expected_md_matrix_rows()
