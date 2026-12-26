@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+from chatvault_mcp.crypto.codec_ctx import CODEC_CTX_SIG as _CODEC_CTX_SIG, recover_codec_key_candidates as _recover_codec_key_candidates
 from chatvault_mcp.crypto.decrypt import KEY_SZ, PAGE_SZ, SALT_SZ, verify_page1_hmac
 from chatvault_mcp.crypto.lldb_keys import find_wechat_pid
 
@@ -42,9 +43,6 @@ _UINT64_MAX = (1 << 64) - 1
 _MIN_USER_PTR = 0x10000
 _MAX_USER_PTR = 0x0000FFFFFFFFFFFF
 HEX_PATTERN = re.compile(rb"x'([0-9a-fA-F]{64})([0-9a-fA-F]{32})'")
-# SQLCipher 4 / WCDB codec_ctx invariant header fields before key/cipher_ctx pointers:
-# kdf_salt_sz=16, key_sz=32, iv_sz=16, hmac_salt_sz=16, page_sz=4096, keyspec_sz=99, reserve_sz=80, hmac_sz=64.
-_CODEC_CTX_SIG = struct.pack("<8I", 16, 32, 16, 16, 4096, 99, 80, 64)
 
 
 class _VMRegionSubmapInfo64(ctypes.Structure):
@@ -70,47 +68,6 @@ class _VMRegionSubmapInfo64(ctypes.Structure):
         ("object_id", ctypes.c_uint32),
         ("user_wired_count", ctypes.c_uint16),
     ]
-
-
-def _recover_codec_key_candidates(
-    raw_key: bytes,
-    raw_keyspec: Optional[bytes],
-    salt_bytes: bytes,
-) -> List[bytes]:
-    """Recover unmasked and WCDB 32-byte XOR-masked SQLCipher key candidates."""
-    candidates: List[bytes] = []
-    seen: Set[bytes] = set()
-
-    def _add(cand: bytes) -> None:
-        if len(cand) == KEY_SZ and cand not in seen:
-            seen.add(cand)
-            candidates.append(cand)
-
-    _add(raw_key)
-
-    if raw_keyspec is not None and len(raw_keyspec) >= 99 and len(salt_bytes) == SALT_SZ:
-        ks_slice = raw_keyspec[:99]
-        salt_low = salt_bytes.hex().lower().encode("ascii")
-        # keyspec[66:98] holds the 32 ASCII hex bytes of kdf_salt across all residues mod 32.
-        for salt_ascii in (salt_low, salt_low.upper()):
-            mask = bytearray(KEY_SZ)
-            for i in range(KEY_SZ):
-                mask[(66 + i) % KEY_SZ] = ks_slice[66 + i] ^ salt_ascii[i]
-            mask_bytes = bytes(mask)
-            unmasked_ks = bytes(ks_slice[i] ^ mask_bytes[i % KEY_SZ] for i in range(99))
-            if (
-                unmasked_ks.startswith(b"x'")
-                and unmasked_ks.endswith(b"'")
-                and unmasked_ks[66:98].lower() == salt_low
-            ):
-                if len(raw_key) == KEY_SZ:
-                    _add(bytes(raw_key[i] ^ mask_bytes[i] for i in range(KEY_SZ)))
-                try:
-                    _add(bytes.fromhex(unmasked_ks[2:66].decode("ascii")))
-                except ValueError:
-                    pass
-
-    return candidates
 
 
 class MachVMScanner:
