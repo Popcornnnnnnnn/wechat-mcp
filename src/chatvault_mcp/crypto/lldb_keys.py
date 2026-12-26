@@ -491,6 +491,8 @@ def verify_page1(page1, enc_key):
 
 db_pages = {{}}
 salt_to_rels = {{}}
+required_dbs = set()
+non_empty_dbs = set()
 db_dir = Path({json.dumps(str(db_dir))})
 for rel in {json.dumps(list(target_dbs.keys()))}:
     p = db_dir / rel
@@ -500,15 +502,64 @@ for rel in {json.dumps(list(target_dbs.keys()))}:
         if len(page1) == PAGE_SZ and not page1.startswith(SQLITE_HDR):
             db_pages[rel] = page1
             salt_to_rels.setdefault(page1[:SALT_SZ], []).append(rel)
+            wal = db_dir / (rel + "-wal")
+            try:
+                has_wal = wal.is_file() and not wal.is_symlink() and wal.stat().st_size > 0
+            except OSError:
+                has_wal = False
+            if p.stat().st_size > PAGE_SZ or has_wal:
+                required_dbs.add(rel)
+                non_empty_dbs.add(rel)
+if not required_dbs:
+    required_dbs = set(db_pages)
+    non_empty_dbs = set(db_pages)
+
+def _is_core_rel(rel):
+    if rel in ("contact/contact.db", "session/session.db"):
+        return True
+    parts = rel.split("/")
+    return (
+        rel.startswith("message/")
+        and len(parts) >= 2
+        and re.fullmatch(r"message_[0-9]+\\.db", parts[-1]) is not None
+    )
+
+core_dbs = set()
+for rel in db_pages:
+    if rel in ("contact/contact.db", "session/session.db"):
+        core_dbs.add(rel)
+    elif _is_core_rel(rel) and rel in non_empty_dbs:
+        core_dbs.add(rel)
+
+def _all_required_found():
+    return bool(required_dbs) and all(rel in discovered for rel in required_dbs)
+
+def _all_core_found():
+    return bool(core_dbs) and all(rel in discovered for rel in core_dbs)
 
 discovered = {{}}
 seen_keys = set()
 seen_pairs = set()
 seen_sql_passphrases = set()
 complete = False
+last_progress = time.monotonic()
 output_path = Path({json.dumps(str(staged_keys))})
 passphrase_output_raw = {json.dumps(str(staged_passphrase)) if staged_passphrase is not None else "None"}
 passphrase_output_path = Path(passphrase_output_raw) if passphrase_output_raw else None
+passphrase_wanted = passphrase_output_path is not None
+passphrase_captured = False
+
+def _passphrase_ready():
+    return (not passphrase_wanted) or passphrase_captured
+
+def _passphrase_needed():
+    return passphrase_wanted and not passphrase_captured
+
+def _search_done():
+    return complete and _all_core_found() and _passphrase_ready()
+
+def _should_settle():
+    return _all_core_found() and _passphrase_ready()
 
 def _persist_discovered():
     tmp_name = None
@@ -526,6 +577,7 @@ def _persist_discovered():
             Path(tmp_name).unlink(missing_ok=True)
 
 def _persist_passphrase(pw_bytes):
+    global passphrase_captured
     if passphrase_output_path is None:
         return
     tmp_name = None
@@ -538,12 +590,13 @@ def _persist_passphrase(pw_bytes):
             out_f.flush()
         Path(tmp_name).replace(passphrase_output_path)
         tmp_name = None
+        passphrase_captured = True
     finally:
         if tmp_name is not None:
             Path(tmp_name).unlink(missing_ok=True)
 
 def _record_key_bytes(key_bytes):
-    global complete
+    global complete, last_progress
     if not isinstance(key_bytes, (bytes, bytearray)) or len(key_bytes) != KEY_SZ:
         return False
     key_bytes = bytes(key_bytes)
@@ -559,10 +612,11 @@ def _record_key_bytes(key_bytes):
             discovered[rel] = {{"enc_key": key_bytes.hex()}}
             changed = True
     if changed:
+        last_progress = time.monotonic()
         _persist_discovered()
-    if db_pages and len(discovered) >= len(db_pages):
+    if _all_required_found():
         complete = True
-        return True
+        return _passphrase_ready()
     return False
 
 def _record_key_from_ptr(frame, key_ptr, key_len):
@@ -579,7 +633,7 @@ def _record_key_from_ptr(frame, key_ptr, key_len):
         return False
 
 def _derive_all_from_passphrase(pw_bytes):
-    global complete
+    global complete, last_progress
     changed = False
     for rel, p1 in db_pages.items():
         if rel in discovered:
@@ -589,10 +643,11 @@ def _derive_all_from_passphrase(pw_bytes):
             discovered[rel] = {{"enc_key": derived.hex()}}
             changed = True
     if changed:
+        last_progress = time.monotonic()
         _persist_discovered()
-    if db_pages and len(discovered) >= len(db_pages):
+    if _all_required_found():
         complete = True
-        return True
+        return _passphrase_ready()
     return changed
 
 def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
@@ -613,6 +668,8 @@ def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
                 return _record_key_bytes(pw_bytes)
         _remember_pair(pair)
         unmatched = [r for r in db_pages if r not in discovered]
+        if not unmatched and _passphrase_needed() and db_pages:
+            unmatched = [next(iter(db_pages))]
         if unmatched:
             probe_rel = unmatched[0]
             probe_p1 = db_pages[probe_rel]
@@ -640,8 +697,24 @@ def _handle_pbkdf_bytes(pw_bytes, salt_bytes):
     _remember_pair(pair)
     return False
 
+def _pbkdf_args_compatible(frame):
+    try:
+        for names, checks in (
+            (("x0", "x5", "x6"), ((0, 2), (1, 5), (2, PBKDF2_ROUNDS))),
+            (("rdi", "r9"), ((0, 2), (1, 5))),
+        ):
+            regs = [frame.FindRegister(n) for n in names]
+            if all(r and r.IsValid() for r in regs):
+                values = [r.GetValueAsUnsigned() for r in regs]
+                return all(values[idx] == expected for idx, expected in checks)
+    except Exception:
+        pass
+    return True
+
 def bp_pbkdf_callback(frame, bp_loc, dict_):
     try:
+        if not _pbkdf_args_compatible(frame):
+            return False
         regs_pair = None
         for names in (("x1", "x2", "x3", "x4"), ("rsi", "rdx", "rcx", "r8")):
             regs = [frame.FindRegister(n) for n in names]
@@ -764,24 +837,26 @@ def _handle_sqlite3_key_frame(frame, v2):
             return False
     else:
         cand = raw_b
-    if _record_key_bytes(cand):
+    recorded = _record_key_bytes(cand)
+    if recorded and _passphrase_ready():
         return True
-    if cand in seen_sql_passphrases:
-        return complete
-    if len(seen_sql_passphrases) < 1024:
-        seen_sql_passphrases.add(cand)
-    unmatched = [r for r in db_pages if r not in discovered]
-    if unmatched:
-        probe_rel = unmatched[0]
-        probe_p1 = db_pages[probe_rel]
-        derived = hashlib.pbkdf2_hmac("sha512", cand, probe_p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
-        if verify_page1(probe_p1, derived):
-            _persist_passphrase(cand)
-            discovered[probe_rel] = {{"enc_key": derived.hex()}}
-            _persist_discovered()
-            _derive_all_from_passphrase(cand)
-            return True
-    return False
+    if cand not in seen_sql_passphrases:
+        if len(seen_sql_passphrases) < 1024:
+            seen_sql_passphrases.add(cand)
+        unmatched = [r for r in db_pages if r not in discovered]
+        if not unmatched and _passphrase_needed() and db_pages:
+            unmatched = [next(iter(db_pages))]
+        if unmatched:
+            probe_rel = unmatched[0]
+            probe_p1 = db_pages[probe_rel]
+            derived = hashlib.pbkdf2_hmac("sha512", cand, probe_p1[:SALT_SZ], PBKDF2_ROUNDS, dklen=KEY_SZ)
+            if verify_page1(probe_p1, derived):
+                _persist_passphrase(cand)
+                discovered[probe_rel] = {{"enc_key": derived.hex()}}
+                _persist_discovered()
+                _derive_all_from_passphrase(cand)
+                return True
+    return _search_done()
 
 def bp_sqlite3_key_callback(frame, bp_loc, dict_):
     try:
@@ -870,7 +945,7 @@ def _recover_codec_candidates(raw_key, raw_keyspec, salt_bytes):
     return cands
 
 def _record_key_for_salt(key_bytes, salt_bytes):
-    global complete
+    global complete, last_progress
     if len(key_bytes) != KEY_SZ:
         return False
     rels = salt_to_rels.get(salt_bytes)
@@ -885,10 +960,11 @@ def _record_key_for_salt(key_bytes, salt_bytes):
             discovered[rel] = {{"enc_key": key_bytes.hex()}}
             changed = True
     if changed:
+        last_progress = time.monotonic()
         _persist_discovered()
-    if db_pages and len(discovered) >= len(db_pages):
+    if _all_required_found():
         complete = True
-        return True
+        return _passphrase_ready()
     return False
 
 def _scan_initial_memory(proc, max_seconds=30.0):
@@ -965,6 +1041,7 @@ def _scan_initial_memory(proc, max_seconds=30.0):
         pass
 
 def run_until(timeout_s):
+    global last_progress
     dbg = lldb.debugger
     tgt = dbg.GetSelectedTarget() if dbg else None
     proc = tgt.GetProcess() if tgt else None
@@ -973,13 +1050,18 @@ def run_until(timeout_s):
     deadline = time.monotonic() + float(timeout_s)
     scan_budget = min(max(2.0, float(timeout_s) * 0.5), 30.0)
     _scan_initial_memory(proc, max_seconds=scan_budget)
-    if complete:
+    if _search_done():
         return
+    if discovered:
+        last_progress = time.monotonic()
+    settle_seconds = 4.0
     dbg.SetAsync(True)
     try:
         proc.Continue()
         while time.monotonic() < deadline:
-            if complete:
+            if _search_done():
+                break
+            if _should_settle() and time.monotonic() - last_progress >= settle_seconds:
                 break
             st = proc.GetState()
             if st in (lldb.eStateExited, lldb.eStateDetached):

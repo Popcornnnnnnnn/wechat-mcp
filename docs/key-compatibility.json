@@ -1,0 +1,81 @@
+{
+  "schema": "chatvault.key-compatibility.v1",
+  "entries": [
+    {
+      "platform": "macos",
+      "platform_version": "27.3.1",
+      "wechat_version": "4.2.2",
+      "wechat_build": "270861",
+      "methods": {
+        "lldb": {
+          "status": "pass",
+          "checked_at": "2026-12-27",
+          "chatvault_version": "0.9.2",
+          "verified_dbs": 22,
+          "total_dbs": 25,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "隔离全新配置 HMAC 22/22、核心库同步 7/7；另外 3 个未打开库无密钥。"
+        },
+        "vm": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": "task_for_pid_kern_return_5",
+          "notes": "非 root 运行 task_for_pid 返回 kern_return_t=5；待以 root 权限验证。"
+        },
+        "shadow": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "尚未在本机实测。"
+        }
+      }
+    },
+    {
+      "platform": "macos",
+      "platform_version": null,
+      "wechat_version": "4.2.1",
+      "wechat_build": "270604",
+      "methods": {
+        "lldb": {
+          "status": "pass",
+          "checked_at": "2026-12-13",
+          "chatvault_version": null,
+          "verified_dbs": 19,
+          "total_dbs": 19,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "历史记录：lldb 已成功；docs/PROGRESS.md 记录 2026-12-13 在 4.2.1 (270604) 上提取并 HMAC 验证全部 19 个 SQLCipher 数据库；chatvault 版本未记录。"
+        },
+        "vm": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "历史未记录。"
+        },
+        "shadow": {
+          "status": "unverified",
+          "checked_at": null,
+          "chatvault_version": null,
+          "verified_dbs": null,
+          "total_dbs": null,
+          "duration_seconds": null,
+          "error_code": null,
+          "notes": "历史未记录。"
+        }
+      }
+    }
+  ]
+}
