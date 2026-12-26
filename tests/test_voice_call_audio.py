@@ -1876,3 +1876,24 @@ def test_slow_monitoring_fails_clearly_before_live_session(route, live_call, mon
     assert result.exit_code != 0 and "monitoring is too slow" in result.stderr
     assert not live_call.attempts and not live_call.messages
     _assert_restored(route)
+
+
+def test_slow_disconnected_probes_do_not_override_hangup(live_call, monkeypatch):
+    import time
+
+    checks = 0
+
+    def disconnecting(self):
+        nonlocal checks
+        if not self._journal_payload:
+            return True
+        checks += 1
+        if checks <= 3:
+            time.sleep(0.11)
+            return False
+        raise live.CallerEnded
+
+    monkeypatch.setattr(VirtualAudioSession, "route_ready", disconnecting)
+    result = _live_cli("--route", "speaker", "--max-seconds", "2")
+    assert json.loads(result.stdout)["outcome"]["reason"] == "ended_by_caller"
+    assert not live_call.attempts and not live_call.messages

@@ -187,17 +187,23 @@ class LiveBackend:
         return outcome
 
     async def _watch(self):
-        slow_checks = 0
+        slow_since = None
         try:
             while True:
                 # CoreAudio lookups can take longer than one playback frame.
                 checked_at = time.monotonic()
                 ready = await asyncio.to_thread(self.session.route_ready)
-                elapsed = time.monotonic() - checked_at
-                slow_checks = slow_checks + 1 if elapsed >= _ROUTE_MAX_AGE else 0
-                if slow_checks >= 3:
-                    raise LiveError("CoreAudio monitoring is too slow to confirm the call route. Retry the call.")
-                if ready and not slow_checks:
+                now = time.monotonic()
+                # Inactive routes have their own hang-up and device-switch deadlines.
+                # Slow, positive probes must never authorize audio, even during the grace period.
+                if ready and now - checked_at >= _ROUTE_MAX_AGE:
+                    if slow_since is None:
+                        slow_since = checked_at
+                    if now - slow_since >= 1.5:
+                        raise LiveError("CoreAudio monitoring is too slow to confirm the call route. Retry the call.")
+                else:
+                    slow_since = None
+                if ready and slow_since is None:
                     self._checked_at = checked_at
                     self._route_confirmed.set()
                 else:
