@@ -460,12 +460,21 @@ def test_cli_recall_init_failure(cli_runner: CliRunner, tmp_path: Path):
 
 def test_cli_keys_wechat_not_running(cli_runner: CliRunner):
     """wechat-mcp keys exits with code 1 when WeChat process is not found."""
-    with patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=None):
+    pid_patch = (
+        patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=None)
+        if sys.platform == "win32"
+        else patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=None)
+    )
+    with pid_patch:
         result = cli_runner.invoke(main, ["keys"])
         assert result.exit_code == 1
         assert "WeChat process is not running" in result.output
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="LLDB key extraction is macOS-only; Windows routes to the ctypes memory scanner",
+)
 def test_cli_keys_lldb_success(cli_runner: CliRunner, tmp_path: Path):
     """wechat-mcp keys extracts keys via LLDB and prints database names without key material."""
     fake_keys = {
@@ -491,27 +500,59 @@ def test_cli_keys_vm_fallback(cli_runner: CliRunner, tmp_path: Path):
     }
     keys_out = tmp_path / "vm_keys.json"
 
-    with patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=5678):
-        with patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", side_effect=Exception("LLDB attach disallowed")):
-            with patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value=fake_keys):
-                result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
-                assert result.exit_code == 0
-                assert "Successfully extracted 1 keys" in result.output
-                if sys.platform != "win32":
-                    assert keys_out.stat().st_mode & 0o777 == 0o600
-                assert "abcdef01" not in result.output
-                content = json.loads(keys_out.read_text(encoding="utf-8"))
-                assert "message/message_1.db" in content
+    if sys.platform == "win32":
+        patches = (
+            patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=5678),
+            patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value=fake_keys),
+            patch(
+                "chatvault_mcp.crypto.lldb_keys.find_wechat_pid",
+                side_effect=AssertionError("macOS PID discovery must not run on Windows"),
+            ),
+            patch(
+                "chatvault_mcp.crypto.vm_scan.scan_process_keys",
+                side_effect=AssertionError("Mach VM scan must not run on Windows"),
+            ),
+        )
+    else:
+        patches = (
+            patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=5678),
+            patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", side_effect=Exception("LLDB attach disallowed")),
+            patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value=fake_keys),
+        )
+
+    with contextlib.ExitStack() as stack:
+        for key_patch in patches:
+            stack.enter_context(key_patch)
+        result = cli_runner.invoke(main, ["keys", "--method", "auto", "--output", str(keys_out), "--db-dir", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "Successfully extracted 1 keys" in result.output
+    if sys.platform != "win32":
+        assert keys_out.stat().st_mode & 0o777 == 0o600
+    assert "abcdef01" not in result.output
+    content = json.loads(keys_out.read_text(encoding="utf-8"))
+    assert "message/message_1.db" in content
 
 
 def test_cli_keys_no_keys_found(cli_runner: CliRunner, tmp_path: Path):
     """wechat-mcp keys warns when scan finishes with zero matches."""
-    with patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=9999):
-        with patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", return_value={}):
-            with patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={}):
-                result = cli_runner.invoke(main, ["keys", "--db-dir", str(tmp_path)])
-                assert result.exit_code == 0
-                assert "no matching database keys were found" in result.output
+    if sys.platform == "win32":
+        patches = (
+            patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=9999),
+            patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value={}),
+        )
+    else:
+        patches = (
+            patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=9999),
+            patch("chatvault_mcp.crypto.lldb_keys.run_lldb_extraction", return_value={}),
+            patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={}),
+        )
+
+    with contextlib.ExitStack() as stack:
+        for key_patch in patches:
+            stack.enter_context(key_patch)
+        result = cli_runner.invoke(main, ["keys", "--db-dir", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "no matching database keys were found" in result.output
 
 
 def test_cli_serve_modes(cli_runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -239,7 +239,7 @@ def _merge_keys_file(target_output: Path, updates: dict[str, Any]) -> None:
 @click.option("--output", "-o", type=click.Path(), default=None, help="Path to output keys.json")
 @click.option("--db-dir", type=click.Path(), default=None, help="WeChat db_storage directory to verify keys against")
 @click.option("--pid", type=int, default=None, help="WeChat process PID (auto-discovered if omitted)")
-@click.option("--timeout", type=int, default=180, help="Timeout in seconds for LLDB extraction")
+@click.option("--timeout", type=int, default=180, help="Timeout in seconds for live key extraction")
 @click.option("--image-keys-only", is_flag=True, default=False, help="Derive V2 DAT image keys offline and merge into keys.json")
 @click.option("--shadow-bootstrap", is_flag=True, default=False, help="Capture SQLCipher passphrase/keys via no-SIP shadow WeChat bundle")
 @click.option("--wechat-app", type=click.Path(), default=None, help="Source WeChat.app bundle path for --shadow-bootstrap")
@@ -672,7 +672,20 @@ def keys(
                 click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
-    target_pid = pid or find_wechat_pid()
+    is_windows = sys.platform == "win32"
+    if is_windows and method == "lldb":
+        err_msg = "LLDB key extraction is only supported on macOS; use --method vm or --method auto on Windows."
+        if as_json:
+            click.echo(json.dumps({"schema": "wechat.core.keys-extract.v1", "method": method, "error": f"Error extracting keys: {err_msg}"}))
+        else:
+            click.secho(f"Error extracting keys: {err_msg}", fg="red", err=True)
+        sys.exit(1)
+    if is_windows:
+        from chatvault_mcp.crypto import windows_scan
+
+        target_pid = pid or windows_scan.discover_weixin_pid()
+    else:
+        target_pid = pid or find_wechat_pid()
 
     if not target_pid:
         msg = "Error: WeChat process is not running. Please start WeChat first."
@@ -687,32 +700,46 @@ def keys(
     discovered_keys: dict[str, str] = {}
 
     try:
-        if method in ("lldb", "auto"):
-            try:
-                lldb_kwargs: dict[str, Any] = {}
-                if save_passphrase:
-                    lldb_kwargs["on_passphrase"] = _on_captured_passphrase
-                discovered_keys = run_lldb_extraction(
-                    db_dir=target_db_dir or Path("."),
-                    output_keys_file=target_output,
+        if is_windows:
+            scan_db_dir = target_db_dir
+            if scan_db_dir is None or not scan_db_dir.is_dir():
+                scan_db_dir = windows_scan.discover_windows_db_storage()
+            if scan_db_dir is not None and scan_db_dir.is_dir():
+                discovered_keys = windows_scan.extract_windows_keys(
+                    scan_db_dir,
                     pid=target_pid,
                     timeout_seconds=timeout,
-                    **lldb_kwargs,
                 )
-            except Exception as e:
-                if method == "auto":
-                    logger.info(
-                        "LLDB extraction failed (%s); falling back to Mach VM scan",
-                        _redact_key_cli_error(e),
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
+        else:
+            if method in ("lldb", "auto"):
+                try:
+                    lldb_kwargs: dict[str, Any] = {}
+                    if save_passphrase:
+                        lldb_kwargs["on_passphrase"] = _on_captured_passphrase
+                    discovered_keys = run_lldb_extraction(
+                        db_dir=target_db_dir or Path("."),
+                        output_keys_file=target_output,
+                        pid=target_pid,
+                        timeout_seconds=timeout,
+                        **lldb_kwargs,
                     )
-                else:
-                    raise
+                except Exception as e:
+                    if method == "auto":
+                        logger.info(
+                            "LLDB extraction failed (%s); falling back to Mach VM scan",
+                            _redact_key_cli_error(e),
+                        )
+                    else:
+                        raise
 
-        if not discovered_keys and method in ("vm", "auto"):
-            discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
-            if discovered_keys:
-                formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
-                _merge_keys_file(target_output, formatted)
+            if not discovered_keys and method in ("vm", "auto"):
+                discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
+                if discovered_keys:
+                    formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                    _merge_keys_file(target_output, formatted)
 
         derived_img = _merge_v2_image_keys()
 

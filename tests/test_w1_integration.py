@@ -1451,11 +1451,24 @@ def test_p1_p2_cli_keys_timeline_redaction_and_docs(
         assert fake_img_key not in r_img.output
         assert json.loads(r_img.output)["verified_samples"] == 2
 
-    with (
-        patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=4321),
-        patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={"message/message_0.db": k_msg.hex()}),
-        patch("chatvault_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None),
-    ):
+    if sys.platform == "win32":
+        vm_patches = (
+            patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=4321),
+            patch(
+                "chatvault_mcp.crypto.windows_scan.extract_windows_keys",
+                return_value={"message/message_0.db": k_msg.hex()},
+            ),
+            patch("chatvault_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None),
+        )
+    else:
+        vm_patches = (
+            patch("chatvault_mcp.crypto.lldb_keys.find_wechat_pid", return_value=4321),
+            patch("chatvault_mcp.crypto.vm_scan.scan_process_keys", return_value={"message/message_0.db": k_msg.hex()}),
+            patch("chatvault_mcp.crypto.image_keys.derive_v2_image_keys", return_value=None),
+        )
+    with contextlib.ExitStack() as vm_stack:
+        for vm_patch in vm_patches:
+            vm_stack.enter_context(vm_patch)
         r_vm = runner.invoke(
             main,
             ["keys", "--method", "vm", "--db-dir", str(acct_root), "--output", str(keys_vm_out), "--json"],
