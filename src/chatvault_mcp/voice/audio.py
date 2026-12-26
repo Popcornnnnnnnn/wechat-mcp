@@ -750,7 +750,7 @@ def _state_owner_is_alive(data: Dict[str, object]) -> bool:
     return bool(command and lstart and lstart == expected_lstart)
 
 
-def _silent_idle(*, changed_at: float, quiet_since: Optional[float] = None, recovery: bool = False) -> bool:
+def _silent_idle(*, changed_at: float, quiet_since: Optional[float] = None, wait_for_end: bool = False) -> bool:
     """Restore only after continuous silence on both sides, including after a crash."""
     announced = False
     while True:
@@ -762,7 +762,7 @@ def _silent_idle(*, changed_at: float, quiet_since: Optional[float] = None, reco
             return False
         now = time.monotonic()
         if state.mic_pid or state.ringing or state.outputs:
-            if recovery:
+            if not wait_for_end:
                 return False
             quiet_since = None
             if not announced:
@@ -794,7 +794,7 @@ def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
         return False
     _kill_stale_capture(data)
     if data.get("mic_device_id") and data.get("defaults_switched"):
-        if not _silent_idle(changed_at=time.monotonic(), recovery=True):
+        if not _silent_idle(changed_at=time.monotonic()):
             raise AudioDeviceError("End the call and stop client audio before recovering the silent route.")
     ok = _restore_state_payload(data)
     if ok:
@@ -927,7 +927,7 @@ class VirtualAudioSession:
             if self.route == "silent" and self.switch_defaults:
                 if state.mic_pid:
                     quiet_since = None
-                elif state.ringing:
+                elif state.ringing or state.outputs:
                     ring_polls += 1
                     quiet_since = None
                     if ring_polls >= 2 and not self._journal_payload:
@@ -938,9 +938,12 @@ class VirtualAudioSession:
                         quiet_since = now
                     # Switching itself can silence ringing for several seconds.
                     if self._journal_payload and now - quiet_since >= 9:
-                        self._restore_route(quiet_since=quiet_since)
-                        if self._journal_payload:
-                            raise AudioDeviceError("Cannot restore the unanswered call route")
+                        # A second call can arrive exactly as the first one times out.
+                        if _silent_idle(changed_at=self._changed_at, quiet_since=quiet_since):
+                            self._restore_route()
+                            if self._journal_payload:
+                                raise AudioDeviceError("Cannot restore the unanswered call route")
+                        quiet_since = None
                 self._keep_capture_open()
             yield self._journal_payload is not None
 
@@ -1217,15 +1220,14 @@ class VirtualAudioSession:
                 capture, self._capture = self._capture, None
                 capture.close()
         finally:
-            self._restore_route()
+            if self._journal_payload is not None:
+                if (self.route == "silent" and self.switch_defaults
+                        and not _silent_idle(changed_at=self._changed_at, wait_for_end=True)):
+                    self.warnings.append("Cannot confirm hang-up. End the call and restart to restore audio.")
+                else:
+                    self._restore_route()
 
-    def _restore_route(self, *, quiet_since: Optional[float] = None) -> None:
-        if self._journal_payload is None:
-            return
-        if self.route == "silent" and self.switch_defaults:
-            if not _silent_idle(changed_at=self._changed_at, quiet_since=quiet_since):
-                self.warnings.append("Cannot confirm hang-up. End the call and restart to restore audio.")
-                return  # Keep the journal for recovery.
+    def _restore_route(self) -> None:
         if _restore_state_payload(self._journal_payload):
             self._journal_payload = None
             if self.state_path is not None:

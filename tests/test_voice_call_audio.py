@@ -1830,11 +1830,49 @@ def test_output_only_resets_quiet_period_even_before_mic_detection(route, monkey
 
     def output_activity():
         assert route.defaults == {"input": 42, "output": 78}
-        if route.clock < 41 or 42 < route.clock < 43:
+        if route.clock < 41:
             return macos_audio.WeChatAudio(ringing=True)
+        if 42 < route.clock < 43:
+            return macos_audio.WeChatAudio(outputs=(78,))
         return macos_audio.WeChatAudio()
 
     monkeypatch.setattr(macos_audio, "wechat_audio", output_activity)
     session.close()
     assert route.clock >= 44.5
+    _assert_restored(route)
+
+def test_new_call_at_unanswered_restore_boundary_can_still_be_answered(route, monkeypatch):
+    session = route.session(route="silent")
+    probes = 0
+
+    def probe():
+        nonlocal probes
+        if route.clock < 0.3:
+            return macos_audio.WeChatAudio(ringing=True)
+        if route.clock >= 9.3:
+            probes += 1
+            if probes >= 2:
+                assert route.clock < 12
+                return macos_audio.WeChatAudio(12, (78,), (42,))
+        return macos_audio.WeChatAudio()
+
+    monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    session.start(wait_timeout=12)
+    assert route.events.count(("input", 42)) == 1 and "start" in route.events
+    monkeypatch.setattr(macos_audio, "wechat_audio", lambda: macos_audio.WeChatAudio())
+    session.close()
+    _assert_restored(route)
+
+
+def test_slow_monitoring_fails_clearly_before_live_session(route, live_call, monkeypatch):
+    import time
+
+    def slow_check(self):
+        time.sleep(0.11)
+        return True
+
+    monkeypatch.setattr(VirtualAudioSession, "route_ready", slow_check)
+    result = _live_cli("--route", "speaker", "--max-seconds", "2")
+    assert result.exit_code != 0 and "monitoring is too slow" in result.stderr
+    assert not live_call.attempts and not live_call.messages
     _assert_restored(route)

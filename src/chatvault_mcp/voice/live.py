@@ -36,6 +36,7 @@ _ENDPOINT = "wss://api.openai.com/v1/live/sessions"
 LIVE_USD_PER_MINUTE = 0.05  # Voice duration price checked 2026-12-27.
 RATE = 24000
 _FRAME_SECONDS = 0.05
+_ROUTE_MAX_AGE = 2 * _FRAME_SECONDS
 _FRAME_BYTES = 2400  # 50 ms, mono PCM16
 _CLOSE_TIMEOUT = 3.0
 _TURN_GAP_MS = 1200
@@ -186,11 +187,17 @@ class LiveBackend:
         return outcome
 
     async def _watch(self):
+        slow_checks = 0
         try:
             while True:
                 # CoreAudio lookups can take longer than one playback frame.
                 checked_at = time.monotonic()
-                if await asyncio.to_thread(self.session.route_ready):
+                ready = await asyncio.to_thread(self.session.route_ready)
+                elapsed = time.monotonic() - checked_at
+                slow_checks = slow_checks + 1 if elapsed >= _ROUTE_MAX_AGE else 0
+                if slow_checks >= 3:
+                    raise LiveError("CoreAudio monitoring is too slow to confirm the call route. Retry the call.")
+                if ready and not slow_checks:
                     self._checked_at = checked_at
                     self._route_confirmed.set()
                 else:
@@ -202,7 +209,7 @@ class LiveBackend:
     def _can_stream(self, last_frame):
         # An in-flight poll from before the last frame cannot authorize the next.
         return (self._route_confirmed.is_set() and self._checked_at > last_frame
-                and time.monotonic() - self._checked_at < 2 * _FRAME_SECONDS)
+                and time.monotonic() - self._checked_at < _ROUTE_MAX_AGE)
 
     async def _discard_warm(self):
         if self._warm:
