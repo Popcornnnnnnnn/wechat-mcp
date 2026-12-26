@@ -4,7 +4,7 @@
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![Python: >=3.10](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20experimental-lightgrey)](#platform-and-version-support)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%2F%20Linux%20in%20testing-lightgrey)](#platform-and-version-support)
 [![MCP tools 50/40](https://img.shields.io/badge/MCP%20tools-50%20%2F%2040-success)](docs/TOOLS.md)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1c1c1e)](https://linux.do/)
 
@@ -12,7 +12,7 @@
 
 - **Your data stays on your machine:** Decryption, indexing and search run locally, with no telemetry. The AI you connect sees what it looks up, so whether that leaves your machine depends on your model.
 - **Read-only by default:** ChatVault never changes the chat client or its original data. Sending messages is something you turn on.
-- **Built for macOS** (client 4.0 / 4.1 / 4.2). Windows is experimental.
+- **Built for macOS** (client 4.0 / 4.1 / 4.2). Windows and Linux are in testing: they have only been tested with synthetic data so far, and you need to supply your own database key.
 
 Once it is set up, you can ask:
 
@@ -197,17 +197,19 @@ For REST bearer tokens, environment variables (`CHATVAULT_*` with legacy fallbac
 
 ## Platform and version support
 
-**Linux and Windows are not yet verified on a real desktop chat client, and neither has built-in live key extraction.** Ubuntu and Windows CI tests use synthetic databases only. Signing into the desktop client on Linux or Windows does not create a key file or give ChatVault database keys; you must supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `keys --passphrase-file` / `keys --discover-external`), or use `demo` / `import-zip`. On macOS 4.2.2, the main window blocks screenshots (`NSWindowSharingNone` / `kCGWindowSharingState=0`); this affects screenshot/GUI tooling only and does not affect local reads, sync, MCP, or REST.
+**Desktop client 4.2.2 (270861) on macOS** — An existing setup can still read the database. First access from a fresh setup is [unverified](CONTRIBUTING.md#client-update-checks). The main window blocks screenshots, which does not affect database reads in the existing setup.
 
-| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows Phase 1 (synthetic/CI only) |
-| --- | --- | --- | --- | --- |
-| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 reads unaffected by screenshot block) | Supported (CI/synthetic only) |
-| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | LLDB / Shadow | BYOK import only (Phase 2 planned) |
-| Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | BYOK / manual override |
-| Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present |
-| Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup |
-| Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel |
-| Outbound send | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink bridge |
+**Linux and Windows are not yet verified on a real desktop chat client, and neither has built-in live key extraction.** Both are in testing, and their automated tests use synthetic databases only. Signing into the desktop client on Linux or Windows does not create a key file or give ChatVault database keys; you must supply your own authorized matching key file or 32-byte passphrase (`keys --import` / `keys --passphrase-file` / `keys --discover-external`), or use `demo` / `import-zip`.
+
+| Capability | macOS 4.0 | macOS 4.1 | macOS 4.2 | Windows (in testing, synthetic data only) | Linux (in testing, synthetic data only) |
+| --- | --- | --- | --- | --- | --- |
+| Decrypt, query, MCP, REST, `demo` | Supported | Supported | Supported (4.2.2 verification covers only database access with an existing setup) | Supported | Supported |
+| Live key extraction (`vm` / `lldb` / `shadow`) | Supported | Supported | 4.2.2 unverified | Import your own key | Import your own key |
+| Offline V2 `.dat` image keys (`kvcomm`) | V1 fixed key | Supported | Supported | Your own key or manual override | Your own key or manual override |
+| Moments (`sns.db` + cache export) | If present | Verified (4.1.12) | Verified (4.2.1) | Read `sns.db` if present | Read `sns.db` if present |
+| Real-time sync (`kqueue` / LaunchAgent) | Supported | Supported | Supported | Polling with optional Task Scheduler startup | Polling, no automatic startup yet |
+| Apple Vision OCR / `pilk` SILK extra | Supported | Supported | Supported | No Vision OCR; no default `pilk` wheel | Tesseract OCR, optional `pilk` |
+| Outbound send | `wxsend` / iLink | `wxsend` / iLink | iLink + `--stage` | iLink bridge | Not verified |
 
 ### Background sync on Windows
 
