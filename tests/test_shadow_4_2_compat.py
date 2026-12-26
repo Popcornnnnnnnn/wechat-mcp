@@ -16,6 +16,7 @@
 """Tests for WeChat 4.2 libwxld shadow-copy compatibility and preflight."""
 from __future__ import annotations
 
+import os
 import plistlib
 from pathlib import Path
 import shutil
@@ -240,6 +241,12 @@ def test_inspect_shadow_bootstrap_risks_includes_4_2_layout_issue(tmp_path: Path
     assert any("missing_bundled_wechat_dylib" in warning for warning in warnings)
 
 
+def _assert_entitlements_file_permissions(ent_path: Path) -> None:
+    assert ent_path.is_file()
+    if os.name == "posix" and ent_path.stat().st_mode & 0o777 != 0o600:
+        raise AssertionError("entitlements file must be 0600")
+
+
 def _fake_4_2_run(
     *,
     source: Path,
@@ -280,9 +287,7 @@ def _fake_4_2_run(
         if command[0] == "codesign" and "--sign" in command:
             ent_index = command.index("--entitlements") + 1
             ent_path = Path(command[ent_index])
-            assert ent_path.is_file()
-            if ent_path.stat().st_mode & 0o777 != 0o600:
-                raise AssertionError("entitlements file must be 0600")
+            _assert_entitlements_file_permissions(ent_path)
             signed_entitlements["value"] = plistlib.loads(ent_path.read_bytes())
             state["dest_entitlements"] = dict(signed_entitlements["value"])
             return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -310,6 +315,56 @@ def _fake_4_2_run(
         raise AssertionError(f"unexpected command: {command}")
 
     return fake_run
+
+
+def test_entitlements_permission_guard_is_posix_only(tmp_path: Path):
+    ent_path = tmp_path / "entitlements.plist"
+    ent_path.write_bytes(b"plist")
+    ent_path.chmod(0o644)
+    with patch.object(os, "name", "nt"):
+        _assert_entitlements_file_permissions(ent_path)
+    if os.name == "posix":
+        with patch.object(os, "name", "posix"), pytest.raises(
+            AssertionError, match="entitlements file must be 0600"
+        ):
+            _assert_entitlements_file_permissions(ent_path)
+
+
+def test_sign_shadow_app_copy_chmods_entitlements_and_tempdir(tmp_path: Path):
+    source = _make_4_2_app(tmp_path / "SourceWeChat.app")
+    dest = tmp_path / "DestWeChat.app"
+    dest.mkdir()
+    chmod_calls: list[tuple[Path, int]] = []
+    real_chmod = os.chmod
+
+    def spy_chmod(path, mode):
+        chmod_calls.append((Path(path), mode))
+        real_chmod(path, mode)
+
+    def fake_run(cmd, **_kwargs):
+        command = [str(part) for part in cmd]
+        if command[:3] == ["codesign", "-d", "--entitlements"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=_entitlements_xml(_ORIGINAL_ENTITLEMENTS),
+                stderr="",
+            )
+        if command[0] == "codesign" and "--sign" in command:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        raise AssertionError(f"unexpected command: {command}")
+
+    with (
+        patch.object(shadow_compat.os, "chmod", side_effect=spy_chmod),
+        patch("subprocess.run", side_effect=fake_run),
+    ):
+        shadow_compat.sign_shadow_app_copy(dest, source)
+
+    assert any(
+        path.name != "entitlements.plist" and mode == 0o700 for path, mode in chmod_calls
+    )
+    ent_calls = [(path, mode) for path, mode in chmod_calls if path.name == "entitlements.plist"]
+    assert len(ent_calls) == 1
+    assert ent_calls[0][1] == 0o600
 
 
 def test_prepare_shadow_app_4_2_signs_outer_with_filtered_entitlements(tmp_path: Path):
