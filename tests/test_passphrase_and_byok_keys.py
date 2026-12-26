@@ -1226,6 +1226,50 @@ def test_lldb_mode_and_pbkdf_register_extractors(synthetic_passphrase_storage):
         assert staged_multi.stat().st_mode & 0o777 == 0o600
 
 
+def test_lldb_required_dbs_ignore_empty_unopened_shard(tmp_path: Path, synthetic_passphrase_storage):
+    """Empty DBs do not block early completion unless they have a non-empty WAL."""
+    _account_dir, db_dir, passphrase, expected_keys, salts = synthetic_passphrase_storage
+    empty_rel = "empty/empty.db"
+    empty_salt = bytes.fromhex("66" * 16)
+    _write_passphrase_encrypted_db(db_dir / empty_rel, passphrase, empty_salt, "")
+    assert (db_dir / empty_rel).stat().st_size == PAGE_SZ
+    all_targets = lldb_keys.collect_target_databases(db_dir)
+
+    def _run_script(staged: Path) -> dict[str, object]:
+        captured: list[str] = []
+
+        def capture(cmd, **_kwargs):
+            import_arg = next(a for a in cmd if a.startswith("command script import "))
+            script_path = Path(json.loads(import_arg.removeprefix("command script import ")))
+            captured.append(script_path.read_text(encoding="utf-8"))
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        with patch("chatvault_mcp.crypto.lldb_keys.subprocess.run", side_effect=capture):
+            _capture_lldb_keys(1234, db_dir, all_targets, staged, 10)
+        ns: dict[str, object] = {}
+        with patch.dict(sys.modules, {"lldb": MagicMock()}):
+            exec(compile(captured[0], "lldb_hook_required.py", "exec"), ns)
+        return ns
+
+    ns = _run_script(tmp_path / "staged-empty.json")
+    rels = list(expected_keys)
+    assert empty_rel not in ns["required_dbs"]
+    for idx, rel in enumerate(rels):
+        ns["_record_key_for_salt"](expected_keys[rel], salts[rel])
+        assert ns["complete"] is (idx == len(rels) - 1)
+
+    # A non-empty WAL makes the shard required until its key is verified.
+    (db_dir / (empty_rel + "-wal")).write_bytes(b"\x00" * PAGE_SZ)
+    ns_wal = _run_script(tmp_path / "staged-wal.json")
+    assert empty_rel in ns_wal["required_dbs"]
+    for rel in rels:
+        ns_wal["_record_key_for_salt"](expected_keys[rel], salts[rel])
+    assert ns_wal["complete"] is False
+    empty_key = derive_db_key_from_passphrase(passphrase, empty_salt)
+    ns_wal["_record_key_for_salt"](empty_key, empty_salt)
+    assert ns_wal["complete"] is True
+
+
 def test_lldb_attach_failure_logs_redacted_diagnostic(tmp_path: Path, synthetic_passphrase_storage, caplog):
     """Attach failure logs actionable warning without leaking keys or raising out of run_lldb_extraction."""
     _account_dir, db_dir, _passphrase, _expected_keys, _salts = synthetic_passphrase_storage

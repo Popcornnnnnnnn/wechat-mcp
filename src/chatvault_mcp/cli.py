@@ -672,7 +672,15 @@ def keys(
                 click.secho(f"Warning: {passphrase_save_warning}", fg="yellow", err=True)
         return
 
-    target_pid = pid or find_wechat_pid()
+    is_linux = sys.platform.startswith("linux")
+    if pid is not None:
+        target_pid = pid
+    elif is_linux:
+        from chatvault_mcp.crypto.linux_scan import discover_wechat_pid
+
+        target_pid = discover_wechat_pid()
+    else:
+        target_pid = find_wechat_pid()
 
     if not target_pid:
         msg = "Error: WeChat process is not running. Please start WeChat first."
@@ -687,7 +695,26 @@ def keys(
     discovered_keys: dict[str, str] = {}
 
     try:
-        if method in ("lldb", "auto"):
+        if is_linux and method == "lldb":
+            raise RuntimeError("LLDB key extraction is not supported on Linux; use --method vm or auto.")
+        if is_linux and method in ("auto", "vm"):
+            from chatvault_mcp.crypto.linux_scan import discover_linux_db_storage, extract_linux_keys
+
+            linux_db_dir = target_db_dir
+            if linux_db_dir is None:
+                linux_db_dir = discover_linux_db_storage()
+            if linux_db_dir is None:
+                raise RuntimeError("No WeChat db_storage directory found; pass --db-dir.")
+            discovered_keys = extract_linux_keys(
+                db_dir=linux_db_dir,
+                pid=target_pid,
+                timeout_seconds=timeout,
+            )
+            if discovered_keys:
+                formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
+                _merge_keys_file(target_output, formatted)
+
+        if not is_linux and method in ("lldb", "auto"):
             try:
                 lldb_kwargs: dict[str, Any] = {}
                 if save_passphrase:
@@ -708,7 +735,7 @@ def keys(
                 else:
                     raise
 
-        if not discovered_keys and method in ("vm", "auto"):
+        if not is_linux and not discovered_keys and method in ("vm", "auto"):
             discovered_keys = scan_process_keys(pid=target_pid, db_dir=target_db_dir)
             if discovered_keys:
                 formatted = {rel: {"enc_key": k} for rel, k in discovered_keys.items()}
