@@ -85,6 +85,7 @@ include = [
     "/skills",
     "/README.md",
     "/README_CN.md",
+    "/README_EN.md",
     "/LICENSE",
     "/config.example.json",
     "/server.json",

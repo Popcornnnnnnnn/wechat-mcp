@@ -31,6 +31,7 @@ ROOT_FILES = frozenset(
         "LICENSE",
         "README.md",
         "README_CN.md",
+        "README_EN.md",
         "config.example.json",
         "pyproject.toml",
         "server.json",

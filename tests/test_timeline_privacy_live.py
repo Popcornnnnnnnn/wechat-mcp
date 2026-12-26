@@ -1143,8 +1143,8 @@ def test_setup_onboarding_skill_frontmatter_and_coverage():
 
     assert not re.search(r"/(?:Users|home)/[A-Za-z0-9_.-]+", content)
 
-    readme_en = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
-    readme_cn = (PROJECT_ROOT / "README_CN.md").read_text(encoding="utf-8")
+    readme_en = (PROJECT_ROOT / "README_EN.md").read_text(encoding="utf-8")
+    readme_cn = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     assert "skills/chatvault-mcp-setup/SKILL.md" in readme_en
     assert "skills/chatvault-mcp-setup/SKILL.md" in readme_cn
     assert "npx skills add Popcornnnnnnnn/chatvault-mcp" in readme_en
