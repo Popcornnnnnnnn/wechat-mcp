@@ -377,7 +377,7 @@ def test_cli_keys_windows_lldb_method_reports_unsupported(tmp_path: Path) -> Non
         patch("chatvault_mcp.cli.sys.platform", "win32"),
         patch(
             "chatvault_mcp.crypto.windows_scan.discover_weixin_pid",
-            return_value=4321,
+            side_effect=AssertionError("PID discovery must not run for unsupported --method lldb"),
         ),
         patch(
             "chatvault_mcp.crypto.windows_scan.extract_windows_keys",
@@ -399,3 +399,39 @@ def test_cli_keys_windows_lldb_method_reports_unsupported(tmp_path: Path) -> Non
     assert result.exit_code == 1
     assert "LLDB key extraction is only supported on macOS" in result.output
     extract.assert_not_called()
+
+
+def test_cli_keys_windows_not_running(tmp_path: Path) -> None:
+    runner = CliRunner()
+    with (
+        patch("chatvault_mcp.cli.sys.platform", "win32"),
+        patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=None),
+        patch(
+            "chatvault_mcp.crypto.windows_scan.extract_windows_keys",
+            side_effect=AssertionError("must not scan without a Weixin.exe process"),
+        ),
+    ):
+        result = runner.invoke(
+            main,
+            ["keys", "--method", "auto", "--db-dir", str(tmp_path), "--output", str(tmp_path / "keys.json")],
+        )
+    assert result.exit_code == 1
+    assert "WeChat process is not running" in result.output
+
+
+def test_cli_keys_windows_no_keys_found(tmp_path: Path) -> None:
+    runner = CliRunner()
+    db_dir = tmp_path / "db_storage"
+    db_dir.mkdir()
+    with (
+        patch("chatvault_mcp.cli.sys.platform", "win32"),
+        patch("chatvault_mcp.crypto.windows_scan.discover_weixin_pid", return_value=9999),
+        patch("chatvault_mcp.crypto.windows_scan.extract_windows_keys", return_value={}) as extract,
+    ):
+        result = runner.invoke(
+            main,
+            ["keys", "--method", "vm", "--db-dir", str(db_dir), "--output", str(tmp_path / "keys.json")],
+        )
+    assert result.exit_code == 0, result.output
+    assert "no matching database keys were found" in result.output
+    extract.assert_called_once_with(db_dir.resolve(), pid=9999, timeout_seconds=180)

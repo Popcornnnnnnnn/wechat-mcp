@@ -673,6 +673,13 @@ def keys(
         return
 
     is_windows = sys.platform == "win32"
+    if is_windows and method == "lldb":
+        err_msg = "LLDB key extraction is only supported on macOS; use --method vm or --method auto on Windows."
+        if as_json:
+            click.echo(json.dumps({"schema": "wechat.core.keys-extract.v1", "method": method, "error": f"Error extracting keys: {err_msg}"}))
+        else:
+            click.secho(f"Error extracting keys: {err_msg}", fg="red", err=True)
+        sys.exit(1)
     if is_windows:
         from chatvault_mcp.crypto import windows_scan
 
@@ -694,10 +701,6 @@ def keys(
 
     try:
         if is_windows:
-            if method == "lldb":
-                raise RuntimeError(
-                    "LLDB key extraction is only supported on macOS; use --method vm or --method auto on Windows."
-                )
             scan_db_dir = target_db_dir
             if scan_db_dir is None or not scan_db_dir.is_dir():
                 scan_db_dir = windows_scan.discover_windows_db_storage()
