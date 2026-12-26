@@ -19,8 +19,10 @@ import json
 import os
 import stat
 
+from click.testing import CliRunner
 import pytest
 
+from chatvault_mcp.cli import main
 from chatvault_mcp.voice import tasks
 
 
@@ -130,3 +132,17 @@ def test_unreadable_entry_does_not_hide_pending_tasks(directory, caplog):
     (directory / ("a" * 24 + ".json")).mkdir()
     assert tasks.list_followups(directory, 10) == [item]
     assert "Skipped 1" in caplog.text and str(directory) not in caplog.text
+
+
+def test_local_calls_reject_history_filters_before_display_or_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHATVAULT_RUNTIME_DIR", str(tmp_path))
+    directory = tmp_path / "call-tasks"
+    item = tasks.create_followup(directory, ["Sample parcel"], False)
+    runner = CliRunner()
+    for filters in (["--session", "other"], ["--until", "2000-01-01"], ["--since", "0"],
+                    ["--days", "30"], ["--db-dir", str(tmp_path)], ["--missed"], ["--all"]):
+        for options in (["--tasks"], ["--tasks", "--done", item["id"]], ["--transcripts"]):
+            result = runner.invoke(main, ["calls", *options, *filters, "--json"])
+            assert result.exit_code == 2 and "call history" in result.output
+            assert "Sample parcel" not in result.output
+    assert tasks.list_followups(directory, 1) == [item]

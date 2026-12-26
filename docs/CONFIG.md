@@ -18,6 +18,16 @@ The policy's `disclosure` supplies the requested greeting. The model may paraphr
 
 ## Call agent
 
+**从源码试用（macOS）**　v0.9.2 安装包不含通话 Agent。请在包含此功能的源码目录执行下面三行，确保使用当前项目的命令。按[语音服务设置](#optional-gpt-live-call-assistant)配置凭据，安装 ffmpeg 和 BlackHole 2ch。默认静音还需要[单独的驱动](#silent-call-routing)，请核对麦克风和回送设备是否配对。没有这个驱动时，只有在允许房间里听到回复时才加 `--route speaker`。暂停其他音频，先告知来电人并取得必要同意，再手动接听。
+
+**Try from source on macOS.** The v0.9.2 release lacks this feature. Run these commands from the checkout containing the call agent. [Configure GPT-Live](#optional-gpt-live-call-assistant), install ffmpeg and BlackHole 2ch, and check for the [separate silent driver](#silent-call-routing) and its paired mic and feed. Without that driver, add `--route speaker` only if audible replies are appropriate. Pause other audio, obtain any necessary consent and answer manually.
+
+```sh
+uv sync --extra live
+source .venv/bin/activate
+chatvault-mcp call-assistant --list-devices
+```
+
 All three permissions are off unless you explicitly pass `--agent FILE` with `--engine openai-live`. Create your own UTF-8 JSON file. This example enables all three for a test call.
 
 ```json
@@ -32,7 +42,7 @@ Pass only information suitable for **every caller**. The assistant cannot verify
 
 - `public_facts` adds up to 12 single-line facts of 120 characters each to the OpenAI session. These are literal strings. The assistant cannot use them to open files or access calendars or chat history.
 - `steering` requires `--view`. Type one direction of up to 120 characters while connected. It goes to OpenAI and the response may reveal it to the caller. Service acceptance confirms receipt only. Check the reply bubble. A lost acknowledgment leaves delivery unconfirmed. No automatic retries. Keep the private viewer URL to yourself.
-- `follow_up` creates one local task after a call with caller speech. It stores an unverified excerpt of up to 200 characters from the last three caller turns plus urgency, time, ID and completion state in `call-tasks/` under the runtime directory. This is independent of transcript saving. A notification can show caller words unless you use `--no-notify`. Completing a task keeps its file and does not contact anyone.
+- `follow_up` creates one local task after a call with caller speech. It stores an unverified excerpt of up to 200 characters from the last three caller turns plus urgency, time, ID and completion state in `call-tasks/` under the runtime directory. This is independent of transcript saving. A notification can show caller words unless you use `--no-notify`. Completing a task keeps its file and does not contact anyone. Use `--limit` to show fewer tasks. Chat history filters such as `--session` and `--since` are unavailable for tasks and transcripts.
 
 ```sh
 chatvault-mcp call-assistant --engine openai-live --caller test --wait --view --agent ./agent.json

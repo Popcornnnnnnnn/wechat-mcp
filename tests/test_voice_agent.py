@@ -16,7 +16,9 @@
 """Synthetic owner settings, simulated call and local viewer."""
 from http.client import HTTPConnection
 import json
+import os
 import re
+import signal
 import threading
 import time
 from urllib.parse import urlsplit
@@ -25,7 +27,7 @@ from click.testing import CliRunner
 import pytest
 
 from chatvault_mcp.cli import main
-from chatvault_mcp.voice import agent, live, transcripts
+from chatvault_mcp.voice import agent, live, macos_audio, tasks, transcripts
 from tests.test_voice_call_audio import (
     _invoke_call,
     _live_cli,
@@ -220,3 +222,40 @@ def test_unsuccessful_desktop_notification_is_reported(monkeypatch, terminal):
     monkeypatch.setattr(notifier.shutil, "which", lambda _: "mock" if terminal else None)
     monkeypatch.setattr(notifier.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
     assert notifier.MacOSNotifier().notify(title="test", message="test") == "notify_error"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX interrupt handlers")
+@pytest.mark.parametrize("phase, sig", [("hangup", signal.SIGINT), ("saved", signal.SIGTERM)])
+def test_interrupt_during_cleanup_preserves_answer_and_one_task(live_call, route, tmp_path, monkeypatch, phase, sig):
+    profile = tmp_path / "agent.json"
+    profile.write_text('{"follow_up":true}')
+    previous = signal.getsignal(sig)
+    if phase == "hangup":
+        live_call.scenario = "time_limit"
+        route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+
+        def probe():
+            if "close" in route.events and route.process.mic_pid:
+                route.process = macos_audio.WeChatAudio()
+                signal.raise_signal(sig)
+            return route.process
+
+        monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    else:
+        save = tasks._save
+
+        def interrupt_after_save(*args, **kwargs):
+            save(*args, **kwargs)
+            signal.raise_signal(sig)
+
+        monkeypatch.setattr(tasks, "_save", interrupt_after_save)
+    result, payload = live_call.invoke("--route", "silent" if phase == "hangup" else "speaker",
+                                       "--agent", str(profile), "--save-transcript")
+    assert signal.getsignal(sig) == previous
+    assert result.exit_code == 1 and payload["outcome"]["action"] == "interrupted"
+    assert payload["outcome"]["answered"] and "快递到了" in payload["summary"]
+    task, = tasks.list_followups(tmp_path / "call-tasks", 10)
+    assert task["id"] == payload["follow_up_id"] and "快递到了" in task["text"]
+    saved = transcripts.load_saved(tmp_path / "call-transcripts", payload["transcript_id"])
+    assert not saved.save_error and "快递到了" in saved.turns[0]["text"]
+    assert len(live_call.notifications) == 1

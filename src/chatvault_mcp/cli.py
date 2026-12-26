@@ -3248,6 +3248,13 @@ def calls_cmd(
 
     if limit < 1:
         raise click.ClickException("Invalid --limit: must be >= 1.")
+    if tasks or transcripts:
+        history_options = ("db_dir", "days", "since", "until", "missed_only", "session")
+        if any(ctx.get_parameter_source(k) != click.core.ParameterSource.DEFAULT for k in history_options):
+            raise click.UsageError(
+                "The call history options --db-dir, --days, --since, --until, --missed/--all and --session "
+                "cannot filter --tasks or --transcripts."
+            )
     if done_id is not None and not tasks:
         raise click.UsageError("--done requires --tasks")
     if tasks:
@@ -3401,7 +3408,7 @@ def calls_cmd(
 @click.option("--max-seconds", type=int, default=None, help="Seconds (policy value or 120 local / 240 live)")
 @click.option("--idle-timeout", type=float, default=12.0, show_default=True, help="Stop after this many seconds of silence")
 @click.option("--vad-rms", type=float, default=350.0, show_default=True, help="Speech energy threshold (RMS)")
-@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for the WeChat mic before routing (older systems wait for audio)")
+@click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for a call. Silent mode may switch input and output while ringing. Answer manually.")
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
 @click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for silent and loopback) and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
@@ -3665,16 +3672,27 @@ def call_assistant_cmd(
         backend.observer = conversation
         if view:
             conversation.open_view()
-    previous_sigterm = None
-    try:
-        previous_sigterm = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, lambda _signum, _frame: (_ for _ in ()).throw(KeyboardInterrupt()))
-    except (ValueError, OSError):
-        previous_sigterm = None
+    previous_handlers = {}
+    interrupted = False
+
+    def stop_call(signum, frame):
+        nonlocal interrupted
+        # The live loop handles active calls. After it exits, finish restoring audio
+        # and publishing any pending follow-up without interrupting a file write.
+        if live and backend.started_at is not None:
+            interrupted = True
+        else:
+            raise KeyboardInterrupt
+
     outcome = None
     task = None
     task_error = False
     try:
+        for sig in ((signal.SIGINT, signal.SIGTERM) if live else (signal.SIGTERM,)):
+            try:
+                previous_handlers[sig] = signal.signal(sig, stop_call)
+            except (ValueError, OSError):
+                pass
         if live:
             outcome = backend.run(
                 active_policy.disclosure,
@@ -3697,17 +3715,18 @@ def call_assistant_cmd(
         outcome = ScreeningOutcome(action="interrupted", reason="keyboard_interrupt")
     finally:
         try:
-            session.close()
-        finally:
-            if conversation:
-                if agent.follow_up:
-                    conversation.follow_up = "failed" if task_error else "saved" if task else "empty"
-                conversation.close()
-        if previous_sigterm is not None:
             try:
-                signal.signal(signal.SIGTERM, previous_sigterm)
-            except (ValueError, OSError):
-                pass
+                session.close()
+            finally:
+                if conversation:
+                    if agent.follow_up:
+                        conversation.follow_up = "failed" if task_error else "saved" if task else "empty"
+                    conversation.close()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+    if interrupted:
+        outcome.action = outcome.reason = "interrupted"
 
     for warning in session.warnings:
         log(f"[audio] {warning}")
@@ -3748,7 +3767,7 @@ def call_assistant_cmd(
     if task:
         payload["follow_up_id"] = task["id"]
         if not as_json:
-            click.echo(f"Saved follow-up: {task['id']}")
+            click.echo(f"Saved follow-up: {task['id']} (review with chatvault-mcp calls --tasks)")
     elif task_error:
         payload["follow_up_error"] = "save_failed"
     if conversation and conversation.save_error:
