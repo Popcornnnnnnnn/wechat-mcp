@@ -40,6 +40,7 @@ class _PropertyAddress(ctypes.Structure):
 
 
 _SCOPE_GLOBAL = _fourcc("glob")
+_SCOPE_INPUT = _fourcc("inpt")
 _SCOPE_OUTPUT = _fourcc("outp")
 _ELEMENT_MAIN = 0
 
@@ -144,6 +145,8 @@ def _get_cfstring_property(ca, cf, device_id: int, selector: int) -> str:
 class WeChatAudio:
     mic_pid: int = 0
     outputs: tuple[int, ...] = ()
+    inputs: tuple[int, ...] = ()
+    ringing: bool = False
 
 
 def _uints(ca, obj: int, selector: str, scope: int = _SCOPE_GLOBAL) -> tuple[int, ...]:
@@ -178,16 +181,53 @@ def wechat_audio() -> Optional[WeChatAudio]:
     addr = _PropertyAddress(_fourcc("prs#"), _SCOPE_GLOBAL, _ELEMENT_MAIN)
     if not ca.AudioObjectHasProperty(1, ctypes.byref(addr)):
         return None
+    ringing = False
     for obj in _uints(ca, 1, "prs#"):
         try:
             pid, = _uints(ca, obj, "ppid")
         except (RuntimeError, ValueError):
             # Other audio clients may disappear between enumeration and lookup.
             continue
-        if pid and _is_wechat(pid) and any(_uints(ca, obj, "piri")):
-            outputs = _uints(ca, obj, "pdv#", _SCOPE_OUTPUT) if any(_uints(ca, obj, "piro")) else ()
-            return WeChatAudio(pid, outputs)
-    return WeChatAudio()
+        if not pid or not _is_wechat(pid):
+            continue
+        output = any(_uints(ca, obj, "piro"))
+        if any(_uints(ca, obj, "piri")):
+            outputs = _uints(ca, obj, "pdv#", _SCOPE_OUTPUT) if output else ()
+            return WeChatAudio(pid, outputs, _uints(ca, obj, "pdv#", _SCOPE_INPUT))
+        ringing |= output
+    return WeChatAudio(ringing=ringing)
+
+
+def is_silent_pair(mic: int, feed: int) -> bool:
+    """Require two one-way devices belonging to the same audio plug-in."""
+    ca, _ = _load()
+    owner = _uints(ca, mic, "stdv")
+    return bool(
+        owner and owner == _uints(ca, feed, "stdv")
+        and _uints(ca, mic, "tran") == (0,)
+        and _uints(ca, mic, "stm#", _SCOPE_INPUT)
+        and not _uints(ca, mic, "stm#", _SCOPE_OUTPUT)
+        and _uints(ca, feed, "stm#", _SCOPE_OUTPUT)
+        and not _uints(ca, feed, "stm#", _SCOPE_INPUT)
+    )
+
+
+def get_output_mute(device: int) -> Optional[bool]:
+    ca, _ = _load()
+    addr = _PropertyAddress(_fourcc("mute"), _SCOPE_OUTPUT, 0)
+    if not ca.AudioObjectHasProperty(device, ctypes.byref(addr)):
+        return None
+    value, = _uints(ca, device, "mute", _SCOPE_OUTPUT)
+    return bool(value)
+
+
+def set_output_mute(device: int, muted: bool) -> bool:
+    ca, _ = _load()
+    addr = _PropertyAddress(_fourcc("mute"), _SCOPE_OUTPUT, 0)
+    value = ctypes.c_uint32(muted)
+    return ca.AudioObjectSetPropertyData(
+        device, ctypes.byref(addr), 0, None, ctypes.sizeof(value), ctypes.byref(value)
+    ) == 0
 
 
 def list_devices() -> List[CoreAudioDevice]:

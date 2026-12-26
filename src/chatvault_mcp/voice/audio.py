@@ -723,6 +723,9 @@ def _restore_state_payload(data: Dict[str, object]) -> bool:
                 if current:
                     data["capture_volume_applied"] = {str(k): v for k, v in current.items()}
             ok = False
+    mute = data.get("capture_mute")
+    if isinstance(mute, bool):
+        ok = macos_audio.set_output_mute(int(data["capture_device_id"]), mute) and ok
     return ok
 
 
@@ -784,6 +787,7 @@ class VirtualAudioSession:
         ffmpeg: Optional[str] = None,
         tts_voice: str = "",
         route: str = "speaker",
+        mic_device: str = "ChatVault Mic",
         speaker_volume: float = 0.4,
         capture_gain_db: float = 32.0,
         sample_rate: int = CAPTURE_SAMPLE_RATE,
@@ -793,7 +797,7 @@ class VirtualAudioSession:
         use_coreaudio: Optional[bool] = None,
         state_path: Optional[Path] = None,
     ) -> None:
-        if route not in ("speaker", "loopback"):
+        if route not in ("speaker", "loopback", "silent"):
             raise AudioDeviceError("Unknown audio route")
         if not 0 < speaker_volume <= 1 or not 0 <= capture_gain_db <= 60:
             raise AudioDeviceError("Expected speaker volume in (0, 1] and capture gain in [0, 60] dB")
@@ -802,6 +806,9 @@ class VirtualAudioSession:
         self.capture_device = capture_device
         self.playback_device = playback_device
         self.route = route
+        self.mic_device = mic_device
+        self._changed_at = float("-inf")
+        self._next_check = 0.0
         self.speaker_volume = speaker_volume
         self.switch_defaults = switch_defaults
         self.state_path = Path(state_path) if state_path is not None else None
@@ -831,24 +838,73 @@ class VirtualAudioSession:
                 raise AudioDeviceError(f"Cannot save audio recovery state: {exc}") from exc
         self._journal_payload = data
 
-    def _wait_for_mic(self, timeout: float) -> None:
+    def _silent_devices(self):
+        mic = macos_audio.find_device(self.mic_device)
+        feed = macos_audio.find_device(self.playback_device.name)
+        if (not mic or mic.name.casefold() != self.mic_device.casefold() or not feed
+                or feed.name != self.playback_device.name
+                or (self.playback_device.uid and feed.uid != self.playback_device.uid)
+                or not macos_audio.is_silent_pair(mic.device_id, feed.device_id)):
+            raise AudioDeviceError(
+                f"Silent route needs {self.mic_device!r} and its separate output-only feed "
+                f"{self.playback_device.name!r}. Install the driver or use --route speaker."
+            )
+        return mic.device_id
+
+    def _keep_capture_open(self):
+        data = self._journal_payload
+        now = time.monotonic()
+        if not data or now < self._next_check:
+            return
+        self._next_check = now + 0.5
+        device = data["capture_device_id"]
+        if data["capture_mute"] is not None and macos_audio.get_output_mute(device):
+            if not macos_audio.set_output_mute(device, False):
+                raise AudioDeviceError("Cannot unmute the capture loopback")
+        if data["capture_volume"]:
+            levels = macos_audio.get_output_volume_state(device)
+            if any(v < 0.99 for v in levels.values()) and not macos_audio.set_output_volume(device, 1.0):
+                raise AudioDeviceError("Cannot restore capture loopback volume")
+
+    def _wait_for_mic(self, timeout: float):
         deadline = time.monotonic() + timeout
+        ring_polls = 0
+        quiet_since = None
         while True:
             state = macos_audio.wechat_audio()
             if state is None:
+                if self.route == "silent":
+                    raise AudioDeviceError("Silent route needs CoreAudio process monitoring. Use --route speaker.")
                 self.warnings.append("CoreAudio process monitoring unavailable. Cannot detect hang-up.")
                 return
             if state.mic_pid:
                 self._mic_pid = state.mic_pid
                 return
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 raise AudioDeviceError("WeChat microphone is inactive. Answer the call or use --wait.")
-            time.sleep(0.2)
+            if self.route == "silent" and self.switch_defaults:
+                if state.ringing:
+                    ring_polls += 1
+                    quiet_since = None
+                    if ring_polls >= 2 and not self._journal_payload:
+                        self._apply_route()
+                else:
+                    ring_polls = 0
+                    if quiet_since is None:
+                        quiet_since = now
+                    # Switching itself can silence ringing for several seconds.
+                    if self._journal_payload and now - quiet_since >= 9:
+                        self.close()
+                        if self._journal_payload:
+                            raise AudioDeviceError("Cannot restore the unanswered call route")
+                self._keep_capture_open()
+            yield self._journal_payload is not None
 
-    def _poll_call(self) -> Optional[tuple[int, ...]]:
-        """None pauses media until a missing microphone is confirmed or returns."""
+    def _poll_call(self) -> Optional[macos_audio.WeChatAudio]:
+        self._keep_capture_open()
         if not self._mic_pid:
-            return ()
+            return macos_audio.WeChatAudio()
         state = macos_audio.wechat_audio()
         if state is None:
             raise AudioDeviceError("Lost CoreAudio process monitoring during the call")
@@ -856,35 +912,43 @@ class VirtualAudioSession:
             now = time.monotonic()
             if self._mic_off_since is None:
                 self._mic_off_since = now
-            elif now - self._mic_off_since >= 0.5:
+            grace = 8 if self._mic_off_since - self._changed_at < 30 else 1.5
+            if now - self._mic_off_since >= grace:
                 raise CallerEnded
+            self._stable_since = None
             return None
         if state.mic_pid != self._mic_pid:
-            # Never transfer a conversation to a different process.
             raise CallerEnded
         self._mic_off_since = None
-        return state.outputs
+        return state
 
-    def check_call(self) -> tuple[int, ...]:
-        while (outputs := self._poll_call()) is None:
+    def check_call(self) -> None:
+        while not self.route_ready():
+            self.flush()
             time.sleep(0.1)
-        return outputs
 
     def route_ready(self) -> bool:
-        if not self._mic_pid:
-            return True
-        outputs = self._poll_call()
-        if outputs is None:
+        state = self._poll_call()
+        if state is None:
             return False
-        if self._journal_payload["capture_device_id"] in outputs:
-            self._follow_deadline = None
+        data = self._journal_payload
+        if not self._mic_pid or not data:
             return True
+        now = time.monotonic()
+        if data["capture_device_id"] in state.outputs and (
+            self.route != "silent" or data["mic_device_id"] in state.inputs
+        ):
+            if self._stable_since is None:
+                self._stable_since = now
+            self._follow_deadline = None
+            return self.route != "silent" or now - self._stable_since >= 0.6
+        self._stable_since = None
         if self._follow_deadline is None:
-            raise AudioDeviceError("WeChat is no longer using the capture output")
-        if time.monotonic() >= self._follow_deadline:
+            self._follow_deadline = now + (8 if now - self._changed_at < 30 else 1.5)
+        if now >= self._follow_deadline:
             raise AudioDeviceError(
-                f"WeChat did not switch to {self.capture_device.name} within 12 seconds. "
-                "Select the system default speaker in WeChat."
+                f"WeChat did not switch to {self.capture_device.name} and the requested microphone. "
+                "Check the in-call devices and system defaults."
             )
         return False
 
@@ -899,8 +963,13 @@ class VirtualAudioSession:
             "pid": os.getpid(),
             "pid_lstart": main_lstart,
             "defaults_switched": self.switch_defaults,
+            "capture_mute": macos_audio.get_output_mute(cap.device_id),
         }
         defaults = {}
+        if self.route == "silent":
+            data["mic_device_id"] = self._silent_devices()
+            if self.switch_defaults:
+                defaults["input"] = data["mic_device_id"]
         if self.switch_defaults:
             defaults["output"] = cap.device_id
             if self.route == "loopback":
@@ -923,11 +992,14 @@ class VirtualAudioSession:
             data[role + "_device_id"] = device
             data[role + "_volume"] = {str(k): v for k, v in previous.items()}
             data[role + "_volume_applied"] = {str(k): level for k in previous}
-        self.check_call()
+        if self._mic_pid:
+            self.check_call()
         self._save_state(data)
         for kind, device in defaults.items():
             if not macos_audio.set_default_device(kind, device):
                 raise AudioDeviceError(f"Failed to set system default {kind}")
+            if device != data[f"default_{kind}"]:
+                self._changed_at = time.monotonic()
         for role, (device, level) in volumes.items():
             if not data[role + "_volume"]:
                 self.warnings.append(f"{role} has no adjustable output volume")
@@ -947,22 +1019,30 @@ class VirtualAudioSession:
                 time.sleep(0.05)
             data[role + "_volume_applied"] = {str(k): v for k, v in current.items()}
         self._save_state(data)
-        self._follow_deadline = time.monotonic() + 12
+        self._next_check = 0
+        self._keep_capture_open()
 
-    def start(
+    def start(self, **kwargs) -> None:
+        for _ in self.start_steps(**kwargs):
+            time.sleep(0.15)
+
+    def start_steps(
         self, *, wait_timeout: Optional[float] = None, rms_threshold: float = 350,
         frame_bytes: int = CAPTURE_SAMPLE_RATE * DEFAULT_FRAME_MS // 1000 * 2,
         defer_capture: bool = False,
-    ) -> None:
+    ):
+        """Yield whether ringing has triggered a route change during each wait poll."""
         if self._capture is not None:
             return
         if self._use_coreaudio and self.state_path is not None:
             recover_audio_route(self.state_path)
         self._mic_pid = 0
         self._mic_off_since = None
-        if self._use_coreaudio and self.route == "speaker":
-            self._wait_for_mic(wait_timeout or 0)
         try:
+            if self.route == "silent":
+                self._silent_devices()
+            if self._use_coreaudio and self.route != "loopback":
+                yield from self._wait_for_mic(wait_timeout or 0)
             # On older systems wait on the existing route, without switching it
             # until the user has routed call audio to the capture device.
             if wait_timeout is not None and not self._mic_pid:
@@ -971,8 +1051,10 @@ class VirtualAudioSession:
                     timeout=wait_timeout, rms_threshold=rms_threshold, frame_bytes=frame_bytes,
                 ):
                     raise AudioDeviceError("No call audio. Route call output to the capture device.")
-            if self._use_coreaudio:
+            if self._use_coreaudio and not self._journal_payload:
                 self._apply_route()
+            self._follow_deadline = time.monotonic() + (50 if self.route == "silent" else 12)
+            self._stable_since = None
             if not defer_capture:
                 while not self.route_ready():
                     time.sleep(0.1)
@@ -982,6 +1064,11 @@ class VirtualAudioSession:
             raise
 
     def start_capture(self) -> None:
+        if self.route == "silent":
+            # Device indices can change during a long wait. Never play into a replacement.
+            devices = list_playback_devices()
+            if not any(d == self.playback_device and d.uid == self.playback_device.uid for d in devices):
+                raise AudioDeviceError("Silent feed changed during routing. Restart or use --route speaker.")
         if self._capture is None:
             self._capture = self._capture_factory(self.capture_device).start()
         if self._journal_payload is not None:
@@ -1064,10 +1151,7 @@ class VirtualAudioSession:
         return False
 
     def speak(self, text: str) -> None:
-        outputs = self.check_call()
-        if self._mic_pid and (not self._journal_payload or
-                              self._journal_payload["capture_device_id"] not in outputs):
-            raise AudioDeviceError("WeChat is no longer using the capture output. Stopping playback.")
+        self.check_call()
         self._speaker(text)
         self.flush()
         self.check_call()

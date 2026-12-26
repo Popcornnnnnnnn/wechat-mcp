@@ -200,7 +200,7 @@ To preserve a compact **50-tool** schema (or **40** with `--core-only`), multimo
   - `chatvault-mcp crm [--dormant-days N] [--tag TAG] [--min-messages 0] [--sort-by recency|volume|dormant|shared_groups] [--between PAIR] [--limit 50] [--redact] [--db-dir DIR] [-c FILE] [--json]` — local contact relationship signals and pairwise comparison.
   - `chatvault-mcp open-loops [--days 14] [--limit 20] [--session ID] [--no-groups] [--db-dir DIR] [-c FILE] [--json]` — unanswered DMs, group `@mentions`, and open commitments.
   - `chatvault-mcp calls [--db-dir DIR] [-c FILE] [--days 30] [--since TS] [--until TS] [--missed/--all] [--session ID] [--limit 100] [--json]` — read-only local voice/video call records.
-  - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|loopback] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
+  - `chatvault-mcp call-assistant [--engine local|openai-live] [--live-voice NAME] [--route speaker|silent|loopback] [--mic-device NAME] [--speaker-volume N] [--capture-gain-db DB] [--capture-device DEV] [--playback-device DEV] [--list-devices] [--policy FILE] [--caller KEYS] [--disclosure TEXT] [--tts-voice NAME] [--brain-cmd CMD] [--whisper-model FILE] [--transcribe-cmd CMD] [--language zh] [--whisper-prompt TEXT] [--max-seconds N] [--idle-timeout SEC] [--vad-rms N] [--wait/--no-wait] [--wait-timeout SEC] [--switch-defaults/--no-switch-defaults] [--notify/--no-notify] [--log-transcript/--no-log-transcript] [--json]` — [human-answered call screening on macOS](#call-assistant-on-macos).
   - `chatvault-mcp import-zip ZIP_PATH [--archive-db FILE] [--media-dir DIR] [--session-name NAME] [-c FILE] [--json]` — safely validate and import Desktop Chat 4.1.13+ merge-forward ZIP transcripts & attachments into SQLite + FTS5.
   - `chatvault-mcp report daily|favorites|portrait|style` (`--db-dir`, `-c`, `--session`, `--days`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden`, `--include-recalls`/`--no-include-recalls`, `--claims-file`, `--validate-evidence`, `--json`; `favorites` also accepts `-q`/`--type`/`--tag`; `style` accepts `--owner`/`--max-exemplars`) — generate offline HTML or JSON reports.
   - `chatvault-mcp export obsidian|html|csv|jsonl` (`--db-dir`, `-c`, `--session`, `--days`, `--since`, `--until`, `--limit`, `-o`/`--output`, `--redact`, `--include-hidden`, `--include-recalls`/`--no-include-recalls`, `--json`; `obsidian` also accepts `--tags`, `--copy-media`, `--incremental`, `--watermark-file`, `--with-media`, `--clippings`, `--all-favorites`) — private (`0600`/`0700`) exports.
@@ -230,12 +230,22 @@ chatvault-mcp call-assistant --caller test --wait --tts-voice Tingting \
   --whisper-model "$HOME/.local/share/chatvault-mcp/models/ggml-large-v3-turbo-q5_0.bin"
 ```
 
-- On macOS 14.2+ with CoreAudio process objects, `--wait` waits up to 120 seconds for WeChat to open its mic. It then switches only the default output and allows 12 seconds for WeChat to follow. Without `--wait`, answer first. A mic closed for at least half a second or a change of mic process stops screening with `ended_by_caller`.
+- On macOS 14.2+ with CoreAudio process objects, `--wait` waits up to 120 seconds for WeChat to open its mic. It then switches only the default output and allows 12 seconds for WeChat to follow. Without `--wait`, answer first. New speech and uploads pause when the mic closes. A mic outage of 8 seconds during the first 30 seconds after switching defaults, or 1.5 seconds thereafter, ends screening with `ended_by_caller`. A change of mic process ends it immediately.
 - If process objects are unavailable, `--wait` listens for audio on the existing capture route. Route call output to BlackHole manually for that mode, or use `--no-wait` after answering to let the assistant switch output. Automatic hang-up detection is unavailable in this fallback. Press Ctrl+C to stop.
 - `--route speaker` uses the built-in speakers at `--speaker-volume 0.4` (above 0 through 1). Choose another speaker with `--playback-device`. The assistant sets BlackHole to full volume, applies `--capture-gain-db 32` (0–60 dB) and limits peaks before 16-bit conversion. The default speech threshold is `--vad-rms 350`. In local mode, wait for the assistant to finish speaking. Local mode discards audio during playback.
-- While BlackHole is the default output, volume keys affect BlackHole. The assistant restores routing and volumes on exit or at the next launch after a crash. It respects later speaker volume and output selections. Use `--no-switch-defaults` for manual routing.
-- WeChat rejects virtual and aggregate microphones. Only use `--route loopback` with apps that accept a second loopback as their mic. This mode switches both defaults and has no WeChat process monitoring.
+- While BlackHole is the default output, volume and mute keys affect BlackHole. The assistant keeps this loopback unmuted at full volume and restores its prior mute state on exit. The assistant restores routing and volumes on exit or at the next launch after a crash. It respects later speaker volume and output selections. Use `--no-switch-defaults` for manual routing.
+- WeChat rejects ordinary duplex loopbacks and aggregate microphones. Only use `--route loopback` with apps that accept a second loopback as their mic. This mode switches both defaults and has no WeChat process monitoring.
 - Local mode removes private temporary audio files after use. Live mode uses memory only. Plain output omits the transcript. `--json` includes it and `--log-transcript` prints it to stderr. The local notification includes the message unless you pass `--no-notify`.
+
+#### Silent route (separate driver required)
+
+The default speaker route plays replies into the room. Both engines also support `--route silent`, which requires a separate driver **not shipped with this package**. It supplies an input-only mic (`--mic-device "ChatVault Mic"`) and a separate output-only feed (`--playback-device "ChatVault Mic Feed"`). The assistant never falls back to speakers. CoreAudio process monitoring is required.
+
+```sh
+chatvault-mcp call-assistant --route silent --wait --caller test
+```
+
+Keep the Mac muted and answer manually. With `--wait`, sustained output from WeChat can trigger a tentative switch of both defaults while ringing. Short sounds may also trigger it. After nine quiet seconds without an answer, the settings are restored and waiting resumes within the original timeout. If already answered, switching starts immediately. Allow up to 50 seconds for WeChat to adopt both devices. GPT-Live may open a WebSocket while ringing, but sends no session start or audio before answer. Media waits for both devices to stabilize.
 
 #### Optional full-duplex conversation
 
@@ -250,9 +260,9 @@ chatvault-mcp call-assistant --engine openai-live --caller test --wait --live-vo
 - Caller speech and silence continue during replies so the model can handle interruptions. Saying goodbye does not close the session. End the call or press Ctrl+C. The hard time limit includes connection setup after routing begins and excludes the initial wait for a caller. It defaults to 240 seconds unless the policy or `--max-seconds` sets it. A bounded shutdown collects final usage after media stops.
 - `--json` includes the transcript, voice, duration, end reason, latest cumulative `usage`, `usage_finalized`, server reason and `estimated_cost_usd`. The estimate uses approximately US$0.05 per minute. Without final confirmation it also considers elapsed session time. The local notification uses caller words and urgency classification without another model request.
 
-**中文设置**　已在微信 Mac 版 4.2.2 真实通话中识别来电方语音。回复由扬声器播放，经麦克风传给对方，对方手机里能听清。安装一个 BlackHole 2ch 回环设备和 ffmpeg。本地引擎另需带模型的 whisper.cpp。暂停音乐等其他音频，微信使用内建麦克风并让扬声器跟随系统默认输出。运行上面的命令后自行核对来电人并手动接听。房间里的人能听到 AI，周围的声音也可能传给对方。微信不接受虚拟或聚合麦克风，双回环模式仅适用于其他应用。
+**中文设置**　已在微信 Mac 版 4.2.2 真实通话中识别来电方语音。回复由扬声器播放，经麦克风传给对方，对方手机里能听清。安装一个 BlackHole 2ch 回环设备和 ffmpeg。本地引擎另需带模型的 whisper.cpp。暂停音乐等其他音频，微信使用内建麦克风并让扬声器跟随系统默认输出。运行上面的命令后自行核对来电人并手动接听。房间里的人能听到 AI，周围的声音也可能传给对方。微信不接受普通双向回环或聚合麦克风。静音模式 `--route silent` 需要另装尚未随包发布的驱动，响铃时可提前切换输入和输出，不会自动回退到扬声器。
 
-支持进程监测时，`--wait` 会等微信打开麦克风，再切换默认输出，最多等 12 秒确认微信跟随。麦克风持续关闭至少半秒或进程变更时，助手停止。旧系统上请先手动将通话输出设为 BlackHole 再等待声音，或接听后用 `--no-wait` 自动切换。旧系统无法检测挂断，按 Ctrl+C 停止。默认扬声器音量为 40%，通话中的音量键调节的是 BlackHole。退出或崩溃后下次启动时会恢复设置。默认不打印逐字稿，桌面通知含留言，可用 `--no-notify` 关闭。
+支持进程监测时，`--wait` 会等微信打开麦克风，再切换默认输出，最多等 12 秒确认微信跟随。切换后的前 30 秒容许麦克风断开 8 秒，之后容许 1.5 秒。断开期间暂停新语音和上传。旧系统上请先手动将通话输出设为 BlackHole 再等待声音，或接听后用 `--no-wait` 自动切换。旧系统无法检测挂断，按 Ctrl+C 停止。默认扬声器音量为 40%，通话中的音量键调节的是 BlackHole。退出或崩溃后下次启动时会恢复设置。默认不打印逐字稿，桌面通知含留言，可用 `--no-notify` 关闭。
 
 默认引擎为 `local`。可选的 `--engine openai-live` 支持边听边说，默认音色为 `bailin`，时限 240 秒。请先按当地规定告知来电人并取得必要的同意。回环设备中的音频将传给 OpenAI，费用约每分钟 0.05 美元。即使设置了 `store:false`，滥用监测数据仍可能保留最多 30 天。语音道别不会自动断开，请手动挂断或按 Ctrl+C。
 

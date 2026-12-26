@@ -3301,9 +3301,10 @@ def calls_cmd(
               help="openai-live sends caller audio to OpenAI and incurs charges.")
 @click.option("--live-voice", default="bailin", show_default=True, help="GPT-Live output voice")
 @click.option("--capture-device", default="BlackHole 2ch", show_default=True, help="Loopback input device carrying the call audio")
-@click.option("--route", type=click.Choice(["speaker", "loopback"]), default="speaker", show_default=True,
+@click.option("--route", type=click.Choice(["speaker", "silent", "loopback"]), default="speaker", show_default=True,
               help="Use speakers and the physical mic. WeChat rejects the two-loopback route.")
-@click.option("--playback-device", default=None, help="TTS output (built-in speakers, or second loopback with --route loopback)")
+@click.option("--mic-device", default="ChatVault Mic", show_default=True, help="Input-only microphone for --route silent")
+@click.option("--playback-device", default=None, help="Reply output (silent route defaults to ChatVault Mic Feed)")
 @click.option("--speaker-volume", type=click.FloatRange(0, 1, min_open=True), default=0.4, show_default=True,
               help="Speaker volume during screening (0 < volume <= 1)")
 @click.option("--capture-gain-db", type=click.FloatRange(0, 60), default=32.0, show_default=True,
@@ -3332,7 +3333,7 @@ def calls_cmd(
 @click.option("--vad-rms", type=float, default=350.0, show_default=True, help="Speech energy threshold (RMS)")
 @click.option("--wait/--no-wait", "wait_for_audio", default=False, show_default=True, help="Wait for the WeChat mic before routing (older systems wait for audio)")
 @click.option("--wait-timeout", type=float, default=120.0, show_default=True, help="Maximum seconds to wait for call audio")
-@click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for --route loopback) and restore on exit")
+@click.option("--switch-defaults/--no-switch-defaults", default=True, show_default=True, help="Switch default output (also input for silent and loopback) and restore on exit")
 @click.option("--notify/--no-notify", default=True, show_default=True, help="Send a local desktop notification with the captured message")
 @click.option("--log-transcript/--no-log-transcript", default=False, show_default=True, help="Include caller/assistant text in stderr logs")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON")
@@ -3344,6 +3345,7 @@ def call_assistant_cmd(
     capture_device: str,
     playback_device: Optional[str],
     route: str,
+    mic_device: str,
     speaker_volume: float,
     capture_gain_db: float,
     list_devices: bool,
@@ -3366,7 +3368,7 @@ def call_assistant_cmd(
     log_transcript: bool,
     as_json: bool,
 ) -> None:
-    """Answer manually. Pause other audio. The assistant is audible in the room."""
+    """Answer manually. Pause other audio. Speaker mode is audible in the room."""
     import dataclasses
 
     from chatvault_mcp.db.multimodal_index import CommandTranscriber, WhisperCliTranscriber
@@ -3481,7 +3483,12 @@ def call_assistant_cmd(
         captures = list_capture_devices()
         playbacks = list_playback_devices()
         capture_dev = resolve_device(capture_device, captures, kind="capture")
-        if playback_device:
+        if route == "silent":
+            try:
+                playback_dev = resolve_device(playback_device or "ChatVault Mic Feed", playbacks, kind="feed")
+            except AudioDeviceError as exc:
+                raise AudioDeviceError(f"{exc}. Install the silent driver or use --route speaker.") from exc
+        elif playback_device:
             playback_dev = resolve_device(playback_device, playbacks, kind="playback")
         elif route == "speaker":
             playback_dev = choose_speakers(playbacks)
@@ -3492,6 +3499,7 @@ def call_assistant_cmd(
             playback_device=playback_dev,
             tts_voice=tts_voice,
             route=route,
+            mic_device=mic_device,
             speaker_volume=speaker_volume,
             capture_gain_db=capture_gain_db,
             switch_defaults=switch_defaults,

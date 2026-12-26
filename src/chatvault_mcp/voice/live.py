@@ -128,6 +128,7 @@ class LiveBackend:
         self.duration = 0.0
         self.started_at = None
         self._socket = None
+        self._warm = None
         self._receiver = None
         self._queue = bytearray()
         self._turns = {}  # role -> (transcript item, end_ms)
@@ -154,11 +155,12 @@ class LiveBackend:
                 raise LiveError("Missing OPENAI_API_KEY or macOS Keychain item chatvault-call-assistant/openai")
             if wait_timeout is not None:
                 self.log("[audio] Waiting for the WeChat microphone or call audio...")
-            self.session.start(wait_timeout=wait_timeout, rms_threshold=vad_rms,
-                               frame_bytes=RATE * 60 // 1000 * 2, defer_capture=True)
-            outcome.answered = True
-            self.log("[openai-live] Caller audio goes to OpenAI and is billed by session duration.")
-            outcome.reason = asyncio.run(self._run(connect, key, disclosure, max_seconds))
+            if self.session.route != "silent":
+                self.session.start(wait_timeout=wait_timeout, rms_threshold=vad_rms,
+                                   frame_bytes=RATE * 60 // 1000 * 2, defer_capture=True)
+            outcome.reason = asyncio.run(self._run(
+                connect, key, disclosure, max_seconds, wait_timeout, vad_rms, outcome,
+            ))
             if outcome.reason == "interrupted":
                 outcome.action = "interrupted"
         except CallerEnded:
@@ -194,7 +196,15 @@ class LiveBackend:
         finally:
             self._ready = False
 
-    async def _run(self, connect, key, disclosure, limit):
+    async def _discard_warm(self):
+        if self._warm:
+            task, self._warm = self._warm, None
+            task.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                ws = await task
+                await ws.close()
+
+    async def _run(self, connect, key, disclosure, limit, wait_timeout, vad_rms, outcome):
         loop = asyncio.get_running_loop()
         interrupted = asyncio.Event()
         previous = {}
@@ -205,6 +215,25 @@ class LiveBackend:
                     previous[sig] = signal.signal(
                         sig, lambda *_: loop.call_soon_threadsafe(interrupted.set)
                     )
+            warned = False
+            steps = self.session.start_steps(
+                wait_timeout=wait_timeout, rms_threshold=vad_rms,
+                frame_bytes=RATE * 60 // 1000 * 2, defer_capture=True,
+            ) if self.session.route == "silent" else ()
+            for ringing in steps:
+                if ringing and self._warm is None:
+                    if not warned:
+                        self.log("[openai-live] Caller audio goes to OpenAI and is billed after answer.")
+                        warned = True
+                    self._warm = asyncio.create_task(self._connect(connect, key, attempts=1))
+                elif not ringing:
+                    await self._discard_warm()
+                await asyncio.sleep(0.15)
+                if interrupted.is_set():
+                    return "interrupted"
+            outcome.answered = True
+            if not warned:
+                self.log("[openai-live] Caller audio goes to OpenAI and is billed by session duration.")
             tasks = [asyncio.create_task(coro) for coro in (
                 self._watch(), self._exchange(connect, key, disclosure), interrupted.wait(),
             )]
@@ -224,29 +253,42 @@ class LiveBackend:
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if self.started_at is not None:
                     self.duration = round(time.monotonic() - self.started_at, 3)
+                await self._discard_warm()
                 await self._finish()
             finally:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
 
-    async def _exchange(self, connect, key, disclosure):
+    async def _connect(self, connect, key, attempts=5):
         from websockets.exceptions import WebSocketException
 
         # Do not expose headers, transcript frames or close reasons through debug logging.
         logger = logging.Logger("chatvault.live.transport")
         logger.disabled = True
-        for attempt in range(5):
+        for attempt in range(attempts):
             try:
-                self._socket = await asyncio.wait_for(connect(
+                return await asyncio.wait_for(connect(
                     _ENDPOINT, additional_headers={"Authorization": "Bearer " + key},
                     open_timeout=4, close_timeout=1, logger=logger,
                 ), 4)
-                break
             except (OSError, asyncio.TimeoutError, WebSocketException):
-                if attempt == 4:
+                if attempt + 1 == attempts:
                     raise LiveError("Cannot reach OpenAI after 5 connection attempts") from None
-        ws = self._socket
-        await ws.send(json.dumps(_start_event(self.voice, disclosure)))
+
+    async def _exchange(self, connect, key, disclosure):
+        start = json.dumps(_start_event(self.voice, disclosure))
+        if self._warm:
+            with contextlib.suppress(LiveError):
+                self._socket = await self._warm
+                self._warm = None
+                try:
+                    await self._socket.send(start)
+                except Exception:
+                    await self._socket.close()
+                    self._socket = None
+        if self._socket is None:
+            self._socket = await self._connect(connect, key)
+            await self._socket.send(start)
         self._started = asyncio.Event()
         self._failed = asyncio.Event()
         self._receiver = asyncio.create_task(self._receive(key))

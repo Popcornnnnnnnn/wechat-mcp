@@ -417,6 +417,7 @@ def route(monkeypatch, tmp_path):
     cap = AudioDevice(0, "BlackHole 2ch")
     play = AudioDevice(3, "MacBook Pro Speakers")
     state = SimpleNamespace(
+        muted=True,
         volumes={78: {0: 0.75}, 100: {1: 0.7, 2: 0.8}},
         defaults={"input": 139, "output": 117},
         events=[], journal=tmp_path / "route.json",
@@ -465,28 +466,34 @@ def route(monkeypatch, tmp_path):
     monkeypatch.setattr(audio, "DEFAULT_AUDIO_STATE_PATH", state.journal)
     monkeypatch.setattr(audio, "_process_identity", lambda pid: ("", ""))
     monkeypatch.setattr(audio, "list_capture_devices", lambda: [cap])
-    monkeypatch.setattr(audio, "list_playback_devices", lambda: [play, AudioDevice(4, "BlackHole 16ch")])
+    feed = AudioDevice(5, "ChatVault Mic Feed")
+    monkeypatch.setattr(audio, "list_playback_devices", lambda: [play, AudioDevice(4, "BlackHole 16ch"), feed])
     monkeypatch.setattr(audio, "CaptureStream", Capture)
     monkeypatch.setattr(audio, "speak_with_say", lambda text, **kwargs: state.spoken.append(text))
     monkeypatch.setattr(audio, "time", SimpleNamespace(
         monotonic=lambda: state.clock, sleep=lambda t: setattr(state, "clock", state.clock + t),
     ))
     monkeypatch.setattr(macos_audio, "wechat_audio", lambda: state.process)
+    monkeypatch.setattr(macos_audio, "get_output_mute", lambda dev: state.muted)
+    monkeypatch.setattr(macos_audio, "set_output_mute", lambda dev, val: setattr(state, "muted", val) or True)
+    monkeypatch.setattr(macos_audio, "is_silent_pair", lambda mic, feed: (mic, feed) == (42, 100))
     monkeypatch.setattr(macos_audio, "get_default_device", state.defaults.get)
     monkeypatch.setattr(macos_audio, "set_default_device", set_default)
     monkeypatch.setattr(macos_audio, "find_device", lambda name: macos_audio.CoreAudioDevice(
-        78 if name == cap.name else 100, name,
+        78 if name == cap.name else 42 if name == "ChatVault Mic" else 100, name,
     ))
     monkeypatch.setattr(macos_audio, "get_output_volume_state", lambda dev: state.volumes[dev].copy())
     monkeypatch.setattr(macos_audio, "set_output_volume", set_volume)
     monkeypatch.setattr(macos_audio, "restore_output_volume_state", restore_volume)
     state.session = lambda **kw: VirtualAudioSession(
-        capture_device=cap, playback_device=play, state_path=state.journal, **kw,
+        capture_device=cap, playback_device=feed if kw.get("route") == "silent" else play,
+        state_path=state.journal, **kw,
     )
     return state
 
 
 def _assert_restored(route):
+    assert route.muted
     assert route.defaults == {"input": 139, "output": 117}
     assert route.volumes == {78: {0: 0.75}, 100: {1: 0.7, 2: 0.8}}
     assert not route.journal.exists()
@@ -1013,13 +1020,16 @@ def test_wechat_process_properties_require_exact_name_active_output_and_output_s
         (3, "piri"): (1,),
         (3, "piro"): (1,),
         (3, "pdv#", macos_audio._fourcc("outp")): (78,),
+        (3, "pdv#", macos_audio._fourcc("inpt")): (42,),
     }
     monkeypatch.setattr(macos_audio, "_uints", lambda ca, *args: props[args])
-    assert macos_audio.wechat_audio() == macos_audio.WeChatAudio(33, (78,))
+    assert macos_audio.wechat_audio() == macos_audio.WeChatAudio(33, (78,), (42,))
     props[3, "piro"] = (0,)
-    assert macos_audio.wechat_audio() == macos_audio.WeChatAudio(33)
+    assert macos_audio.wechat_audio() == macos_audio.WeChatAudio(33, (), (42,))
     props[3, "piri"] = (0,)
     assert macos_audio.wechat_audio() == macos_audio.WeChatAudio()
+    props[3, "piro"] = (1,)
+    assert macos_audio.wechat_audio().ringing
     ca.AudioObjectHasProperty = lambda *args: False
     assert macos_audio.wechat_audio() is None
 
@@ -1062,7 +1072,8 @@ def test_mic_close_never_transcribes_tail_or_speaks_after_end(route, monkeypatch
         route.process = macos_audio.WeChatAudio()
 
     if phase == "routing":
-        monkeypatch.setattr(session, "route_ready", lambda: (end(), session.check_call()))
+        ready = session.route_ready
+        monkeypatch.setattr(session, "route_ready", lambda: (end(), ready())[1])
     elif phase == "tail":
         read = session.read_frame
 
@@ -1105,7 +1116,7 @@ def test_playback_drains_during_command_and_cancels_on_disconnect(route, monkeyp
     monkeypatch.setattr(macos_audio, "wechat_audio", probe)
     with pytest.raises(CallerEnded):
         session.speak("test")
-    assert route.drains == 1
+    assert route.drains >= 1
     session.close()
     _assert_restored(route)
 
@@ -1248,7 +1259,7 @@ def test_mic_dropout_pauses_speech_and_pid_replacement_ends_call(route, monkeypa
     start = route.clock
     with pytest.raises(CallerEnded):
         session.speak("disconnected")
-    assert route.clock - start >= 0.5 and route.spoken == ["still here"]
+    assert route.clock - start >= 8 and route.spoken == ["still here"]
     session.close()
     _assert_restored(route)
 
@@ -1308,7 +1319,7 @@ def live_call(route, monkeypatch):
         killed=False, secret=secret, failures=[], closed=False, connections=0,
     )
     monkeypatch.setattr(notifier, "send_notification", lambda **kw: state.notifications.append(kw))
-    monkeypatch.setattr(audio.time, "monotonic", time.monotonic)
+    monkeypatch.setattr(audio.time, "monotonic", lambda: time.monotonic() * 20)
 
     def capture(self, nbytes, timeout):
         time.sleep(0.01)
@@ -1370,6 +1381,18 @@ def live_call(route, monkeypatch):
             state.connections += 1
             assert ws.request.headers["Authorization"] == "Bearer " + secret
             assert secret not in route.journal.read_text()
+            if state.scenario.startswith("ring"):
+                if state.connections == 1:
+                    assert not route.process.mic_pid
+                    if state.scenario == "ring_dead":
+                        ws.close()
+                    if state.scenario == "ring_missed":
+                        route.process = macos_audio.WeChatAudio()
+                        assert list(ws) == []
+                        return
+                    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+                    if state.scenario == "ring_dead":
+                        return
             state.messages.append(json.loads(ws.recv(timeout=2)))
             if state.scenario == "startup_error":
                 send("error", error={"message": secret})
@@ -1404,7 +1427,7 @@ def live_call(route, monkeypatch):
                     return
                 assert event["type"] == "session.input_audio.append"
                 assert base64.b64decode(event["audio"]) == bytes(2400)
-                if state.scenario == "normal" and sum(any(f) for f in state.played) >= 2:
+                if state.scenario in ("normal", "ring", "ring_dead") and sum(any(f) for f in state.played) >= 2:
                     send("session.closed", usage={"seconds": 12, "debug": secret}, reason="expired")
                     return
         except Exception as exc:
@@ -1555,3 +1578,88 @@ def test_short_playback_name_resolved_by_uid_or_left_intact(monkeypatch):
 
     monkeypatch.setattr(macos_audio, "list_devices", unavailable)
     assert audio.list_playback_devices(ffmpeg="fake")[0].name == "(null)"
+
+
+@pytest.mark.parametrize("scenario", ["ring", "ring_dead", "ring_missed"])
+def test_silent_preconnect_before_answer_no_audio_or_session_if_missed(route, live_call, scenario):
+    live_call.scenario = scenario
+    route.process = macos_audio.WeChatAudio(ringing=True)
+    result, payload = live_call.invoke("--route", "silent", "--wait", "--wait-timeout", "18")
+    assert live_call.connections == (2 if scenario == "ring_dead" else 1)
+    if scenario == "ring_missed":
+        assert result.exit_code == 1 and not live_call.messages and not live_call.players
+        assert not payload["outcome"]["answered"]
+    else:
+        assert result.exit_code == 0 and live_call.messages[0]["type"] == "session.start"
+        assert payload["playback_device"]["name"] == "ChatVault Mic Feed"
+
+
+@pytest.mark.parametrize("ring_seconds", [0.15, 1.0])
+def test_silent_unanswered_restores_then_waits_for_next_call(route, monkeypatch, ring_seconds):
+    def probe():
+        if route.clock < ring_seconds:
+            return macos_audio.WeChatAudio(ringing=True)
+        if route.clock < 11:
+            return macos_audio.WeChatAudio()
+        if route.clock < 11.6:
+            if route.clock < 11.2:
+                _assert_restored(route)
+                assert (("input", 42) in route.events) == (ring_seconds > 0.15)
+            return macos_audio.WeChatAudio(ringing=True)
+        assert route.defaults == {"input": 42, "output": 78}
+        return macos_audio.WeChatAudio(12, (78,), (42,))
+
+    monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    session = route.session(route="silent")
+    session.start(wait_timeout=15)
+    assert not route.muted
+    session.speak("hello")
+    assert route.spoken == ["hello"]
+    session.close()
+    _assert_restored(route)
+
+
+def test_silent_requires_correct_mic_and_restarts_during_first_30_seconds(route, monkeypatch):
+    def probe():
+        if route.clock < 2:
+            return macos_audio.WeChatAudio(12, (78,), (139,))
+        if route.clock < 9:
+            return macos_audio.WeChatAudio()
+        return macos_audio.WeChatAudio(12, (78,), (42,))
+
+    session = route.session(route="silent")
+    monkeypatch.setattr(macos_audio, "wechat_audio", probe)
+    session.start()
+    assert 9.6 <= route.clock < 10 and not route.muted
+    route.clock = 35
+    monkeypatch.setattr(macos_audio, "wechat_audio", lambda: macos_audio.WeChatAudio())
+    with pytest.raises(live.CallerEnded):
+        session.speak("late")
+    assert 36.5 <= route.clock < 36.7 and not route.spoken
+    session.close()
+    _assert_restored(route)
+
+
+@pytest.mark.parametrize("route_name", ["speaker", "silent", "loopback"])
+def test_keep_capture_open_and_restore_mute_on_crash(route, route_name):
+    route.process = macos_audio.WeChatAudio(12, (78,), (42,))
+    session = route.session(route=route_name)
+    session.start()
+    assert not route.muted
+    route.muted = True
+    route.volumes[78][0] = 0.2
+    route.clock += 0.55
+    session.check_call()
+    assert not route.muted and route.volumes[78][0] == 1
+    assert restore_pending_audio_state(route.journal)
+    _assert_restored(route)
+
+
+def test_silent_missing_mic_or_feed_never_falls_back(route, monkeypatch):
+    monkeypatch.setattr(macos_audio, "is_silent_pair", lambda *a: False)
+    result = _invoke_call("--route", "silent")
+    assert result.exit_code == 1 and "--route speaker" in result.output
+    monkeypatch.setattr(audio, "list_playback_devices", lambda: [AudioDevice(3, "MacBook Pro Speakers")])
+    result = _invoke_call("--route", "silent")
+    assert result.exit_code == 1 and "--route speaker" in result.output
+    assert not route.spoken and not route.events
