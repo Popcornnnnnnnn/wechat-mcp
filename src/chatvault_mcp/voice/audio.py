@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import math
 import os
@@ -26,14 +26,16 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 import wave
 
 from chatvault_mcp.voice import macos_audio
+from chatvault_mcp.voice.screening import CallerEnded
 
 CAPTURE_SAMPLE_RATE = 16000
 PLAYBACK_SAMPLE_RATE = 48000
@@ -61,6 +63,7 @@ class AudioPlaybackError(RuntimeError):
 class AudioDevice:
     index: int
     name: str
+    uid: str = field(default="", compare=False)
 
 
 def ffmpeg_executable() -> str:
@@ -83,8 +86,9 @@ def parse_capture_devices(text: str) -> List[AudioDevice]:
         if not m:
             continue
         raw = m.group(2).strip()
-        name = re.split(r"\s+\[(?:uid|serial):", raw, maxsplit=1)[0].strip()
-        devices.append(AudioDevice(index=int(m.group(1)), name=name))
+        parts = re.split(r"\s+\[(?:uid|serial):", raw, maxsplit=1)
+        uid = parts[1].split("]", 1)[0].strip() if len(parts) > 1 else ""
+        devices.append(AudioDevice(index=int(m.group(1)), name=parts[0].strip(), uid=uid))
     return devices
 
 
@@ -101,8 +105,8 @@ def parse_playback_devices(text: str) -> List[AudioDevice]:
         if not m:
             continue
         raw = m.group(2).strip()
-        name = raw.rsplit(", ", 1)[0].strip() if ", " in raw else raw
-        devices.append(AudioDevice(index=int(m.group(1)), name=name))
+        name, _, uid = raw.rpartition(", ") if ", " in raw else (raw, "", "")
+        devices.append(AudioDevice(index=int(m.group(1)), name=name.strip(), uid=uid.strip()))
     return devices
 
 
@@ -141,7 +145,18 @@ def list_playback_devices(ffmpeg: Optional[str] = None) -> List[AudioDevice]:
         check=False,
         timeout=15,
     )
-    return parse_playback_devices(proc.stderr or "")
+    devices = parse_playback_devices(proc.stderr or "")
+    if not any(dev.name == "(null)" and dev.uid for dev in devices):
+        return devices
+    # AudioToolbox can omit short names while still printing the correct UID.
+    try:
+        names = {d.uid: d.name for d in macos_audio.list_devices() if d.uid and d.name}
+    except (OSError, RuntimeError, AttributeError):
+        return devices
+    return [
+        AudioDevice(d.index, names[d.uid], d.uid) if d.name == "(null)" and d.uid in names else d
+        for d in devices
+    ]
 
 
 def resolve_device(spec: str, devices: List[AudioDevice], *, kind: str) -> AudioDevice:
@@ -167,8 +182,27 @@ def resolve_device(spec: str, devices: List[AudioDevice], *, kind: str) -> Audio
     raise AudioDeviceError(f"{kind.title()} device {raw!r} not found; available: {available}")
 
 
+def _verify_device(expected: AudioDevice, devices: List[AudioDevice], kind: str) -> None:
+    # ffmpeg enumerates devices afresh on every launch. Indices can be reused.
+    matches = [d for d in devices if d.name == expected.name and d.uid == expected.uid]
+    if matches != [expected]:
+        raise AudioDeviceError(f"{kind} device changed or ambiguous. Check --list-devices and restart.")
+
+
 def _device_names(devices: List[AudioDevice]) -> str:
     return ", ".join(f"[{d.index}] {d.name}" for d in devices) or "(none)"
+
+
+def choose_speakers(devices: List[AudioDevice]) -> AudioDevice:
+    """Prefer the built-in UID, independent of the display language."""
+    for dev in devices:
+        if dev.uid == "BuiltInSpeakerDevice":
+            return dev
+    for dev in devices:
+        if re.search(r"^(?:i?Mac.*|Built[- ]in) Speakers?$", dev.name, re.I):
+            return dev
+    raise AudioDeviceError("Built-in speakers not found. Select speakers with --playback-device. "
+                           "Available: " + _device_names(devices))
 
 
 def choose_playback_device(capture: AudioDevice, devices: List[AudioDevice]) -> AudioDevice:
@@ -293,7 +327,7 @@ class EnergyVad:
         *,
         sample_rate: int = CAPTURE_SAMPLE_RATE,
         frame_ms: int = DEFAULT_FRAME_MS,
-        rms_threshold: float = 250.0,
+        rms_threshold: float = 350.0,
         min_speech_ms: int = 180,
         silence_ms: int = 900,
         max_utterance_ms: int = 15000,
@@ -388,9 +422,10 @@ class CaptureStream:
         *,
         ffmpeg: Optional[str] = None,
         sample_rate: int = CAPTURE_SAMPLE_RATE,
-        frame_bytes: Optional[int] = None,
+        gain_db: float = 32.0,
     ) -> None:
         self.device = device
+        self.gain_db = gain_db
         self.ffmpeg = ffmpeg or ffmpeg_executable()
         self.sample_rate = sample_rate
         self._proc: Optional[subprocess.Popen] = None
@@ -407,6 +442,8 @@ class CaptureStream:
             "-i",
             f":{self.device.index}",
             "-vn",
+            "-af",
+            f"volume={self.gain_db:g}dB,alimiter=limit=0.8:level=false",
             "-ac",
             "1",
             "-ar",
@@ -419,7 +456,8 @@ class CaptureStream:
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"},
             bufsize=0,
         )
         return self
@@ -437,7 +475,7 @@ class CaptureStream:
                 break
             chunk = os.read(fd, max(4096, nbytes - len(self._buffer)))
             if not chunk:
-                break
+                raise AudioCaptureError("ffmpeg stopped. Check capture device and microphone permissions.")
             self._buffer.extend(chunk)
         if len(self._buffer) < nbytes:
             data = bytes(self._buffer)
@@ -457,7 +495,7 @@ class CaptureStream:
                 break
             chunk = os.read(fd, 65536)
             if not chunk:
-                break
+                raise AudioCaptureError("ffmpeg stopped. Check capture device and microphone permissions.")
             discarded.extend(chunk)
         self._buffer.clear()
         return bytes(discarded)
@@ -499,6 +537,7 @@ def speak_with_say(
     voice: str = "",
     ffmpeg: Optional[str] = None,
     say_bin: Optional[str] = None,
+    runner: Callable = subprocess.run,
 ) -> None:
     """Render text with the macOS `say` voice, then play it into the chosen output device."""
     content = str(text or "").strip()
@@ -514,7 +553,7 @@ def speak_with_say(
             cmd += ["-v", voice]
         cmd += ["-o", str(aiff), "-f", "-"]
         try:
-            proc = subprocess.run(
+            proc = runner(
                 cmd,
                 input=content,
                 capture_output=True,
@@ -549,7 +588,7 @@ def speak_with_say(
             "-",
         ]
         try:
-            proc = subprocess.run(
+            proc = runner(
                 play_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
@@ -564,7 +603,7 @@ def speak_with_say(
             raise AudioPlaybackError(f"audio playback failed ({proc.returncode}): {detail}")
 
 
-def _write_private_json(path: Path, payload: Dict[str, object]) -> None:
+def _write_private_json(path: Path, payload: Dict[str, object], *, create: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
@@ -578,7 +617,12 @@ def _write_private_json(path: Path, payload: Dict[str, object]) -> None:
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        if create:
+            # Two instances can finish waiting for the same call simultaneously.
+            os.link(tmp, path)
+            tmp.unlink()
+        else:
+            os.replace(tmp, path)
     except Exception:
         try:
             os.unlink(tmp)
@@ -641,59 +685,55 @@ def _kill_stale_capture(data: Dict[str, object]) -> None:
         pass
 
 
-def _volume_state_for_restore(
-    playback_id: int,
-    previous: Dict[int, float],
-    applied: Dict[int, float],
-) -> Dict[int, float]:
-    target = {int(k): float(v) for k, v in previous.items()}
-    if not applied:
-        return target
-    try:
-        current = macos_audio.get_output_volume_state(playback_id)
-    except Exception:
-        current = {}
-    if not isinstance(current, dict):
-        return target
-    for key, applied_value in applied.items():
-        cur = current.get(int(key))
-        if cur is not None and abs(float(cur) - float(applied_value)) > 0.01:
-            target[int(key)] = float(cur)
-    return target
-
-
 def _restore_state_payload(data: Dict[str, object]) -> bool:
-    _kill_stale_capture(data)
+    """Recover v1 journals, including those written before capture volume was saved."""
     ok = True
+    owns_output = False
     if data.get("defaults_switched"):
-        prev_in = data.get("default_input")
-        prev_out = data.get("default_output")
-        current_in = macos_audio.get_default_device("input")
-        current_out = macos_audio.get_default_device("output")
-        applied_in = data.get("default_input_applied")
-        applied_out = data.get("default_output_applied")
-        target_in = prev_in
-        if prev_in and applied_in and current_in not in (None, int(applied_in)):
-            target_in = current_in
-        target_out = prev_out
-        if prev_out and applied_out and current_out not in (None, int(applied_out)):
-            target_out = current_out
-        if target_in:
-            ok = macos_audio.set_default_device("input", int(target_in)) and ok
-        if target_out:
-            ok = macos_audio.set_default_device("output", int(target_out)) and ok
-    playback_id = data.get("playback_device_id")
-    raw_volume = data.get("playback_volume")
-    raw_applied = data.get("playback_volume_applied")
-    if playback_id and isinstance(raw_volume, dict) and raw_volume:
-        volume_state = {int(k): float(v) for k, v in raw_volume.items()}
-        applied_state = (
-            {int(k): float(v) for k, v in raw_applied.items()}
-            if isinstance(raw_applied, dict)
-            else {}
-        )
-        target = _volume_state_for_restore(int(playback_id), volume_state, applied_state)
-        ok = macos_audio.restore_output_volume_state(int(playback_id), target) and ok
+        for kind in ("input", "output"):
+            key = f"default_{kind}"
+            previous, applied = data.get(key), data.get(key + "_applied")
+            if not previous:
+                continue
+            current = macos_audio.get_default_device(kind)
+            if current is None:
+                ok = False
+                continue
+            if applied and current != applied:
+                continue  # A user-selected device takes precedence.
+            if kind == "output":
+                owns_output = True
+            if not macos_audio.set_default_device(kind, int(previous)):
+                ok = False
+    for role in ("capture", "playback"):
+        device_id = data.get(role + "_device_id")
+        previous = data.get(role + "_volume")
+        if not device_id or not isinstance(previous, dict) or not previous:
+            continue
+        target = {int(k): float(v) for k, v in previous.items()}
+        applied = data.get(role + "_volume_applied")
+        # Volume keys adjust the *temporary* default output during a call.
+        # Once the user switches away, respect independent device edits.
+        if isinstance(applied, dict) and applied and not (role == "capture" and owns_output):
+            current = macos_audio.get_output_volume_state(int(device_id))
+            for element, value in applied.items():
+                key = int(element)
+                if key not in current:
+                    ok = False
+                    target.pop(key, None)
+                elif abs(current[key] - value) > 0.001:
+                    target.pop(key, None)
+        if target and not macos_audio.restore_output_volume_state(int(device_id), target):
+            if role == "capture" and owns_output:
+                # Retain the last volume-key level for a retry after restoring
+                # the default output, when we no longer own that default.
+                current = macos_audio.get_output_volume_state(int(device_id))
+                if current:
+                    data["capture_volume_applied"] = {str(k): v for k, v in current.items()}
+            ok = False
+    mute = data.get("capture_mute")
+    if isinstance(mute, bool):
+        ok = macos_audio.set_output_mute(int(data["capture_device_id"]), mute) and ok
     return ok
 
 
@@ -710,6 +750,33 @@ def _state_owner_is_alive(data: Dict[str, object]) -> bool:
     return bool(command and lstart and lstart == expected_lstart)
 
 
+def _silent_idle(*, changed_at: float, quiet_since: Optional[float] = None, wait_for_end: bool = False) -> bool:
+    """Restore only after continuous silence on both sides, including after a crash."""
+    announced = False
+    while True:
+        try:
+            state = macos_audio.wechat_audio()
+        except (OSError, RuntimeError):
+            return False
+        if state is None:
+            return False
+        now = time.monotonic()
+        if state.mic_pid or state.ringing or state.outputs:
+            if not wait_for_end:
+                return False
+            quiet_since = None
+            if not announced:
+                print("[audio] AI stopped. End the call to restore the Mac microphone and speakers.",
+                      file=sys.stderr)
+                announced = True
+        else:
+            if quiet_since is None:
+                quiet_since = now
+            if now - quiet_since >= (8 if quiet_since - changed_at < 30 else 1.5):
+                return True
+        time.sleep(0.2)
+
+
 def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
     """Restore routes saved by a previous run that was killed before cleanup."""
     path = Path(state_path) if state_path else DEFAULT_AUDIO_STATE_PATH
@@ -718,32 +785,37 @@ def restore_pending_audio_state(state_path: Optional[Path] = None) -> bool:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        try:
-            path.unlink()
-        except OSError:
-            pass
         return False
     if not isinstance(data, dict) or data.get("schema") != _AUDIO_STATE_SCHEMA:
-        try:
-            path.unlink()
-        except OSError:
-            pass
         return False
     if sys.platform != "darwin":
         return False
     if _state_owner_is_alive(data):
         return False
+    _kill_stale_capture(data)
+    if data.get("mic_device_id") and data.get("defaults_switched"):
+        if not _silent_idle(changed_at=time.monotonic()):
+            raise AudioDeviceError("End the call and stop client audio before recovering the silent route.")
     ok = _restore_state_payload(data)
     if ok:
         try:
             path.unlink()
         except OSError:
             pass
+    else:
+        _write_private_json(path, data)
     return ok
 
 
+def recover_audio_route(path: Path) -> None:
+    if path.is_file() and not restore_pending_audio_state(path) and path.exists():
+        raise AudioDeviceError(
+            "Another call-assistant owns the audio route or recovery failed. Saved state preserved."
+        )
+
+
 class VirtualAudioSession:
-    """Two-loopback session: capture call audio on one device, inject TTS on another."""
+    """Route caller audio through one loopback and TTS to speakers or a second loopback."""
 
     def __init__(
         self,
@@ -752,144 +824,352 @@ class VirtualAudioSession:
         playback_device: AudioDevice,
         ffmpeg: Optional[str] = None,
         tts_voice: str = "",
-        switch_defaults: bool = False,
+        route: str = "silent",
+        mic_device: str = "ChatVault Mic",
+        speaker_volume: float = 0.4,
+        capture_gain_db: float = 32.0,
+        sample_rate: int = CAPTURE_SAMPLE_RATE,
+        switch_defaults: bool = True,
         capture_factory=None,
         speaker=None,
         use_coreaudio: Optional[bool] = None,
         state_path: Optional[Path] = None,
     ) -> None:
+        if route not in ("speaker", "loopback", "silent"):
+            raise AudioDeviceError("Unknown audio route")
+        if not 0 < speaker_volume <= 1 or not 0 <= capture_gain_db <= 60:
+            raise AudioDeviceError("Expected speaker volume in (0, 1] and capture gain in [0, 60] dB")
+        if capture_device.name == playback_device.name:
+            raise AudioDeviceError("Capture and playback must use distinct devices")
         self.capture_device = capture_device
         self.playback_device = playback_device
-        self.ffmpeg = ffmpeg or ""
-        self.tts_voice = tts_voice
-        self.switch_defaults = bool(switch_defaults)
+        self.route = route
+        self.mic_device = mic_device
+        self._changed_at = float("-inf")
+        self._next_check = 0.0
+        self.speaker_volume = speaker_volume
+        self.switch_defaults = switch_defaults
         self.state_path = Path(state_path) if state_path is not None else None
         self._capture_factory = capture_factory or (
-            lambda dev: CaptureStream(dev, ffmpeg=self.ffmpeg or None)
+            lambda dev: CaptureStream(dev, ffmpeg=ffmpeg, gain_db=capture_gain_db, sample_rate=sample_rate)
         )
         self._speaker = speaker or (
             lambda text: speak_with_say(
-                text,
-                playback_device=self.playback_device,
-                voice=self.tts_voice,
-                ffmpeg=self.ffmpeg or None,
+                text, playback_device=playback_device, voice=tts_voice, ffmpeg=ffmpeg,
+                runner=self.run_command,
             )
         )
-        self._use_coreaudio = sys.platform == "darwin" if use_coreaudio is None else bool(use_coreaudio)
+        self._use_coreaudio = sys.platform == "darwin" if use_coreaudio is None else use_coreaudio
         self._capture: Optional[CaptureStream] = None
-        self._playback_id: Optional[int] = None
-        self._capture_id: Optional[int] = None
-        self._volume_state: Dict[int, float] = {}
-        self._volume_applied: Dict[int, float] = {}
-        self._prev_default_input: Optional[int] = None
-        self._prev_default_output: Optional[int] = None
-        self._defaults_switched = False
-        self._applied_default_input: Optional[int] = None
-        self._applied_default_output: Optional[int] = None
-        self._active = False
-        self._started = False
+        self._mic_pid = 0
+        self._live = False
+        self._mic_off_since: Optional[float] = None
         self._journal_payload: Optional[Dict[str, object]] = None
         self.warnings: List[str] = []
 
-    def _save_state(self, payload: Dict[str, object]) -> None:
-        if self.state_path is None:
-            return
-        try:
-            _write_private_json(self.state_path, payload)
-        except OSError as exc:
-            self.warnings.append(f"could not save audio route state: {exc}")
-
-    def _clear_state(self) -> None:
+    def _save_state(self, data: Dict[str, object]) -> None:
         if self.state_path is not None:
             try:
-                self.state_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                pass
+                _write_private_json(self.state_path, data, create=self._journal_payload is None)
+            except FileExistsError as exc:
+                raise AudioDeviceError("Another call-assistant already owns the audio route") from exc
+            except OSError as exc:
+                raise AudioDeviceError(f"Cannot save audio recovery state: {exc}") from exc
+        self._journal_payload = data
 
-    def start(self) -> None:
-        if self._started:
+    def _silent_devices(self):
+        mic = macos_audio.find_device(self.mic_device)
+        feed = macos_audio.find_device(self.playback_device.name)
+        if (not mic or mic.name.casefold() != self.mic_device.casefold() or not feed
+                or feed.name != self.playback_device.name
+                or (self.playback_device.uid and feed.uid != self.playback_device.uid)
+                or not macos_audio.is_silent_pair(mic.device_id, feed.device_id)):
+            raise AudioDeviceError(
+                f"Silent route needs {self.mic_device!r} and its separate output-only feed "
+                f"{self.playback_device.name!r}. Install the driver or use --route speaker."
+            )
+        return mic.device_id
+
+    def _keep_capture_open(self):
+        data = self._journal_payload
+        now = time.monotonic()
+        if not data or now < self._next_check:
             return
-        if self._use_coreaudio and self.state_path is not None:
-            if self.state_path.is_file():
-                try:
-                    pending = json.loads(self.state_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    pending = None
-                if isinstance(pending, dict) and _state_owner_is_alive(pending):
-                    raise AudioDeviceError(
-                        "Another call-assistant process still owns the saved audio route; refusing to overwrite it"
-                    )
-            try:
-                restore_pending_audio_state(self.state_path)
-            except Exception as exc:
-                self.warnings.append(f"pending audio route recovery failed: {exc}")
-        self._active = True
-        try:
-            if self._use_coreaudio:
-                play_core = macos_audio.find_device(self.playback_device.name)
-                cap_core = None
-                if self.switch_defaults:
-                    cap_core = macos_audio.find_device(self.capture_device.name)
-                    if cap_core is None or play_core is None:
-                        raise AudioDeviceError(
-                            "Cannot switch system defaults: capture or playback device missing from CoreAudio"
-                        )
-                    self._capture_id = cap_core.device_id
-                    self._prev_default_input = macos_audio.get_default_device("input")
-                    self._prev_default_output = macos_audio.get_default_device("output")
-                if play_core is not None:
-                    self._playback_id = play_core.device_id
-                    self._volume_state = macos_audio.get_output_volume_state(play_core.device_id)
+        self._next_check = now + 0.5
+        device = data["capture_device_id"]
+        if data["capture_mute"] is not None and macos_audio.get_output_mute(device):
+            if not macos_audio.set_output_mute(device, False):
+                raise AudioDeviceError("Cannot unmute the capture loopback")
+        if data["capture_volume"]:
+            levels = macos_audio.get_output_volume_state(device)
+            if any(v < 0.99 for v in levels.values()) and not macos_audio.set_output_volume(device, 1.0):
+                raise AudioDeviceError("Cannot restore capture loopback volume")
+
+    def _wait_for_mic(self, timeout: float):
+        deadline = time.monotonic() + timeout
+        ring_polls = 0
+        quiet_since = None
+        while True:
+            state = macos_audio.wechat_audio()
+            if state is None:
+                if self._live or self.route == "silent":
+                    raise AudioDeviceError("Live and silent routes require CoreAudio process monitoring.")
+                self.warnings.append("CoreAudio process monitoring unavailable. Cannot detect hang-up.")
+                return
+            if state.mic_pid and (not self._live or (state.inputs and state.outputs)):
+                self._mic_pid = state.mic_pid
+                return
+            now = time.monotonic()
+            if now >= deadline:
+                if self._live:
+                    raise AudioDeviceError("Waiting for active WeChat input and output. Answer manually or use --wait.")
+                raise AudioDeviceError("WeChat microphone is inactive. Answer the call or use --wait.")
+            if self.route == "silent" and self.switch_defaults:
+                if state.mic_pid:
+                    quiet_since = None
+                elif state.ringing or state.outputs:
+                    ring_polls += 1
+                    quiet_since = None
+                    if ring_polls >= 2 and not self._journal_payload:
+                        self._apply_route()
                 else:
-                    self.warnings.append(f"playback device {self.playback_device.name!r} not found in CoreAudio")
-                if self.state_path is not None:
-                    self._volume_applied = {key: 1.0 for key in self._volume_state}
-                    self._applied_default_input = self._playback_id if self.switch_defaults else None
-                    self._applied_default_output = self._capture_id if self.switch_defaults else None
-                    _, main_lstart = _process_identity(os.getpid())
-                    self._journal_payload = {
-                        "schema": _AUDIO_STATE_SCHEMA,
-                        "pid": os.getpid(),
-                        "pid_lstart": main_lstart,
-                        "playback_device_id": self._playback_id,
-                        "playback_volume": {str(k): v for k, v in self._volume_state.items()},
-                        "playback_volume_applied": {
-                            str(k): v for k, v in self._volume_applied.items()
-                        },
-                        "defaults_switched": bool(self.switch_defaults),
-                        "default_input": self._prev_default_input,
-                        "default_output": self._prev_default_output,
-                        "default_input_applied": self._applied_default_input,
-                        "default_output_applied": self._applied_default_output,
-                        "capture_device_id": self._capture_id,
-                    }
-                    self._save_state(self._journal_payload)
-                if play_core is not None:
-                    if not macos_audio.set_output_volume(play_core.device_id, 1.0):
-                        self.warnings.append("playback volume could not be raised")
-                if self.switch_defaults:
-                    self._defaults_switched = True
-                    if not macos_audio.set_default_device("output", self._capture_id):
-                        raise AudioDeviceError("Failed to set system default output to capture device")
-                    if not macos_audio.set_default_device("input", self._playback_id):
-                        raise AudioDeviceError("Failed to set system default input to playback device")
-            stream = self._capture_factory(self.capture_device)
-            self._capture = stream.start()
-            if self._journal_payload is not None:
-                capture_pid = getattr(self._capture, "pid", None)
-                self._journal_payload["capture_pid"] = capture_pid
-                self._journal_payload["capture_device_index"] = self.capture_device.index
-                if capture_pid:
-                    _, lstart = _process_identity(int(capture_pid))
-                    if lstart:
-                        self._journal_payload["capture_lstart"] = lstart
-                self._save_state(self._journal_payload)
-            self._started = True
+                    ring_polls = 0
+                    if quiet_since is None:
+                        quiet_since = now
+                    # Switching itself can silence ringing for several seconds.
+                    if self._journal_payload and now - quiet_since >= 9:
+                        # A second call can arrive exactly as the first one times out.
+                        if _silent_idle(changed_at=self._changed_at, quiet_since=quiet_since):
+                            self._restore_route()
+                            if self._journal_payload:
+                                raise AudioDeviceError("Cannot restore the unanswered call route")
+                        quiet_since = None
+                self._keep_capture_open()
+            yield self._journal_payload is not None
+
+    def _poll_call(self) -> Optional[macos_audio.WeChatAudio]:
+        self._keep_capture_open()
+        if not self._mic_pid:
+            return macos_audio.WeChatAudio()
+        state = macos_audio.wechat_audio()
+        if state is None:
+            raise AudioDeviceError("Lost CoreAudio process monitoring during the call")
+        if not state.mic_pid:
+            now = time.monotonic()
+            if self._mic_off_since is None:
+                self._mic_off_since = now
+            grace = 8 if self._mic_off_since - self._changed_at < 30 else 1.5
+            if now - self._mic_off_since >= grace:
+                raise CallerEnded
+            self._stable_since = None
+            return None
+        if state.mic_pid != self._mic_pid:
+            raise CallerEnded
+        self._mic_off_since = None
+        return state
+
+    def check_call(self) -> None:
+        while not self.route_ready():
+            self.flush()
+            time.sleep(0.1)
+
+    def route_ready(self) -> bool:
+        state = self._poll_call()
+        if state is None:
+            return False
+        data = self._journal_payload
+        if not self._mic_pid or not data:
+            return True
+        now = time.monotonic()
+        if (not self._live or state.inputs) and data["capture_device_id"] in state.outputs and (
+            self.route != "silent" or data["mic_device_id"] in state.inputs
+        ):
+            if self._stable_since is None or self._stable_inputs != state.inputs:
+                self._stable_since = now
+                self._stable_inputs = state.inputs
+            self._follow_deadline = None
+            return (not self._live and self.route != "silent") or now - self._stable_since >= 0.6
+        self._stable_since = None
+        if self._follow_deadline is None:
+            self._follow_deadline = now + (8 if now - self._changed_at < 30 else 1.5)
+        if now >= self._follow_deadline:
+            raise AudioDeviceError(
+                f"WeChat did not switch to {self.capture_device.name} and the requested microphone. "
+                "Check the in-call devices and system defaults."
+            )
+        return False
+
+    def _apply_route(self) -> None:
+        cap = macos_audio.find_device(self.capture_device.name)
+        play = macos_audio.find_device(self.playback_device.name)
+        if (not cap or not play or cap.device_id == play.device_id
+                or cap.name != self.capture_device.name or play.name != self.playback_device.name
+                or (self.capture_device.uid and cap.uid != self.capture_device.uid)
+                or (self.playback_device.uid and play.uid != self.playback_device.uid)):
+            raise AudioDeviceError("Need distinct capture and playback devices in CoreAudio")
+        _, main_lstart = _process_identity(os.getpid())
+        data: Dict[str, object] = {
+            "schema": _AUDIO_STATE_SCHEMA,
+            "pid": os.getpid(),
+            "pid_lstart": main_lstart,
+            "defaults_switched": self.switch_defaults,
+            "capture_mute": macos_audio.get_output_mute(cap.device_id),
+        }
+        defaults = {}
+        if self.route == "silent":
+            data["mic_device_id"] = self._silent_devices()
+            if self.switch_defaults:
+                defaults["input"] = data["mic_device_id"]
+        if self.switch_defaults:
+            defaults["output"] = cap.device_id
+            if self.route == "loopback":
+                defaults["input"] = play.device_id
+        for kind, device in defaults.items():
+            previous = macos_audio.get_default_device(kind)
+            if not previous:
+                raise AudioDeviceError(f"Cannot save default {kind} for restoration")
+            data[f"default_{kind}"] = previous
+            data[f"default_{kind}_applied"] = device
+
+        volumes = {
+            "capture": (cap.device_id, 1.0),
+            "playback": (play.device_id, self.speaker_volume if self.route == "speaker" else 1.0),
+        }
+        for role, (device, level) in volumes.items():
+            previous = macos_audio.get_output_volume_state(device)
+            if not previous and self.route == "speaker" and role == "playback":
+                raise AudioDeviceError("Cannot control speaker volume. Select another --playback-device.")
+            data[role + "_device_id"] = device
+            data[role + "_volume"] = {str(k): v for k, v in previous.items()}
+            data[role + "_volume_applied"] = {str(k): level for k in previous}
+        if self._mic_pid:
+            self.check_call()
+        self._save_state(data)
+        for kind, device in defaults.items():
+            if not macos_audio.set_default_device(kind, device):
+                raise AudioDeviceError(f"Failed to set system default {kind}")
+            if device != data[f"default_{kind}"]:
+                self._changed_at = time.monotonic()
+        for role, (device, level) in volumes.items():
+            if not data[role + "_volume"]:
+                self.warnings.append(f"{role} has no adjustable output volume")
+                continue
+            if not macos_audio.set_output_volume(device, level):
+                raise AudioDeviceError(f"Cannot set {role} volume")
+            # Some devices round scalar levels. Compare against the actual
+            # readback on exit, so rounding is not mistaken for a user edit.
+            deadline = time.monotonic() + 0.5
+            while True:
+                current = macos_audio.get_output_volume_state(device)
+                controls = [current[0]] if 0 in current else list(current.values())
+                if controls and all(abs(value - level) <= 0.01 for value in controls):
+                    break
+                if time.monotonic() >= deadline:
+                    raise AudioDeviceError(f"Cannot confirm {role} volume")
+                time.sleep(0.05)
+            data[role + "_volume_applied"] = {str(k): v for k, v in current.items()}
+        self._save_state(data)
+        self._next_check = 0
+        self._keep_capture_open()
+
+    def start(self, **kwargs) -> None:
+        for _ in self.start_steps(**kwargs):
+            time.sleep(0.15)
+
+    def start_steps(
+        self, *, wait_timeout: Optional[float] = None, rms_threshold: float = 350,
+        frame_bytes: int = CAPTURE_SAMPLE_RATE * DEFAULT_FRAME_MS // 1000 * 2,
+        live: bool = False,
+    ):
+        """Yield whether ringing has triggered a route change during each wait poll."""
+        if self._capture is not None:
+            return
+        self._live = live
+        if self._live and (not self._use_coreaudio or self.route == "loopback"):
+            raise AudioDeviceError("GPT-Live requires a monitored silent or speaker route.")
+        if self._use_coreaudio and self.state_path is not None:
+            recover_audio_route(self.state_path)
+        self._mic_pid = 0
+        self._mic_off_since = None
+        try:
+            if self.route == "silent":
+                self._silent_devices()
+            if self._use_coreaudio and self.route != "loopback":
+                yield from self._wait_for_mic(wait_timeout or 0)
+            # On older systems wait on the existing route, without switching it
+            # until the user has routed call audio to the capture device.
+            if wait_timeout is not None and not self._mic_pid:
+                self._open_capture()
+                if not self.wait_for_audio(
+                    timeout=wait_timeout, rms_threshold=rms_threshold, frame_bytes=frame_bytes,
+                ):
+                    raise AudioDeviceError("No call audio. Route call output to the capture device.")
+            if self._use_coreaudio and not self._journal_payload:
+                self._apply_route()
+            self._follow_deadline = time.monotonic() + (50 if self.route == "silent" else 12)
+            self._stable_since = None
+            if not live:
+                while not self.route_ready():
+                    time.sleep(0.1)
+                self.start_capture()
         except BaseException:
             self.close()
             raise
+
+    def _open_capture(self) -> None:
+        _verify_device(self.capture_device, list_capture_devices(), "Capture")
+        self._capture = self._capture_factory(self.capture_device).start()
+
+    def verify_playback(self) -> int:
+        _verify_device(self.playback_device, list_playback_devices(), "Playback")
+        return self.playback_device.index
+
+    def start_capture(self) -> None:
+        if self._capture is None:
+            self._open_capture()
+        if self._journal_payload is not None:
+            capture_pid = getattr(self._capture, "pid", None)
+            if capture_pid:
+                self._journal_payload["capture_pid"] = capture_pid
+                self._journal_payload["capture_device_index"] = self.capture_device.index
+                _, lstart = _process_identity(int(capture_pid))
+                self._journal_payload["capture_lstart"] = lstart
+                self._save_state(self._journal_payload)
+
+    def run_command(self, args, *, timeout, input=None, capture_output=False, check=False, **kwargs):
+        """Keep ffmpeg flowing and interrupt STT, brain or playback on disconnect."""
+        if capture_output:
+            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if input is not None:
+            kwargs["stdin"] = subprocess.PIPE
+        deadline = time.monotonic() + timeout
+        self.check_call()
+        if "-audio_device_index" in args:
+            self.verify_playback()
+        with subprocess.Popen(args, start_new_session=True, **kwargs) as proc:
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    try:
+                        stdout, stderr = proc.communicate(input, timeout=min(0.1, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        input = None
+                        self.check_call()
+                        self.flush()
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+        self.check_call()
+        result = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+        if check:
+            result.check_returncode()
+        return result
 
     def flush(self) -> None:
         if self._capture is not None:
@@ -929,63 +1209,32 @@ class VirtualAudioSession:
         return False
 
     def speak(self, text: str) -> None:
+        self.check_call()
         self._speaker(text)
+        self.flush()
+        self.check_call()
 
     def close(self) -> None:
-        if self._capture is not None:
-            try:
-                self._capture.close()
-            finally:
-                self._capture = None
-        if not self._active:
-            self._started = False
-            return
-        had_journal = self._journal_payload is not None
-        restored_ok = True
-        if self._use_coreaudio:
-            if self._defaults_switched:
-                current_in = macos_audio.get_default_device("input")
-                current_out = macos_audio.get_default_device("output")
-                target_in = self._prev_default_input
-                if (
-                    self._prev_default_input is not None
-                    and self._applied_default_input is not None
-                    and current_in not in (None, self._applied_default_input)
-                ):
-                    target_in = current_in
-                target_out = self._prev_default_output
-                if (
-                    self._prev_default_output is not None
-                    and self._applied_default_output is not None
-                    and current_out not in (None, self._applied_default_output)
-                ):
-                    target_out = current_out
-                in_ok = True
-                out_ok = True
-                if target_in is not None:
-                    in_ok = bool(macos_audio.set_default_device("input", int(target_in)))
-                if target_out is not None:
-                    out_ok = bool(macos_audio.set_default_device("output", int(target_out)))
-                if in_ok and out_ok:
-                    self._defaults_switched = False
-                restored_ok = in_ok and out_ok and restored_ok
-            if self._playback_id is not None and self._volume_state:
-                target_volume = _volume_state_for_restore(
-                    self._playback_id, self._volume_state, self._volume_applied
-                )
-                volume_ok = bool(
-                    macos_audio.restore_output_volume_state(self._playback_id, target_volume)
-                )
-                if volume_ok:
-                    self._volume_state = {}
-                    self._volume_applied = {}
-                restored_ok = volume_ok and restored_ok
-        if restored_ok:
-            if had_journal:
-                self._clear_state()
+        try:
+            if self._capture is not None:
+                capture, self._capture = self._capture, None
+                capture.close()
+        finally:
+            if self._journal_payload is not None:
+                if (self.route == "silent" and self.switch_defaults
+                        and not _silent_idle(changed_at=self._changed_at, wait_for_end=True)):
+                    self.warnings.append("Cannot confirm hang-up. End the call and restart to restore audio.")
+                else:
+                    self._restore_route()
+
+    def _restore_route(self) -> None:
+        if _restore_state_payload(self._journal_payload):
             self._journal_payload = None
-            self._active = False
-        self._started = False
+            if self.state_path is not None:
+                self.state_path.unlink(missing_ok=True)
+        else:
+            self.warnings.append("Audio restoration incomplete. Recovery will retry on next launch.")
+            self._save_state(self._journal_payload)
 
 
 __all__ = [
@@ -1004,6 +1253,8 @@ __all__ = [
     "call_temp_dir",
     "call_temp_root",
     "choose_playback_device",
+    "choose_speakers",
+    "recover_audio_route",
     "cleanup_stale_call_temp_dirs",
     "ffmpeg_executable",
     "list_capture_devices",

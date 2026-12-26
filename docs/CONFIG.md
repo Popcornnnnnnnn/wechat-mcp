@@ -2,6 +2,26 @@
 
 > **Rename & compatibility (v0.8.0):** Primary CLI is `chatvault-mcp`, Python module is `chatvault_mcp`, and environment variables use the `CHATVAULT_*` prefix. Legacy API identifiers (`wechat_core_*` / `wechat_*` tools, `wechat-core://` URIs, `wechat.*` schemas, server IDs), CLI aliases (`wechat-mcp`, `popcornnn-wechat-mcp`), the `wechat_mcp` Python import shim, `WECHAT_*` environment variable fallbacks, and upstream Desktop Chat 4.x client paths remain unchanged for backward compatibility.
 
+## Silent call routing
+
+Speaker playback requires explicit `--route speaker` and is audible in the room. The default `--route silent` needs a separate driver that is not yet distributed with ChatVault. Set `--mic-device` to its input-only microphone and `--playback-device` to its matching output-only feed. The defaults are `ChatVault Mic` and `ChatVault Mic Feed`. Keep BlackHole 2ch as the capture device. The Mac can stay muted. The assistant keeps the capture loopback unmuted and restores its mute and volume after the call ends or on the next launch after a crash. End the call manually before recovering settings.
+
+## Optional GPT-Live call assistant
+
+`call-assistant` uses `local` by default. For full-duplex audio on macOS install `pip install 'popcornnn-chatvault-mcp[live]'`, or use `uv sync --extra live` from source. The Live engine needs CoreAudio process monitoring, ffmpeg and BlackHole 2ch. It does not need Whisper or a local speech model.
+
+Set `OPENAI_API_KEY` through your environment's secret manager. If it is empty or unset, the assistant looks for a macOS Keychain generic password with service `chatvault-call-assistant` and account `openai`. Keep the key out of CLI arguments and policy files. Missing credentials, a missing extra or a failed connection stop the run. Only explicit `--engine openai-live` enables this service.
+
+Follow local rules on notice and consent **before** streaming. Caller audio and any other sound routed to BlackHole go to OpenAI. The assistant sets `store:false` and saves no live audio locally. Abuse-monitoring data may still be retained for up to 30 days. Voice sessions cost approximately US$0.05 per minute (2026-12-27). The default 240-second budget is about US$0.20. Speaker replies are audible in the room.
+
+The policy's `disclosure` supplies the requested greeting. The model may paraphrase or omit it. Verify the caller yourself. [See routing, time limits and shutdown](TOOLS.md#call-assistant-on-macos).
+
+## Local call transcripts
+
+Saving is off by default. Set `CHATVAULT_SAVE_TRANSCRIPT=1` to keep text and timestamps from both speakers on this Mac. Use `--no-save-transcript` to override it for one call. The assistant appends JSONL to `call-transcripts/` under the configured runtime directory (directory mode `0700`, file mode `0600`). The files contain no audio or credentials. Delete the corresponding JSONL file to remove a saved conversation.
+
+`--view` works independently of saving. It opens a temporary loopback page in the default browser. Keep its private URL to yourself. [View and reopen calls](TOOLS.md#view-and-reopen-calls).
+
 ## Outbound ledger upgrade
 
 Use a separate `CHATVAULT_SEND_LEDGER` for each account. Stop older writers before opening a ledger with the new code. Missing account bindings are never inferred from the active profile. Use [the explicit migration workflow](REPLY.md#migrating-an-existing-ledger) for eligible queued work. No new send permission is enabled by migration.
@@ -96,6 +116,7 @@ Copy [config.example.json](../config.example.json) to `~/.config/chatvault-mcp/c
 | `CHATVAULT_DB_DIR` | Auto-discovered | Path to Desktop Chat 4.x `db_storage` folder |
 | `CHATVAULT_KEYS_FILE` | `~/.config/chatvault-mcp/keys.json` | Path to extracted encryption keys |
 | `CHATVAULT_DECRYPTED_DIR` | `~/.local/share/chatvault-mcp/decrypted` | Path for decrypted SQLite shards |
+| `CHATVAULT_SAVE_TRANSCRIPT` | `0` | Save call assistant transcripts on this Mac |
 | `CHATVAULT_RUNTIME_DIR` | `~/.local/share/chatvault-mcp/runtime` | Runtime directory containing private token files (`api-token`, `mcp-http-token`) |
 | `CHATVAULT_MCP_HTTP_TOKEN_FILE` | `<runtime_dir>/mcp-http-token` | Optional private (`0600`) Bearer token file for single-account/demo MCP Streamable HTTP (`/mcp`) and legacy SSE (`/sse`); ignored by `--connection-profile` |
 | `CHATVAULT_API_HOST` | `127.0.0.1` | REST API bind host (loopback only) |

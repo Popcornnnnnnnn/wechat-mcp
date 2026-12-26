@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Read both sides of a call with `call-assistant --view`. Optional `--save-transcript` keeps text and metadata on the Mac. List and reopen saved calls with `calls --transcripts`.
+- On macOS, `--route silent` supports a separate mic and feed driver (not yet shipped), pre-switches while ringing and confirms both devices. Both engines tolerate audio restarts and restore loopback mute. GPT-Live can connect while ringing without starting a session before answer.
+- Optional `call-assistant --engine openai-live` streams full-duplex audio to OpenAI with the `live` extra. The default stays local. Live sessions use `store:false`, default to 240 seconds and report usage and estimated cost. Brief microphone dropouts pause new speech in either engine.
+
 ### Changed
 - **Chinese README first:** `README.md` is now in Chinese and starts with the full feature list. The English version moved to `README_EN.md`. The architecture diagrams now show the current tool counts.
+- On macOS, `call-assistant` defaults to silent routing. Audible playback at 40% through the physical mic requires `--route speaker`. WeChat rejects the old two-loopback route, still available for other apps via `--route loopback`. Answer manually and pause other audio. Tested on real WeChat 4.2.2 calls: caller speech recognised; replies played through the speakers were clear on the caller's phone.
+- On supported Macs, `--wait` detects the WeChat mic, confirms output routing and stops on hang-up. The local assistant boosts quiet speech, discards audio during playback, filters likely prompt echoes and restores output and volumes after interruptions. Unclear messages get a neutral reply while retaining the urgent flag for the owner. Plain console output omits transcripts.
 - **Windows and Linux are listed as in testing:** The platform table now has a Linux column. Both have only been tested with synthetic data.
 
 ## [0.9.2] - 2026-12-26

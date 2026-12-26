@@ -16,15 +16,19 @@
 """Human-answered one-turn voice-call assistant over virtual loopback devices."""
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence
 
 from chatvault_mcp.voice.audio import (
-    AudioCaptureError,
+    CAPTURE_SAMPLE_RATE,
+    pcm16_rms,
     DEFAULT_FRAME_MS,
     EnergyVad,
     VirtualAudioSession,
@@ -33,6 +37,7 @@ from chatvault_mcp.voice.audio import (
     normalize_pcm16,
     write_wav,
 )
+from chatvault_mcp.voice.screening import CallerEnded
 
 _URGENT_CUES = ("紧急", "很急", "急事", "马上", "立刻", "尽快", "需要尽快", "urgent", "asap", "emergency")
 _NOT_URGENT_CUES = ("不急", "不着急", "不用急", "没事", "不赶", "not urgent", "no hurry", "no rush")
@@ -90,7 +95,6 @@ class ScriptedScreeningBrain:
             return BrainReply("请说。", False)
         last = caller_utterances[-1]
         status = urgency_status(last)
-        urgent = status != "non_urgent"
         if status == "non_urgent":
             label = "非紧急"
         elif status == "uncertain":
@@ -98,7 +102,9 @@ class ScriptedScreeningBrain:
         else:
             label = "紧急"
         summary = f"{label}：{last}{_SUMMARY_NOTE}"
-        if urgent:
+        if status == "uncertain":
+            return BrainReply("好的，我记下了，马上转告机主。", True, urgent=True, summary=summary)
+        if status == "urgent":
             return BrainReply("明白，是急事，我马上通知机主。", True, urgent=True, summary=summary)
         return BrainReply("好的，我记下了，会尽快转告机主。", True, urgent=False, summary=summary)
 
@@ -106,7 +112,8 @@ class ScriptedScreeningBrain:
 class CommandBrain:
     """External brain hook: JSON on stdin, JSON {'reply','done',...} or plain text on stdout."""
 
-    def __init__(self, command: str, *, timeout_seconds: float = 45.0) -> None:
+    def __init__(self, command: str, *, timeout_seconds: float = 45.0, runner: Optional[Callable] = None) -> None:
+        self.runner = runner or subprocess.run
         self.command = str(command or "").strip()
         if not self.command:
             raise ValueError("brain command cannot be empty")
@@ -126,7 +133,7 @@ class CommandBrain:
             "transcript": [dict(item) for item in transcript],
         }
         try:
-            proc = subprocess.run(
+            proc = self.runner(
                 self.command,
                 shell=True,
                 input=json.dumps(payload, ensure_ascii=False),
@@ -164,8 +171,34 @@ class CommandBrain:
         raise RuntimeError("brain command returned unsupported JSON")
 
 
+def _prompt_echo(text: str, prompt: str, pcm: bytes, threshold: float) -> bool:
+    """Only suppress prompt vocabulary over silence or a steady tone."""
+    if not prompt:
+        return False
+    words = re.findall(r"\w+", text.casefold())
+    hints = set(re.findall(r"\w+", prompt.casefold()))
+    if not words or words == ["不急"] or not set(words) <= hints:
+        return False
+    # Ignore VAD pre-roll and trailing silence. A sustained phone tone has
+    # nearly constant level and zero-crossing rate across 30 ms windows.
+    width = CAPTURE_SAMPLE_RATE * 30 // 1000 * 2
+    crossings = []
+    levels = []
+    for offset in range(0, len(pcm) - width + 1, width):
+        frame = pcm[offset:offset + width]
+        level = pcm16_rms(frame)
+        if level < threshold:
+            continue
+        levels.append(level)
+        samples = array("h", frame)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        crossings.append(sum((a < 0) != (b < 0) for a, b in zip(samples, samples[1:])))
+    return not crossings or (max(crossings) - min(crossings) <= 3 and max(levels) <= 1.1 * min(levels))
+
+
 class VirtualAudioCallBackend:
-    """Plan-A backend: caller already answered; capture/play audio through loopbacks."""
+    """The human answers. CoreAudio gates the disclosure and subsequent turns."""
 
     def __init__(
         self,
@@ -176,7 +209,7 @@ class VirtualAudioCallBackend:
         vad: Optional[EnergyVad] = None,
         wait_for_audio: bool = False,
         wait_timeout_seconds: float = 120.0,
-        vad_rms: float = 250.0,
+        vad_rms: float = 350.0,
         idle_timeout_seconds: float = 12.0,
         logger: Optional[Callable[[str], None]] = None,
         clock: Callable[[], float] = time.monotonic,
@@ -193,6 +226,7 @@ class VirtualAudioCallBackend:
         self.logger = logger or (lambda _msg: None)
         self.clock = clock
         self.log_transcript = bool(log_transcript)
+        self.observer = None
         self.transcript: List[dict[str, str]] = []
         self.caller_utterances: List[str] = []
         self.assistant_replies: List[str] = []
@@ -216,27 +250,20 @@ class VirtualAudioCallBackend:
     def accept_call(self) -> bool:
         started = self.clock()
         cleanup_stale_call_temp_dirs()
+        if self.wait_for_audio:
+            self._log("[audio] waiting for WeChat microphone or call audio...")
         try:
-            self.session.start()
+            self.session.start(
+                wait_timeout=self.wait_timeout_seconds if self.wait_for_audio else None,
+                rms_threshold=self.vad_rms, frame_bytes=self.vad.frame_bytes,
+            )
+        except CallerEnded:
+            raise
         except Exception as exc:
             self._log(f"[audio] failed to start: {exc}")
             return False
-        if self.wait_for_audio:
-            self._log("[audio] waiting for call audio...")
-            try:
-                heard = self.session.wait_for_audio(
-                    timeout=self.wait_timeout_seconds,
-                    rms_threshold=self.vad_rms,
-                    frame_bytes=self.vad.frame_bytes,
-                )
-            except AudioCaptureError as exc:
-                self._log(f"[audio] capture error: {exc}")
-                heard = False
-            if not heard:
-                self._log("[audio] no call audio heard before timeout")
-                self.session.close()
-                return False
-            self._log("[audio] call audio detected")
+        if self.observer:
+            self.observer.status("connecting")
         self._call_started_at = self.clock()
         self._record_metric("startup_seconds", self._call_started_at - started)
         return True
@@ -252,6 +279,9 @@ class VirtualAudioCallBackend:
         if first:
             self._first_speak = False
             self._record_metric("disclosure_playback_seconds", elapsed)
+        if self.observer:
+            self.observer.status("in_call")
+            self.observer.text(len(self.transcript), "assistant", clean)
         self.transcript.append({"role": "assistant", "text": clean})
         self.assistant_replies.append(clean)
         if self.log_transcript:
@@ -285,8 +315,10 @@ class VirtualAudioCallBackend:
                 urgent=reply.urgent,
                 summary=" ".join(str(reply.summary).split()).strip()[:400] if reply.summary else None,
             )
+        except CallerEnded:
+            raise
         except Exception as exc:
-            self._log(f"[brain] fallback after error: {exc}")
+            self._log(f"[brain] fallback after error: {type(exc).__name__}")
             return BrainReply(_FALLBACK_ERROR_REPLY, True, urgent=None, summary=None)
 
     def _finalize_summary(self, reply: Optional[BrainReply]) -> None:
@@ -318,11 +350,8 @@ class VirtualAudioCallBackend:
         while self.clock() < deadline:
             now = self.clock()
             timeout = min(0.25, max(0.02, deadline - now))
-            try:
-                frame = self.session.read_frame(self.vad.frame_bytes, timeout=timeout)
-            except AudioCaptureError as exc:
-                self._log(f"[audio] capture ended: {exc}")
-                break
+            frame = self.session.read_frame(self.vad.frame_bytes, timeout=timeout)
+            self.session.check_call()
             if not frame:
                 if self.clock() - last_voice >= self.idle_timeout_seconds:
                     self._log("[audio] silence timeout; ending screening")
@@ -334,9 +363,17 @@ class VirtualAudioCallBackend:
             if utterance is not None:
                 speech_end = self.clock()
                 t0 = speech_end
+                self.session.check_call()
                 text = self._transcribe_pcm(utterance)
+                self.session.check_call()
                 stt_elapsed = self.clock() - t0
                 self._record_metric("stt_seconds", stt_elapsed)
+                if _prompt_echo(
+                    text, getattr(self.transcriber, "prompt", ""),
+                    utterance, self.vad.rms_threshold,
+                ):
+                    self._log("[stt] ignored probable prompt echo")
+                    continue
                 if not text:
                     empty_rounds += 1
                     if empty_rounds >= 3:
@@ -349,6 +386,8 @@ class VirtualAudioCallBackend:
                     continue
                 empty_rounds = 0
                 self.caller_utterances.append(text)
+                if self.observer:
+                    self.observer.text(len(self.transcript), "caller", text)
                 self.transcript.append({"role": "caller", "text": text})
                 if self.log_transcript:
                     self._log(f"[caller] {text}")
@@ -358,6 +397,7 @@ class VirtualAudioCallBackend:
                     self._first_speech_end_at = speech_end
                 t1 = self.clock()
                 reply = self._reply(disclosure)
+                self.session.check_call()
                 brain_elapsed = self.clock() - t1
                 self._record_metric("brain_seconds", brain_elapsed)
                 if reply.urgent is not None:
@@ -393,6 +433,8 @@ class VirtualAudioCallBackend:
 
     def hang_up(self) -> None:
         self.session.close()
+        if self.caller_utterances and not self.summary_text:
+            self._finalize_summary(None)
 
 
 __all__ = [

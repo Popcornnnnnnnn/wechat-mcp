@@ -119,6 +119,10 @@ def decide_incoming_call(
     return ScreeningDecision("auto_answer", "allowlisted", policy.disclosure)
 
 
+class CallerEnded(Exception):
+    """The caller disconnected during routing, recognition or playback."""
+
+
 class CallScreeningBackend(Protocol):
     """Client/audio adapter used only after the policy approves auto-answer."""
 
@@ -224,6 +228,10 @@ class VoiceCallScreener:
             )
             outcome.transcript = _clean_text(transcript, max_len=4000)
             self._event(outcome, "conversation_finished")
+        except CallerEnded:
+            outcome.answered = True
+            outcome.reason = "ended_by_caller"
+            self._event(outcome, "ended_by_caller")
         except Exception as exc:
             outcome.error = _clean_text(exc)
             outcome.reason = "backend_error"
@@ -244,6 +252,7 @@ class VoiceCallScreener:
 
 __all__ = [
     "CallScreeningBackend",
+    "CallerEnded",
     "DEFAULT_DISCLOSURE",
     "ScreeningDecision",
     "ScreeningOutcome",
