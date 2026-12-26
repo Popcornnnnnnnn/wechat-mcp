@@ -16,6 +16,7 @@
 """Opt-in, local-only reminders from unverified caller speech."""
 
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -103,15 +104,21 @@ def list_followups(directory: Path, limit: int) -> list[dict]:
     if limit <= 0 or not directory.exists():
         return []
     pending = []
+    skipped = 0
     for path in directory.iterdir():
         if path.suffix != ".json" or not _ID.fullmatch(path.stem) or path.is_symlink():
             continue
         try:
             task = _load(path)
-        except (FileNotFoundError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            skipped += 1
             continue
         if not task["done"]:
             pending.append(task)
+    if skipped:
+        logging.getLogger(__name__).warning("Skipped %d unreadable call follow-up(s)", skipped)
     pending.sort(key=lambda item: (item["created"], item["id"]), reverse=True)
     return pending[:limit]
 

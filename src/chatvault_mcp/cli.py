@@ -3660,7 +3660,8 @@ def call_assistant_cmd(
         from chatvault_mcp.voice.transcripts import Conversation
 
         directory = runtime / "call-transcripts" if save_transcript else None
-        conversation = Conversation(engine, directory, steering=backend.steering if live else None)
+        conversation = Conversation(engine, directory, steering=backend.steering if live else None,
+                                    follow_up=agent.follow_up)
         backend.observer = conversation
         if view:
             conversation.open_view()
@@ -3671,6 +3672,8 @@ def call_assistant_cmd(
     except (ValueError, OSError):
         previous_sigterm = None
     outcome = None
+    task = None
+    task_error = False
     try:
         if live:
             outcome = backend.run(
@@ -3679,6 +3682,14 @@ def call_assistant_cmd(
                 wait_timeout=wait_timeout if wait_for_audio else None,
                 vad_rms=vad_rms,
             )
+            if agent.follow_up and outcome.answered:
+                from chatvault_mcp.voice.tasks import create_followup
+
+                try:
+                    task = create_followup(runtime / "call-tasks", backend.caller_utterances, backend.urgent)
+                except (OSError, ValueError):
+                    task_error = True
+                    log("[agent] Cannot save the follow-up. Check local storage permissions.")
         else:
             outcome = screener.screen_incoming_call(backend, caller_keys=caller_keys)
     except KeyboardInterrupt:
@@ -3689,6 +3700,8 @@ def call_assistant_cmd(
             session.close()
         finally:
             if conversation:
+                if agent.follow_up:
+                    conversation.follow_up = "failed" if task_error else "saved" if task else "empty"
                 conversation.close()
         if previous_sigterm is not None:
             try:
@@ -3698,16 +3711,6 @@ def call_assistant_cmd(
 
     for warning in session.warnings:
         log(f"[audio] {warning}")
-    task = None
-    task_error = False
-    if agent.follow_up and outcome.answered:
-        from chatvault_mcp.voice.tasks import create_followup
-
-        try:
-            task = create_followup(runtime / "call-tasks", backend.caller_utterances, backend.urgent)
-        except (OSError, ValueError):
-            task_error = True
-            log("[agent] Cannot save the follow-up. Check local storage permissions.")
     notification_outcome = ""
     if outcome.answered and notify:
         subtitle = ",".join(caller_keys[:1]) if caller_keys else ""
@@ -3717,8 +3720,10 @@ def call_assistant_cmd(
                 subtitle=subtitle,
                 message=(backend.summary_text or "No speech captured")[:220],
             )
-        except Exception as exc:
-            notification_outcome = f"notify_error: {exc}"
+        except Exception:
+            notification_outcome = "notify_error"
+        if notification_outcome in ("notify_error", "notify_unsupported"):
+            log("[notify] Desktop notification unavailable or failed.")
 
     payload = {
         "schema": "wechat.core.call_assistant.v1",

@@ -74,6 +74,8 @@ def test_one_direction_only_during_active_media_and_no_replay(monkeypatch):
     msg = s.take(True)
     assert msg["type"] == "session.instructions.append" and msg["event_id"] == first
     assert msg["delegation_id"] is None and "几点到" in msg["content"]
+    assert s.status() == "sending"
+    s.sent(first)
     s.acknowledge("other", accepted=True)
     assert s.status() == "sent"
     current += 9
@@ -115,10 +117,24 @@ def test_call_followup_and_public_facts_are_separate_from_transcripts(live_call,
 
 
 def test_live_owner_direction_round_trip(live_call, monkeypatch, tmp_path):
+    import asyncio
+    from websockets.asyncio.client import ClientConnection
+
+    original = ClientConnection.send
+    frames_during_send = []
+    statuses = []
+
+    async def delayed(ws, message, *args, **kwargs):
+        if json.loads(message)["type"] == "session.instructions.append":
+            before = len(live_call.played)
+            await asyncio.sleep(0.25)
+            frames_during_send.append(len(live_call.played) - before)
+        return await original(ws, message, *args, **kwargs)
+
+    monkeypatch.setattr(ClientConnection, "send", delayed)
     live_call.scenario = "steering"
     profile = tmp_path / "agent.json"
     profile.write_text('{"steering":true}')
-    statuses = []
     workers = []
 
     def drive(url):
@@ -137,6 +153,8 @@ def test_live_owner_direction_round_trip(live_call, monkeypatch, tmp_path):
                     statuses.append(res.status)
                     res.read()
                     sent = True
+                if state == "sending" and "sending" not in statuses:
+                    statuses.append("sending")
                 if state == "accepted" and "请问几点到" in page and "accepted" not in statuses:
                     statuses.append("accepted")
                 if state == "ended":
@@ -154,7 +172,8 @@ def test_live_owner_direction_round_trip(live_call, monkeypatch, tmp_path):
     result, payload = live_call.invoke("--agent", str(profile), "--view", "--max-seconds", "2")
     for worker in workers:
         worker.join(timeout=2)
-    assert statuses == [202, "accepted"], result.stderr
+    assert statuses == [202, "sending", "accepted"], result.stderr
+    assert len(frames_during_send) == 1 and frames_during_send[0] >= 2
     commands = [e for e in live_call.messages if e["type"] == "session.instructions.append"]
     assert len(commands) == 1 and "问一下对方的到达时间" in commands[0]["content"]
     assert "问一下对方的到达时间" not in result.output
@@ -171,3 +190,33 @@ def test_followup_storage_failure_does_not_claim_success(live_call, tmp_path):
     assert "follow_up_id" not in payload and "Cannot save" in result.stderr
     assert live_call.notifications[0]["title"] == "Call assistant"
     assert str(tmp_path) not in result.stderr
+
+
+@pytest.mark.parametrize("save", [False, True])
+def test_viewer_discloses_followup_retention_separately(tmp_path, save):
+    call = transcripts.Conversation("openai-live", tmp_path / "records" if save else None, follow_up=True)
+    call.status("connecting")
+    call.status("in_call")
+    for zh, pending, saved, failed in (
+        (False, "A follow-up will keep a caller excerpt", "Follow-up excerpt saved", "Follow-up save failed"),
+        (True, "待办会保存留言摘录", "待办已保存留言摘录", "待办保存失败"),
+    ):
+        call.follow_up = "pending"
+        page = transcripts.render_call(call, zh, "in_call")
+        assert pending in page
+        assert (("逐字稿未保存" if zh else "Transcript not saved") in page) is not save
+        call.follow_up = "saved"
+        assert saved in transcripts.render_call(call, zh, "ended")
+        call.follow_up = "failed"
+        assert failed in transcripts.render_call(call, zh, "ended")
+    call.close()
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_unsuccessful_desktop_notification_is_reported(monkeypatch, terminal):
+    from types import SimpleNamespace
+    from chatvault_mcp.platform import notifier
+    monkeypatch.setattr(notifier.sys, "platform", "darwin")
+    monkeypatch.setattr(notifier.shutil, "which", lambda _: "mock" if terminal else None)
+    monkeypatch.setattr(notifier.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
+    assert notifier.MacOSNotifier().notify(title="test", message="test") == "notify_error"

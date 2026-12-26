@@ -428,19 +428,18 @@ class LiveBackend:
         await asyncio.to_thread(self.session.start_capture)
         self.session.flush()
         player = await _player(await asyncio.to_thread(self.session.verify_playback))
-        upload = asyncio.create_task(self._upload())
+        senders = [asyncio.create_task(self._upload())]
+        if self.steering:
+            senders.append(asyncio.create_task(self._directions()))
         try:
             tick = time.monotonic()
             last_frame = 0.0
             while True:
-                if upload.done():
-                    upload.result()
+                for sender in senders:
+                    if sender.done():
+                        sender.result()
                 if player.returncode is not None:
                     raise LiveError("GPT-Live audio playback stopped")
-                if self.steering and not self.finalized:
-                    direction = self.steering.take(self._can_stream(0))
-                    if direction:
-                        await self._socket.send(json.dumps(direction, ensure_ascii=False))
                 frame = b""
                 if self._queue and self._can_stream(last_frame):
                     last_frame = time.monotonic()
@@ -453,10 +452,23 @@ class LiveBackend:
         finally:
             if self.steering:
                 self.steering.end()
-            upload.cancel()
+            for sender in senders:
+                sender.cancel()
             with contextlib.suppress(ProcessLookupError):
                 player.kill()
-            await asyncio.gather(upload, player.wait(), return_exceptions=True)
+            await asyncio.gather(*senders, player.wait(), return_exceptions=True)
+
+    async def _directions(self):
+        while not self.finalized:
+            direction = self.steering.take(self._can_stream(0))
+            if direction:
+                try:
+                    await asyncio.wait_for(self._socket.send(json.dumps(direction, ensure_ascii=False)), 2)
+                except asyncio.TimeoutError:
+                    self.steering.sent(direction["event_id"], uncertain=True)
+                else:
+                    self.steering.sent(direction["event_id"])
+            await asyncio.sleep(_FRAME_SECONDS)
 
     async def _upload(self):
         frame = bytearray()

@@ -111,15 +111,21 @@ class Steering:
             if now - self._since > 2:
                 self._state = "failed"
                 return None
-            self._state, self._since = "sent", now
+            self._state = "sending"
             return {
                 "event_id": self._id, "type": "session.instructions.append", "delegation_id": None,
                 "content": "Owner direction for this turn, respond naturally without reading the instruction aloud: " + text,
             }
 
+    def sent(self, event_id: str, *, uncertain: bool = False) -> None:
+        with self._lock:
+            if self._state == "sending" and self._id == event_id:
+                self._state = "unknown" if uncertain else "sent"
+                self._since = time.monotonic()
+
     def acknowledge(self, event_id: str, *, accepted: bool) -> None:
         with self._lock:
-            if self._state in ("sent", "unknown") and self._id == event_id:
+            if self._state in ("sending", "sent", "unknown") and self._id == event_id:
                 self._state = "accepted" if accepted else "failed"
 
     def end(self) -> None:

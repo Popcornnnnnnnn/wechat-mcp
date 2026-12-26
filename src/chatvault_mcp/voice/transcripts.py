@@ -42,7 +42,8 @@ _LABELS = {
 class Conversation:
     """One writer. Numbered text revisions keep simultaneous speakers in their own bubbles."""
 
-    def __init__(self, engine: str, directory: Path | None = None, *, steering=None):
+    def __init__(self, engine: str, directory: Path | None = None, *, steering=None, follow_up: bool = False):
+        self.follow_up = "pending" if follow_up else None
         self.steering = steering if engine == "openai-live" else None
         self.directory = directory
         self.engine = engine
@@ -174,7 +175,7 @@ def _steering_status(call: Conversation, state: str) -> str | None:
         return "ended" if state == "ended" else "inactive"
     try:
         status = call.steering.status()
-        if status in ("inactive", "ready", "queued", "sent", "accepted", "failed", "unknown", "paused", "ended"):
+        if status in ("inactive", "ready", "queued", "sending", "sent", "accepted", "failed", "unknown", "paused", "ended"):
             return status
     except Exception:
         pass  # Keep the transcript available even if the controller is unavailable.
@@ -210,6 +211,16 @@ def render_call(call: Conversation, chinese: bool, state: str) -> str:
         storage = ("Saved on this Mac", "保存在这台 Mac 上")
     else:
         storage = ("Not saved", "未保存")
+    if call.follow_up:
+        task_status = {
+            "pending": ("A follow-up will keep a caller excerpt", "待办会保存留言摘录"),
+            "saved": ("Follow-up excerpt saved", "待办已保存留言摘录"),
+            "empty": ("No follow-up created", "未创建待办"),
+            "failed": ("Follow-up save failed", "待办保存失败"),
+        }[call.follow_up]
+        if not call.save_error:
+            storage = ("Transcript saved on this Mac" if call.id else "Transcript not saved", "逐字稿" + storage[1])
+        storage = tuple(f"{label} · {task}" for label, task in zip(storage, task_status))
     if chinese:
         subtitle = f"{count} 条消息 · " + storage[chinese]
         empty = "暂无对话" if state == "ended" else "对话会实时显示在这里"

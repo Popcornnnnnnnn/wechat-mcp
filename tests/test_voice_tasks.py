@@ -123,3 +123,10 @@ def test_rejects_indirection_and_unsafe_ids(directory):
         tasks.list_followups(alias, 10)
     with pytest.raises(OSError):
         tasks.create_followup(alias, ["Test"], None)
+
+
+def test_unreadable_entry_does_not_hide_pending_tasks(directory, caplog):
+    item = tasks.create_followup(directory, ["Check"], True)
+    (directory / ("a" * 24 + ".json")).mkdir()
+    assert tasks.list_followups(directory, 10) == [item]
+    assert "Skipped 1" in caplog.text and str(directory) not in caplog.text

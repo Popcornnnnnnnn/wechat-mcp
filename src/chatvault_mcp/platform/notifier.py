@@ -34,13 +34,13 @@ class MacOSNotifier:
     def notify(self, *, title: str, message: str, subtitle: str = "") -> str:
         tn = shutil.which("terminal-notifier")
         if tn:
-            subprocess.run(
+            result = subprocess.run(
                 [tn, "-title", title, "-subtitle", subtitle, "-message", message],
                 check=False,
                 capture_output=True,
                 timeout=5,
             )
-            return "notified_terminal_notifier"
+            return "notified_terminal_notifier" if result.returncode == 0 else "notify_error"
         if sys.platform != "darwin":
             return "notify_unsupported"
         script = (
@@ -48,13 +48,13 @@ class MacOSNotifier:
             "  display notification (item 1 of argv) with title (item 2 of argv) subtitle (item 3 of argv)\n"
             "end run"
         )
-        subprocess.run(
+        result = subprocess.run(
             ["/usr/bin/osascript", "-e", script, message, title, subtitle],
             check=False,
             capture_output=True,
             timeout=5,
         )
-        return "notified_osascript"
+        return "notified_osascript" if result.returncode == 0 else "notify_error"
 
 
 class FallbackNotifier:
@@ -63,13 +63,13 @@ class FallbackNotifier:
     def notify(self, *, title: str, message: str, subtitle: str = "") -> str:
         tn = shutil.which("terminal-notifier")
         if tn:
-            subprocess.run(
+            result = subprocess.run(
                 [tn, "-title", title, "-subtitle", subtitle, "-message", message],
                 check=False,
                 capture_output=True,
                 timeout=5,
             )
-            return "notified_terminal_notifier"
+            return "notified_terminal_notifier" if result.returncode == 0 else "notify_error"
         return "notify_unsupported"
 
 

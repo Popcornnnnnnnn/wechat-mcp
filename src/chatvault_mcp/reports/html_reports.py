@@ -671,6 +671,7 @@ _STEERING_LABELS = {
     "inactive": ("Waiting for live audio", "等待通话接通"),
     "ready": ("Ready", "可以发送"),
     "queued": ("Queued", "已排队"),
+    "sending": ("Sending", "发送中"),
     "sent": ("Sent · Awaiting confirmation", "已发送，等待确认"),
     "accepted": ("The service accepted your direction. The assistant may not say it aloud.", "服务已接收指示，助理不一定会说出这段话。"),
     "failed": ("Delivery failed", "发送失败"),
